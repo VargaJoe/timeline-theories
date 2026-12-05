@@ -45,7 +45,7 @@ export function PendingImageRecovery({ disabled = false, onResolved }: { disable
   }
   return <details className="image-editor-recovery">
     <summary>Recover an unfinished publication</summary>
-    <p>A previous image save can block new publications, including on another timeline. Check your saved attempts here, even after reopening the page.</p>
+    <p>An unfinished save can block overlapping changes. Unrelated items remain editable. Check your saved attempts here, even after reopening the page.</p>
     <button type="button" disabled={busy || disabled} onClick={() => void discover()}>Check my unfinished publications</button>
     {account && <p>Current backend account: <strong>{account.name || 'Unnamed account'}</strong> (#{account.id}).</p>}
     {pendingState === 'clear' && <p>No unfinished application writes were found at this check.</p>}

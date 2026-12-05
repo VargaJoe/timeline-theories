@@ -740,7 +740,7 @@ test('image preparation returns a job before repository work, concurrent retries
   assert.equal(changed.status, 409); assert.equal((await changed.json()).error.code, 'idempotency_conflict');
 });
 
-test('an older global pending write rejects a new image job before dispatch without lending current recovery IDs or retrying it', async t => {
+test('an older conflicting source write rejects a new image job before dispatch without lending current recovery IDs or retrying it', async t => {
   const f = await queuedImageDraft(t), count = f.contents.size, olderPrincipal = 'session:99:private-original-caller';
   const original = { operationId: randomUUID(), action: 'update', targetId: 10, type: 'MediaItem', fields: { Title: 'Private older write' } };
   const older = { ...original, requestHash: hash(original) };

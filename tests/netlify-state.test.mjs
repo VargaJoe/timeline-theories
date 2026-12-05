@@ -6,6 +6,7 @@ import { Store, appBinding, hash, stableJson } from '../client/api/store.mjs';
 import { Coordinator } from '../client/api/coordinator.mjs';
 import { MutationJournal } from '../client/api/journal.mjs';
 import { DomainError } from '../client/domain/content.mjs';
+import { mutationScope } from '../client/api/mutation-scopes.mjs';
 
 // Real SDK -> actual @netlify/blobs/server HTTP endpoint and temporary disk.
 // This SDK emulator checks conditions before separate filesystem awaits. These
@@ -247,4 +248,92 @@ test('missing SDK ETags fail closed before any application dispatch', async () =
   const hidden = new Store({ ...cfg, blobOptions: hiddenTags });
   await rejectsCode(hidden.completeMutation(principal, command, { id: 10 }), 'state_invalid');
   assert.equal((await plain.pendingMutations()).length, 1);
+});
+
+test('independent held writers coexist across identities and releases preserve every other nonce', async () => {
+  for (const otherIdentity of [42, 99]) {
+    const cfg=config(), a=new Coordinator(cfg), b=new Coordinator(cfg);
+    const p=payload(), q=payload({targetId:11});
+    const scopeA=mutationScope(p,beforeSnapshot), scopeB=mutationScope(q,{snapshot:{...beforeSnapshot.snapshot,Id:11}});
+    const first=await a.acquire(owner({scope:scopeA,operationId:p.operationId}));
+    assert.equal((await a.record()).data.owner,null,'A v1 stop handler must never match a v2 held owner');
+    const second=await b.acquire(owner({identity:otherIdentity,principal:`session:${otherIdentity}:other`,scope:scopeB,operationId:q.operationId}));
+    assert.equal((await a.inspect()).owners.length,2);
+    await a.assertHeld(first); await b.assertHeld(second);
+    await rejectsCode(new Coordinator(cfg).acquire(owner({scope:scopeA})), 'coordinator_busy');
+    await rejectsCode(b.releaseAbandoned(first.requestId,99),'coordinator_owner_conflict');
+    await a.releaseAbandoned(first.requestId,42);
+    assert.equal((await b.record()).data.owner,null,'A released owner tombstone must not shadow remaining holders');
+    await b.assertHeld(second);
+    assert.equal((await b.inspect({operationId:q.operationId})).owner.requestId,second.requestId);
+    await rejectsCode(a.assertHeld(first),'coordinator_owner_lost');
+    await b.releaseOwned(second); assert.equal((await a.inspect()).state,'released');
+  }
+});
+
+test('multiple pending mutations admit disjoint targets but atomically reject overlapping writes regardless of identity', async () => {
+  const cfg=config(), a=new Store(cfg), b=new Store(cfg), first=payload(), second=payload({targetId:11});
+  await a.prepareMutation('session:42:first',first,beforeSnapshot);
+  const original=await a.mutationRow('session:42:first',first.operationId);
+  await b.prepareMutation('session:99:other',second,{snapshot:{...beforeSnapshot.snapshot,Id:11}});
+  assert.equal((await a.pendingMutations()).length,2);
+  for (const principal of ['session:42:renewed','session:99:other']) {
+    await rejectsCode(b.prepareMutation(principal,payload(),beforeSnapshot),'pending_recovery_required');
+    const journal=new MutationJournal(b,principal,{});
+    await rejectsCode(journal.assertRecoveryBoundary([payload()],mutationScope(first,beforeSnapshot)),'pending_recovery_required');
+  }
+  assert.deepEqual(await a.mutationRow('session:42:first',first.operationId),original);
+  await b.completeMutation('session:99:other',second,{id:11});
+  assert.deepEqual(await a.pendingMutations(),[original]);
+  await a.completeMutation('session:42:first',first,{id:10}); assert.deepEqual(await a.pendingMutations(),[]);
+});
+
+test('legacy held writer scope is derived without releasing it; independent admission retains original stop ownership', async () => {
+  const cfg=config(), store=new Store(cfg), coordinator=new Coordinator(cfg), command=payload();
+  await store.prepareMutation('session:42:legacy',command,beforeSnapshot);
+  await store.updatePending(state=>{for(const row of Object.values(state.entries)) delete row.scope;return state;});
+  const legacy=owner({principal:'session:42:legacy',operationId:command.operationId,nonce:randomUUID(),startedAt:new Date().toISOString()});
+  await store.immutable(`writer-requests/${legacy.requestId}`,legacy);
+  await store.blobs.setJSON(store.prefix+'writer',{binding:store.binding,state:'held',owner:legacy},{onlyIfNew:true});
+  const saved=await store.pendingMutations();
+  const independent=await coordinator.acquire(owner({identity:99,principal:'session:99:independent',scope:mutationScope(payload({targetId:11}),{snapshot:{Id:11,Type:'MediaItem'}})}));
+  assert.equal((await coordinator.inspect({operationId:command.operationId})).state,'held');
+  assert.deepEqual(await store.pendingMutations(),saved);
+  await coordinator.assertHeld(independent);
+  await coordinator.releaseAbandoned(legacy.requestId,42);
+  await coordinator.assertHeld(independent);
+  assert.deepEqual(await store.pendingMutations(),saved,'Releasing a stopped writer does not clear its uncertain native intent');
+  await coordinator.releaseOwned(independent);
+});
+
+test('empty read-only coordination does not block a held writer or take its ownership', async () => {
+  const cfg=config(), a=new Coordinator(cfg), held=await a.acquire(owner());
+  await new Coordinator(cfg).run(async guard=>guard.assertOwner(),owner({scope:{version:1,resources:[]}}));
+  await a.assertHeld(held); await a.releaseOwned(held);
+});
+
+test('malformed held legacy indexes never become an implicitly released owner', async () => {
+  for (const extra of [{owner:null},{}, {owner:[]}]) {
+    const cfg=config(), store=new Store(cfg), value={binding:store.binding,state:'held',...extra};
+    await store.blobs.setJSON(store.prefix+'writer',value,{onlyIfNew:true});
+    const coordinator=new Coordinator(cfg);
+    await rejectsCode(coordinator.inspect(),'coordinator_state_invalid');
+    await rejectsCode(coordinator.acquire(owner({scope:mutationScope(payload(),beforeSnapshot)})),'coordinator_state_invalid');
+    assert.deepEqual((await store.read('writer')).data,value);
+  }
+});
+
+test('legacy held plan derives captured ancestry from each prepared operation', async () => {
+  const cfg=config(), store=new Store(cfg), coordinator=new Coordinator(cfg), principal='session:42:legacy-plan';
+  const command=payload({targetId:300,type:'TimelineEntry'}), captured={snapshot:{Id:300,Type:'TimelineEntry',ParentId:100,Name:'entry',MediaItem:200}};
+  await store.prepareMutation(principal,command,captured);
+  const planId=randomUUID(); await store.savePlan({id:planId,principal,requestHash:hash('plan'),steps:[{payload:command}]});
+  const legacy=owner({principal,planId,nonce:randomUUID(),startedAt:new Date().toISOString()});
+  await store.immutable(`writer-requests/${legacy.requestId}`,legacy);
+  await store.blobs.setJSON(store.prefix+'writer',{binding:store.binding,state:'held',owner:legacy},{onlyIfNew:true});
+  const rename=mutationScope(payload({targetId:100,type:'Timeline',fields:{Name:'renamed'}}),{snapshot:{Id:100,Type:'Timeline',ParentId:2,Name:'before'}});
+  await rejectsCode(coordinator.acquire(owner({identity:99,principal:'session:99:other',scope:rename})),'coordinator_busy');
+  const unrelated=await coordinator.acquire(owner({scope:mutationScope(payload({targetId:999}),{snapshot:{Id:999,Type:'MediaItem'}})}));
+  await coordinator.assertHeld(unrelated); await coordinator.releaseOwned(unrelated);
+  assert.equal((await coordinator.inspect({planId})).owner.requestId,legacy.requestId);
 });

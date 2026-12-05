@@ -15,25 +15,44 @@ const executablePath = process.env.M0_CHROMIUM_EXECUTABLE_PATH || path.join(proc
 const FRONTEND = 'https://localhost:8080', ROOT = '/Root/Content/timelines', CONTAINER = 'timeline-local-app-1';
 const transientReads = process.argv.includes('--transient-image-reads');
 const accountBoundRecovery = process.argv.includes('--account-bound-recovery');
+const heldConflictingWriter = process.argv.includes('--held-conflicting-writer');
 if (accountBoundRecovery && transientReads) throw new Error('Run account-bound recovery and transient-read scenarios separately.');
 const docker = (args, input) => execFileSync('docker', args, { input, encoding: 'utf8', windowsHide: true, timeout: 120000, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
 const uuid = crypto.randomUUID(), prefix = 'q-pending-image-' + uuid;
 const directory = path.join(local.ROOT, 'pending-image-recovery', uuid);
 fs.mkdirSync(directory, { recursive: true });
-const report = { version: 1, startedAt: new Date().toISOString(), passed: false, prefix,
-  limitations: 'A synthetic stopped old-session journal fixture, not a real interrupted cloud write. Real Docker gateway, OIDC, current SenseNet ACL, recovery and publication.', checks: [] };
+const report = { version: 1, startedAt: new Date().toISOString(), passed: false, prefix, heldConflictingWriter,
+  limitations: heldConflictingWriter
+    ? 'A synthetic stopped old-session invocation with its scoped writer deliberately retained, not a real interrupted cloud write. Synchronous seed-process exit proves the fixture invocation stopped; no timer is used. Real Docker gateway, OIDC, current SenseNet ACL, recovery and publication.'
+    : 'A synthetic stopped old-session journal fixture with its writer released, not a real interrupted cloud write. Real Docker gateway, OIDC, current SenseNet ACL, recovery and publication.', checks: [] };
 const fixtures = [], accounts = local.readAccounts();
 let browser, page, seeded = false, recovered = false;
 let storeDirectory;
 const save = () => fs.writeFileSync(path.join(directory, 'report.json'), JSON.stringify(report, null, 2));
 const typeNames = value => (Array.isArray(value) ? value : value?.results || []).map(type => typeof type === 'string' ? type : type.Name).sort();
+function readLocalState(key) {
+  try { const file = path.join(storeDirectory, key); assert.ok(fs.statSync(file).size <= 20 * 1024 * 1024); return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
 function localStateIsIdle() {
-  const read = key => {
-    try { const file = path.join(storeDirectory, key); assert.ok(fs.statSync(file).size <= 20 * 1024 * 1024); return JSON.parse(fs.readFileSync(file, 'utf8')); }
-    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-  };
-  const writer = read('writer'), pending = read('pending-mutations');
+  const writer = readLocalState('writer'), pending = readLocalState('pending-mutations');
   return (!writer || writer.state === 'released') && Object.keys(pending?.entries || {}).length === 0;
+}
+function assertOriginalPending(label) {
+  const principal = 'session:' + report.seedIntent.identity + ':' + report.seedIntent.oldSessionHash;
+  const rows = Object.values(readLocalState('pending-mutations')?.entries || {}).filter(row => row.principal === principal && row.operation_id === report.seed.operationId);
+  assert.equal(rows.length, 1, 'The original pending fixture must remain present: ' + label);
+  assert.equal(rows[0].state, 'pending'); assert.equal(rows[0].result, null);
+  assert.equal(sha256(Buffer.from(JSON.stringify(rows[0]))), report.seed.pendingFingerprint, 'The complete original pending row must remain byte-for-byte unchanged: ' + label);
+  if (heldConflictingWriter) {
+    const writer = readLocalState('writer'), holder = writer?.owners?.[report.seed.requestId];
+    assert.equal(writer?.state, 'held'); assert.ok(holder, 'The original held writer must remain present: ' + label);
+    assert.equal(holder.identity, report.seedIntent.identity); assert.equal(holder.principal, principal);
+    assert.equal(holder.operationId, report.seed.operationId); assert.equal(holder.requestId, report.seed.requestId);
+    assert.deepEqual(holder.scope, report.seed.scope);
+    assert.equal(sha256(Buffer.from(JSON.stringify(holder))), report.seed.heldFingerprint, 'The exact original scoped writer owner must remain unchanged: ' + label);
+  }
+  report.pendingPreservation ??= []; report.pendingPreservation.push(label); save();
 }
 const count = async () => Number((await local.request(local.REPOSITORY + '/OData.svc/Root/Content?' + new URLSearchParams({ query: '+InTree:' + ROOT + ' .AUTOFILTERS:OFF .LIFESPAN:OFF', $top: '1', $inlinecount: 'allpages', $select: 'Id', metadata: 'no' }), { account: accounts.admin })).value.d.__count);
 async function create(parent, type, suffix, fields) {
@@ -75,6 +94,12 @@ async function preview(panel) {
   await panel.getByRole('button', { name: 'Generate preview', exact: true }).click();
   await panel.locator('[data-poster-fan][aria-label="Generated image preview"]').waitFor();
 }
+async function nativeTree(timeline) {
+  const response = await local.request(local.REPOSITORY + '/OData.svc/Root/Content?' + new URLSearchParams({ query: '+InTree:' + JSON.stringify(timeline.Path) + ' .AUTOFILTERS:OFF .LIFESPAN:OFF', $select: 'Id,ParentId,Name,Path,Type,Description,ModificationDate,Version', $orderby: 'Id', $top: '201', metadata: 'no' }), { account: accounts.admin });
+  assert.equal(response.status, 200); const value = response.value.d;
+  assert.ok(Array.isArray(value.results)); assert.ok(value.results.length < 201);
+  return value.results;
+}
 async function run() {
   local.assertLocal(local.REPOSITORY);
   const inspect = JSON.parse(docker(['inspect', '--format', '{"project":"{{index .Config.Labels "com.docker.compose.project"}}","service":"{{index .Config.Labels "com.docker.compose.service"}}","image":"{{.Config.Image}}","running":{{.State.Running}}}', CONTAINER]));
@@ -92,14 +117,37 @@ async function run() {
     for (const item of [oldTimeline, newTimeline, media]) await permissions(item.Id, [{ identity: '/Root/IMS/BuiltIn/Portal/Visitor', ...READ_PERMISSIONS }, { identity: accounts.editor.path, ...WRITE_PERMISSIONS }]);
     for (const item of [oldTimeline, newTimeline]) await create(item.Path, 'TimelineEntry', item.Id + '-entry', { DisplayName: 'Poster', Position: 1, MediaItem: [media.Id] });
     const ownerProjection = { $select: 'Id,Name,DisplayName,Description,AllowedChildTypes,ModificationDate,Version', $expand: 'AllowedChildTypes', metadata: 'no' };
-    const originalOwner = await local.api(newTimeline.Id, { account: accounts.admin, query: ownerProjection });
-    if (accountBoundRecovery) {
-      report.parentAllowedTypes = typeNames(originalOwner.AllowedChildTypes); save();
-      const effective = await local.api(newTimeline.Id, { operation: 'EffectiveAllowedChildTypes', account: accounts.admin, query: { $select: 'Name', metadata: 'no' } });
-      report.effectiveParentAllowedTypes = typeNames(effective); save();
+    const parents = new Map(); report.parents = [];
+    for (const timeline of [oldTimeline, newTimeline]) {
+      const owner = await local.api(timeline.Id, { account: accounts.admin, query: ownerProjection });
+      const effective = await local.api(timeline.Id, { operation: 'EffectiveAllowedChildTypes', account: accounts.admin, query: { $select: 'Name', metadata: 'no' } });
+      const effectiveTypes = typeNames(effective);
       // SenseNet includes its special SystemFolder in the effective list even
       // though ordinary child content is restricted to TimelineEntry.
-      assert.deepEqual(typeNames(effective).filter(type => type !== 'SystemFolder'), ['TimelineEntry']);
+      assert.deepEqual(effectiveTypes.filter(type => type !== 'SystemFolder'), ['TimelineEntry']);
+      parents.set(timeline.Id, { owner, effectiveTypes });
+      report.parents.push({ id: timeline.Id, allowedTypes: typeNames(owner.AllowedChildTypes), effectiveTypes });
+    }
+    report.originalSha256 = sha256(original); save();
+    const originalOldTree = await nativeTree(oldTimeline);
+    async function assertPublished(timeline) {
+      const presentation = await api('/content/' + timeline.Id + '/image-presentation/editor');
+      assert.equal(presentation.state, 'active'); assert.equal(presentation.variants.length, 3);
+      const afterOwner = await local.api(timeline.Id, { account: accounts.admin, query: ownerProjection });
+      assert.deepEqual(afterOwner, parents.get(timeline.Id).owner, 'Publishing must preserve parent fields, allowed types and version');
+      const effective = await local.api(timeline.Id, { operation: 'EffectiveAllowedChildTypes', account: accounts.admin, query: { $select: 'Name', metadata: 'no' } });
+      assert.deepEqual(typeNames(effective), parents.get(timeline.Id).effectiveTypes);
+      const storage = await local.api(timeline.Path + '/(images)', { account: accounts.admin, query: { $select: 'Id,Type,IsSystemContent', metadata: 'no' } });
+      assert.equal(storage.Type, 'SystemFolder'); assert.equal(storage.IsSystemContent, true);
+      assert.equal((await nativeTree(timeline)).filter(row => row.Type === 'File').length, 3);
+    }
+    async function expectConflict(panel, label) {
+      await preview(panel); await panel.getByRole('button', { name: 'Publish', exact: true }).click();
+      await panel.getByRole('alert').filter({ hasText: 'blocked before writing' }).waitFor({ timeout: 120000 });
+      assert.equal(await panel.getByRole('button', { name: 'Retry publication', exact: true }).count(), 0);
+      assert.equal(await panel.locator('.image-editor-candidates input').first().isEnabled(), true);
+      assert.deepEqual(await nativeTree(oldTimeline), originalOldTree, 'A conflicting publication must dispatch no native owner, folder or file mutation');
+      assertOriginalPending(label); report.checks.push(label);
     }
     browser = await playwright.chromium.launch({ headless: true, executablePath });
     const wire = []; let hasPermissionRequests = 0, sessionHash;
@@ -122,46 +170,37 @@ async function run() {
     // Find the already running local launcher's emulator configuration INSIDE
     // its container. Neither its token nor any user credential leaves stdout.
     // Use the real Store/Coordinator CAS API, never edit live journal files.
-    const seedCode = `import fs from 'node:fs';import {Store,hash} from './client/api/store.mjs';import {Coordinator} from './client/api/coordinator.mjs';import {loadConfig} from './client/api/config.mjs';import {imageOperationId} from './client/api/image-assets.mjs';
+    const seedCode = `import fs from 'node:fs';import {createHash} from 'node:crypto';import {Store,hash} from './client/api/store.mjs';import {Coordinator} from './client/api/coordinator.mjs';import {loadConfig} from './client/api/config.mjs';import {imageOperationId} from './client/api/image-assets.mjs';import {mutationScope,validateScope} from './client/api/mutation-scopes.mjs';
 const input=JSON.parse(fs.readFileSync(0,'utf8'));let found;for(const pid of fs.readdirSync('/proc').filter(p=>/^\\d+$/.test(p))){try{const pairs=fs.readFileSync('/proc/'+pid+'/environ','utf8').split('\\0'),env=Object.fromEntries(pairs.filter(p=>p.includes('=')).map(p=>[p.slice(0,p.indexOf('=')),p.slice(p.indexOf('=')+1)]));if(env.TIMELINE_LOCAL_BLOB_ENDPOINT&&env.TIMELINE_LOCAL_PROFILE==='true'){found=env;break;}}catch{}}
 if(!found)throw Error('Existing local emulator unavailable');Object.assign(process.env,found);const config=loadConfig();if(!config.local||config.repositoryUrl!=='https://localhost:41016'||config.authority!=='https://localhost:41017'||config.blobOptions.siteID!=='timeline-theories-m0-local')throw Error('Local fixture binding rejected');
 if(!input.owner.Name.startsWith('q-pending-image-')||input.owner.Path!=='/Root/Content/timelines/Timelines/'+input.owner.Name)throw Error('Fixture owner rejected');
 const store=new Store(config),coordinator=new Coordinator(config);if((await store.pendingMutations()).length||(await coordinator.inspect()).state==='held')throw Error('Pre-existing pending writer must be preserved');
 const principal='session:'+input.identity+':'+input.oldSessionHash,operationId=imageOperationId(principal,input.generationId+':draft','image-draft');
 const payload={operationId,action:'image-draft',targetId:input.owner.Id,generationId:input.generationId,expectedRevision:input.owner.revision,manifest:{schemaVersion:1,kind:'timeline-composite',projectPath:config.projectRoot,ownerId:input.owner.Id,generationId:input.generationId,sourceIds:[input.sourceId],recipe:{template:'poster-strip-v1',sourceIds:[input.sourceId],seed:1},sourceStamps:[{id:input.sourceId,stamp:hash('local-fixture')}],variants:[]}};payload.requestHash=hash(payload);
-await coordinator.run(async()=>{if((await store.pendingMutations()).length)throw Error('Concurrent pending writer');await store.prepareMutation(principal,payload,{owner:input.owner});},{requestId:input.requestId,identity:input.identity,principal,operationId});
-await coordinator.run(async()=>{},{requestId:input.laterRequestId,identity:input.identity,principal:'session:'+input.identity+':'+hash('later-local-fixture')});
-console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrites:0}));`;
+const before={owner:input.owner},scope=mutationScope(payload,before,{legacy:true});
+if(!scope.resources.length||scope.resources.some(resource=>resource.key==='project'))throw Error('The legacy fixture must have a bounded owner/source scope');
+const options={requestId:input.requestId,identity:input.identity,principal,operationId,scope};
+const prepare=async()=>{if((await store.pendingMutations()).length)throw Error('Concurrent pending writer');await store.prepareMutation(principal,payload,before);
+// Test-only legacy fixture: preserve payload/key/before-state and remove only
+// the new optional scope metadata through the Store CAS API, never a blob edit.
+await store.updatePending(state=>{const rows=Object.values(state.entries);if(rows.length!==1||rows[0].principal!==principal||rows[0].operation_id!==operationId)throw Error('Only this exact synthetic fixture may emulate the legacy schema');delete rows[0].scope;return state;});};
+if(input.heldConflictingWriter){await coordinator.acquire(options);await prepare();}else await coordinator.run(prepare,options);
+const readOnlyScope=validateScope({version:1,resources:[]});if(readOnlyScope.resources.length)throw Error('The read-only no-op scope must stay empty');
+await coordinator.run(async()=>{},{requestId:input.laterRequestId,identity:input.identity,principal:'session:'+input.identity+':'+hash('later-local-fixture'),scope:readOnlyScope});
+const pending=(await store.pendingMutations()).find(row=>row.principal===principal&&row.operation_id===operationId);if(!pending)throw Error('Seeded pending row unavailable');
+let heldFingerprint;if(input.heldConflictingWriter){const state=await coordinator.inspect({operationId}),raw=(await coordinator.record())?.data?.owners?.[input.requestId];if(state.state!=='held'||state.owner?.requestId!==input.requestId||!raw||raw.principal!==principal||raw.identity!==input.identity||raw.operationId!==operationId||hash(raw.scope)!==hash(scope))throw Error('The empty-scope no-op must preserve the exact original held owner and scope');heldFingerprint=createHash('sha256').update(JSON.stringify(raw)).digest('hex');}
+console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrites:0,scope,pendingFingerprint:createHash('sha256').update(JSON.stringify(pending)).digest('hex'),...(heldFingerprint?{heldFingerprint}:{})}));`;
     assert.match(sessionHash, /^[a-f0-9]{64}$/);
     const oldSessionHash = sessionHash;
-    const seedInput = { owner, identity: identity.Id, sourceId: media.Id, generationId: crypto.randomUUID(), requestId: crypto.randomUUID(), laterRequestId: crypto.randomUUID(), oldSessionHash };
+    const seedInput = { owner, identity: identity.Id, sourceId: media.Id, generationId: crypto.randomUUID(), requestId: crypto.randomUUID(), laterRequestId: crypto.randomUUID(), oldSessionHash, heldConflictingWriter };
     // Persist the exact intent BEFORE dispatch. A lost seed acknowledgement
     // must preserve the fixture rather than delete a potentially pending owner.
     report.seedIntent = seedInput; seeded = true; save();
-    report.seed = JSON.parse(docker(['exec', '-i', CONTAINER, 'node', '--input-type=module', '-e', seedCode], JSON.stringify(seedInput))); save();
-    if (accountBoundRecovery) {
-      await context.close(); context = await signIn(accounts.admin, observeRequest);
-      panel = await openEditor(oldTimeline);
-      const foreign = await recoveryApi('/images/recovery/pending');
-      assert.equal(foreign.status, 200); assert.equal(foreign.value.pendingState, 'unavailable');
-      assert.equal(foreign.value.account.name, accounts.admin.username); assert.deepEqual(foreign.value.data, []);
-      assert.equal(JSON.stringify(foreign.value).includes(report.seed.operationId), false);
-      assert.equal((await recoveryApi('/images/recovery', { operationId: report.seed.operationId }, seedInput.generationId + ':draft')).status, 404);
-      const foreignPanel = panel.locator('details.image-editor-recovery'); await foreignPanel.locator('summary').click();
-      await foreignPanel.getByRole('button', { name: 'Check my unfinished publications', exact: true }).click();
-      await foreignPanel.getByText(/cannot be recovered.*account|not recoverable.*account|original backend account/i).waitFor();
-      await panel.screenshot({ path: path.join(directory, 'foreign-account.png') });
-      report.checks.push('Different real OIDC account with owner Save sees no foreign draft or references; exact guessed recovery is 404');
-      await context.close(); context = await signIn(accounts.editor, observeRequest); panel = await openEditor(newTimeline);
-      assert.notEqual(sessionHash, oldSessionHash, 'Recovery must use a genuinely renewed backend credential');
-      report.renewedCredentialVerified = true;
-      await permissions(oldTimeline.Id, [{ identity: accounts.editor.path, Save: 'deny' }]);
-      const denied = await recoveryApi('/images/recovery/pending');
-      assert.equal(denied.value.pendingState, 'unavailable'); assert.deepEqual(denied.value.data, []);
-      assert.equal((await recoveryApi('/images/recovery', { operationId: report.seed.operationId }, seedInput.generationId + ':draft')).status, 403);
-      await permissions(oldTimeline.Id, [{ identity: accounts.editor.path, ...WRITE_PERMISSIONS }]);
-      report.checks.push('Original account in a separate renewed OIDC session cannot discover/recover after Save revocation; restored own fixture ACL enables discovery');
-    }
+    report.seed = JSON.parse(docker(['exec', '-i', CONTAINER, 'node', '--input-type=module', '-e', seedCode], JSON.stringify(seedInput)));
+    // execFileSync returned only after this exact seed invocation exited. A
+    // retained scoped owner does not imply a running process or elapsed-time proof.
+    report.seedInvocationExited = true; save();
+    assertOriginalPending('Seeded original stopped legacy intent retains its exact original principal and key');
     await preview(panel);
     if (transientReads) {
       await panel.locator('.image-editor-candidates [data-image-state="loaded"]').waitFor();
@@ -183,10 +222,40 @@ console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrit
       await preview(panel);
     }
     await panel.getByRole('button', { name: 'Publish', exact: true }).click();
-    await panel.getByRole('alert').filter({ hasText: 'blocked before writing' }).waitFor({ timeout: 120000 });
-    assert.equal(await panel.getByRole('button', { name: 'Retry publication', exact: true }).count(), 0);
-    assert.equal(await panel.locator('.image-editor-candidates input').first().isEnabled(), true);
-    report.checks.push('Older pending draft blocks a different timeline without a false current-operation lock');
+    await panel.locator('.image-editor-state').filter({ hasText: /^Published$/ }).waitFor({ timeout: 180000 });
+    await assertPublished(newTimeline);
+    assertOriginalPending('Independent real three-variant publication leaves the original stopped pending row unchanged');
+    assert.deepEqual(await nativeTree(oldTimeline), originalOldTree);
+    report.checks.push('A stopped pending draft does not block real three-variant publication on another timeline using the same original sources');
+    await panel.screenshot({ path: path.join(directory, 'independent-published.png') });
+    if (accountBoundRecovery) {
+      await context.close(); context = await signIn(accounts.admin, observeRequest);
+      panel = await openEditor(oldTimeline);
+      const foreign = await recoveryApi('/images/recovery/pending');
+      assert.equal(foreign.status, 200); assert.equal(foreign.value.pendingState, 'unavailable');
+      assert.equal(foreign.value.account.name, accounts.admin.username); assert.deepEqual(foreign.value.data, []);
+      assert.equal(JSON.stringify(foreign.value).includes(report.seed.operationId), false);
+      assert.equal((await recoveryApi('/images/recovery', { operationId: report.seed.operationId }, seedInput.generationId + ':draft')).status, 404);
+      assertOriginalPending('Foreign Admin discovery and guessed exact-key recovery do not alter the original pending intent');
+      const foreignPanel = panel.locator('details.image-editor-recovery'); await foreignPanel.locator('summary').click();
+      await foreignPanel.getByRole('button', { name: 'Check my unfinished publications', exact: true }).click();
+      await foreignPanel.getByText(/cannot be recovered.*account|not recoverable.*account|original backend account/i).waitFor();
+      await expectConflict(panel, 'Different real Admin account with owner Save cannot publish conflicting changes to the pending timeline or adopt its draft');
+      await panel.screenshot({ path: path.join(directory, 'foreign-account.png') });
+      report.checks.push('Different real OIDC account with owner Save sees no foreign draft or references; exact guessed recovery is 404');
+      await context.close(); context = await signIn(accounts.editor, observeRequest); panel = await openEditor(newTimeline);
+      assert.notEqual(sessionHash, oldSessionHash, 'Recovery must use a genuinely renewed backend credential');
+      report.renewedCredentialVerified = true;
+      await permissions(oldTimeline.Id, [{ identity: accounts.editor.path, Save: 'deny' }]);
+      const denied = await recoveryApi('/images/recovery/pending');
+      assert.equal(denied.value.pendingState, 'unavailable'); assert.deepEqual(denied.value.data, []);
+      assert.equal((await recoveryApi('/images/recovery', { operationId: report.seed.operationId }, seedInput.generationId + ':draft')).status, 403);
+      assertOriginalPending('Renewed original account without current Save cannot discover or recover the original pending intent');
+      await permissions(oldTimeline.Id, [{ identity: accounts.editor.path, ...WRITE_PERMISSIONS }]);
+      report.checks.push('Original account in a separate renewed OIDC session cannot discover/recover after Save revocation; restored own fixture ACL enables discovery');
+    }
+    panel = await openEditor(oldTimeline);
+    await expectConflict(panel, 'Original account cannot publish conflicting changes to its pending timeline before exact original-operation recovery');
     const recovery = panel.locator('details.image-editor-recovery'); await recovery.locator('summary').click();
     await recovery.getByRole('button', { name: 'Check my unfinished publications', exact: true }).click();
     await recovery.getByRole('combobox').waitFor({ timeout: 120000 });
@@ -197,33 +266,27 @@ console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrit
     assert.equal(await recovery.getByRole('button', { name: 'Close original failed attempt', exact: true }).isEnabled(), false);
     await recovery.getByRole('button', { name: 'Check original saved outcome', exact: true }).click();
     await recovery.getByRole('status').filter({ hasText: 'still unconfirmed' }).waitFor({ timeout: 120000 });
+    assertOriginalPending('Read-only saved-outcome check leaves the original pending intent unchanged');
     const beforeClose = wire.length;
+    assert.equal(report.seedInvocationExited, true, 'Attest the exact completed seed process, never a timeout');
     await recovery.getByRole('checkbox').check();
     await recovery.getByRole('button', { name: 'Close original failed attempt', exact: true }).click();
     await recovery.getByRole('status').filter({ hasText: 'failed attempt is closed' }).waitFor({ timeout: 120000 }); recovered = true;
     assert.equal(await panel.getByRole('alert').count(), 0, 'Successful original recovery clears the old error.');
     assert.deepEqual(wire.slice(beforeClose).filter(item => item.method !== 'GET'), [{ method: 'POST', path: '/api/v1/images/recovery' }]);
     const afterOwner = await api('/content/' + oldTimeline.Id); assert.equal(afterOwner.revision, owner.revision);
-    report.checks.push('Renewed owner session discovers the original draft; exact registered request closure changes no owner content and sends no upload');
+    report.checks.push('Original owner discovers the exact old-session draft; explicit stopped registered request closure changes no owner content and sends no upload');
     await panel.screenshot({ path: path.join(directory, 'recovered.png') });
     await page.reload(); await page.getByTitle('Edit Timeline', { exact: true }).click(); panel = page.locator('section.image-editor');
     await panel.getByRole('button', { name: 'Generate preview', exact: true }).waitFor();
     await preview(panel); await panel.getByRole('button', { name: 'Publish', exact: true }).click();
     await panel.locator('.image-editor-state').filter({ hasText: /^Published$/ }).waitFor({ timeout: 180000 });
-    const presentation = await api('/content/' + newTimeline.Id + '/image-presentation/editor'); assert.equal(presentation.state, 'active'); assert.equal(presentation.variants.length, 3);
-    if (accountBoundRecovery) {
-      const afterOwner = await local.api(newTimeline.Id, { account: accounts.admin, query: ownerProjection });
-      assert.deepEqual(afterOwner, originalOwner, 'Publishing must preserve parent fields, allowed types and version');
-      const afterEffective = await local.api(newTimeline.Id, { operation: 'EffectiveAllowedChildTypes', account: accounts.admin, query: { $select: 'Name', metadata: 'no' } });
-      assert.deepEqual(typeNames(afterEffective), report.effectiveParentAllowedTypes);
-      const storage = await local.api(newTimeline.Path + '/(images)', { account: accounts.admin, query: { $select: 'Id,Type,IsSystemContent', metadata: 'no' } });
-      assert.equal(storage.Type, 'SystemFolder'); assert.equal(storage.IsSystemContent, true);
-      report.checks.push('Real native SystemFolder publication succeeds with ordinary children restricted to TimelineEntry; parent fields/settings/version unchanged');
-    }
+    await assertPublished(oldTimeline); await assertPublished(newTimeline);
+    report.checks.push('Both real native SystemFolder publications preserve parent fields/version and effective ordinary TimelineEntry restrictions');
     const result = await local.request(local.REPOSITORY + '/binaryhandler.ashx?' + new URLSearchParams({ nodeid: String(media.Id), propertyname: 'CoverImageBin' }), { account: accounts.admin });
     assert.equal(sha256(result.bytes), sha256(original));
     assert.equal(hasPermissionRequests, 0); report.hasPermissionRequests = hasPermissionRequests;
-    report.checks.push('Fresh real publication succeeds after recovery; all three native variants exist and original bytes remain unchanged');
+    report.checks.push('Fresh real publication succeeds on the previously conflicting timeline after recovery; both three-variant native sets exist and original bytes remain unchanged');
     await panel.screenshot({ path: path.join(directory, 'published.png') });
     report.passed = true;
   } catch (error) { report.error = error.message; await page?.screenshot({ path: path.join(directory, 'failure.png'), fullPage: true }).catch(() => {}); throw error; }

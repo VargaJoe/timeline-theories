@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DomainError, assertObject } from '../domain/content.mjs';
-import { assertUuid, hash } from './store.mjs';
+import { assertUuid, hash, pendingMutationScope } from './store.mjs';
+import { mutationScope } from './mutation-scopes.mjs';
 import { imageOperationId } from './image-assets.mjs';
 import { MutationJournal } from './journal.mjs';
 import { imageJobInput } from './image-jobs.mjs';
@@ -48,7 +49,7 @@ async function recoverUnpreparedJob(context, input, key, store, coordinator, sav
   if (!original) throw unavailable();
   if (savedProof && savedProof.jobId !== original.jobId) throw failure('idempotency_conflict', 'The saved absence proof belongs to another image job.');
   if (await store.mutationRow(original.principal, input.operationId)) return { row: await store.recoveryMutation(input.operationId, context.identity.Id, original.principal) };
-  const held = await coordinator.inspect();
+  const held = await coordinator.inspect({ operationId: input.operationId });
   // This branch has no held original writer to release. Even the same operation
   // under another request remains exclusively owned by that invocation.
   if (held.state === 'held') throw failure('coordinator_owner_conflict', 'A claimed pre-journal job cannot release a held writer.');
@@ -67,7 +68,7 @@ async function recoverUnpreparedJob(context, input, key, store, coordinator, sav
     if (await store.mutationRow(original.principal, input.operationId)) throw failure('image_recovery_changed', 'The image journal appeared while saving the stopped-job proof. Retry its normal saved operation recovery.');
     await context.check(); await guard.assertOwner();
     return unpreparedResult(proof);
-  }, { requestId: randomUUID(), identity: context.identity.Id, principal: original.principal, operationId: input.operationId });
+  }, { requestId: randomUUID(), identity: context.identity.Id, principal: original.principal, operationId: input.operationId, scope: mutationScope({action:original.action,targetId:original.targetId},{},{legacy:true}) });
 }
 
 /** A writer can stop before journal.prepare. Its absence is not an image
@@ -84,13 +85,13 @@ async function recoverUnpreparedImage(context, input, key, store, coordinator) {
     // normal recovery path rather than treating an old absence proof as a receipt.
     if (await store.mutationRow(proof.principal, input.operationId)) return { row: await store.recoveryMutation(input.operationId, context.identity.Id, proof.principal) };
     await context.check();
-    const held = await coordinator.inspect();
+    const held = await coordinator.inspect({ operationId: input.operationId });
     // Request UUIDs cannot be reused. An old proof must never release a future writer.
     if (held.state !== 'held' || held.owner?.requestId !== input.stoppedRequestId) return unpreparedResult(proof);
     if (held.owner.operationId !== input.operationId || held.owner.principal !== proof.principal || held.owner.identity !== context.identity.Id) throw failure('coordinator_owner_conflict', 'The held invocation differs from the saved stopped image owner.');
   } else {
     await context.check();
-    const held = await coordinator.inspect();
+    const held = await coordinator.inspect({ operationId: input.operationId });
     if (held.state !== 'held' || held.owner?.operationId !== input.operationId || held.owner.identity !== context.identity.Id) return recoverUnpreparedJob(context, input, key, store, coordinator);
     const principal = held.owner.principal, action = originalAction(principal, key, input.operationId);
     if (await store.mutationRow(principal, input.operationId)) return { row: await store.recoveryMutation(input.operationId, context.identity.Id, principal) };
@@ -133,7 +134,7 @@ async function abandonPreparedImage(context, input, payload, row, store, coordin
   const proof = { operationId: input.operationId, stoppedRequestId: input.stoppedRequestId, identity: context.identity.Id, principal: row.principal };
   const matchesProof = value => value?.operationId === proof.operationId && value.stoppedRequestId === proof.stoppedRequestId && value.identity === proof.identity && value.principal === proof.principal;
   await context.check();
-  const held = await coordinator.inspect(), savedProof = await store.read(stopKey);
+  const held = await coordinator.inspect({ operationId: input.operationId }), savedProof = await store.read(stopKey);
   const exactOwner = held.owner?.requestId === input.stoppedRequestId && held.owner.operationId === input.operationId && held.owner.principal === row.principal && held.owner.identity === context.identity.Id;
   // A past proof never authorizes releasing another invocation, even one for
   // this same operation. History supplies provenance, never a stopped state.
@@ -184,12 +185,12 @@ async function abandonPreparedImage(context, input, payload, row, store, coordin
       if (!(error instanceof DomainError)) throw error;
       return { status: error.status || 409, value: { operationId: input.operationId, confirmed: false, pending: true, repositoryWrites: 0, error: { code: error.code, message: error.message } } };
     }
-  }, { requestId: randomUUID(), identity: context.identity.Id, principal: row.principal, operationId: input.operationId });
+  }, { requestId: randomUUID(), identity: context.identity.Id, principal: row.principal, operationId: input.operationId, scope: pendingMutationScope(row) });
 }
 /** An ordinary retry may inspect bytes while the original writer is held. It
  * never releases that writer, clears its intent or redispatches the upload. */
 export async function observeHeldImage(context, payload, store, coordinator) {
-  const held = await coordinator.inspect();
+  const held = await coordinator.inspect({ operationId: payload.operationId });
   if (held.state !== 'held' || held.owner?.operationId !== payload.operationId || held.owner.principal !== context.principal || held.owner.identity !== context.identity.Id) return;
   const row = await store.mutationRow(context.principal, payload.operationId);
   if (!row) throw failure('coordinator_busy', 'The image invocation is still held; its stopped state must be confirmed by its original backend owner.', { stoppedRequestId: held.owner.requestId, operationId: payload.operationId, operatorMustConfirmStopped: true });
@@ -220,8 +221,9 @@ export async function recoverImage(context, input, idempotencyKey, store, coordi
   if (row.request_hash !== requestHash || hash(original) !== requestHash || imageOperationId(row.principal, idempotencyKey, payload.action) !== input.operationId) throw failure('idempotency_conflict', 'Recovery requires the original exact image operation and Idempotency-Key.');
   if (input.abandon === true) return abandonPreparedImage(context, input, payload, row, store, coordinator);
   await context.check();
-  const held = await coordinator.inspect();
+  const held = await coordinator.inspect({ operationId: input.operationId });
   const stopKey = input.stoppedRequestId && `image-stopped-confirmations/${input.operationId}/${input.stoppedRequestId}`;
+  const stopProof = { operationId: input.operationId, stoppedRequestId: input.stoppedRequestId, identity: context.identity.Id, principal: row.principal };
   if (held.state === 'held') {
     if (held.owner?.operationId !== input.operationId || held.owner.principal !== row.principal || held.owner.identity !== context.identity.Id) throw failure('coordinator_owner_conflict', 'The held invocation belongs to a different image operation or backend identity.');
     if (input.stoppedRequestId === undefined || input.confirmStopped !== true) {
@@ -230,14 +232,18 @@ export async function recoverImage(context, input, idempotencyKey, store, coordi
     }
     assertUuid(input.stoppedRequestId, 'Stopped request ID');
     if (held.owner.requestId !== input.stoppedRequestId) throw failure('coordinator_owner_conflict', 'This is not the exact held image invocation.');
+    // Preserve exact stop authority before release: an independent active owner
+    // keeps the index held with no top-level tombstone if the release ack is lost.
+    await store.immutable(stopKey, stopProof, 'idempotency_conflict');
+    await context.check();
     await coordinator.releaseAbandoned(input.stoppedRequestId, context.identity.Id);
   } else if (input.stoppedRequestId !== undefined) {
     // Idempotent retry after a successful explicit release is allowed only for
-    // the same last owner. An unrelated released invocation cannot be adopted.
+    // the exact saved proof or last owner. Other invocations cannot be adopted.
     const proof = await store.read(stopKey);
     if (!(proof?.data.identity === context.identity.Id && proof.data.principal === row.principal) && (held.owner?.requestId !== input.stoppedRequestId || held.owner.operationId !== input.operationId || held.owner.identity !== context.identity.Id)) throw failure('coordinator_owner_conflict', 'The confirmed stopped request differs from the saved image invocation.');
+    await store.immutable(stopKey, stopProof, 'idempotency_conflict');
   }
-  if (stopKey) await store.immutable(stopKey, { operationId: input.operationId, stoppedRequestId: input.stoppedRequestId, identity: context.identity.Id, principal: row.principal }, 'idempotency_conflict');
   return coordinator.run(async () => {
     await context.check();
     const journal = new MutationJournal(store, row.principal, context.repo);
@@ -247,5 +253,5 @@ export async function recoverImage(context, input, idempotencyKey, store, coordi
       if (!(error instanceof DomainError)) throw error;
       return { status: error.status || 409, value: { operationId: input.operationId, confirmed: false, pending: true, repositoryWrites: 0, error: { code: error.code, message: error.message } } };
     }
-  }, { requestId: randomUUID(), identity: context.identity.Id, principal: row.principal, operationId: input.operationId });
+  }, { requestId: randomUUID(), identity: context.identity.Id, principal: row.principal, operationId: input.operationId, scope: pendingMutationScope(row) });
 }

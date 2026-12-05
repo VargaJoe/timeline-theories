@@ -1,10 +1,11 @@
 # Recovering an old cover publication
 
-An unfinished image draft from an earlier session can hold the application's
-shared pending-write fence. A new publication on another timeline then receives
-`pending_recovery_required`. Retrying that rejected new job cannot finish the
-older operation. Its immutable failure must not be presented as an uncertain
-write belonging to the new image set.
+An unfinished repository write fences only overlapping resources. Independent
+targets remain writable, whether the same account or another account edits them.
+The earlier implementation used a project-wide pending fence and held writer;
+the PR72 follow-up replaces both with identity-independent conflict scopes.
+Retrying a rejected conflicting job cannot finish the older operation, and its
+failure must not be presented as that job's own uncertain native dispatch.
 
 The production report on 2026-11-16 was traced, read-only, to the unfinished
 2026-11-07 Eastrail draft. Deploying new code preserves that journal; deployment
@@ -24,7 +25,9 @@ alone does not resolve the pending native outcome.
    stop evidence. A timeout, an old timestamp, or another released writer does
    not establish this. Only then confirm the checkbox and click
    **Close original failed attempt**.
-5. Prepare a fresh preview and publish. Closure keeps the original artwork,
+5. For an overlapping change, prepare a fresh preview and publish after the
+   conflict finishes or is recovered. Independent changes need no such closure.
+   Closure keeps the original artwork,
    published artwork and partial generated copies; it does not roll them back.
 
 Recovery uses the existing `/images/recovery` endpoint, original operation and
@@ -52,6 +55,51 @@ as proof that an invocation stopped.
 Discovery is `no-store` and writes no aliases, receipts, transfers, coordinator
 records or repository content. Other pending actions and custom agent keys still
 need their original saved plan/key; this is not a general journal reset tool.
+
+## What actually conflicts
+
+Both active invocations and unresolved journal intents use the same resource
+model, independent of user, session and idempotency key. Shared reads and different
+sibling additions can coexist. An exclusive write conflicts with another read or
+write of that resource. The scopes include content revisions, ancestor deletion
+and rename, exact sibling names, timeline membership/order, media references,
+image root initialization, generation mutations and source image reads.
+
+Different image generations under an existing root can be prepared independently.
+Missing-root setup reserves that owner's image root. Different variants within
+one generation are serialized because variant membership/count and sealing are
+shared invariants. Changing an original conflicts with a generation using its
+version; deleting or renaming an ancestor conflicts with its descendants.
+
+The writer record is a single strongly read CAS index of multiple owners. Each
+owner retains its immutable request/identity/nonce/scope while independent owners
+enter or leave. An ETag change caused by an independent writer does not revoke a
+current owner. Release removes only the exact invocation. Preparing a journal row
+checks intersections again inside the pending CAS; a race after admission cannot
+dispatch an overlapping write. The actual before-state scope must also fit inside
+the admitted scope before dispatch.
+
+While scoped owners are held, the legacy top-level `owner` slot stays `null`.
+Only the scoped owner map identifies them. This compatibility fence prevents an
+already running older stop handler from overwriting the whole index to release
+one invocation; old pre-read CAS attempts also lose on the changed ETag. The last
+released owner remains a tombstone only when no active owner remains.
+
+Old payloads, hashes, keys, receipts and pending before-states are preserved.
+Legacy scopes are derived from captured rows, plan steps or bound image-job
+metadata. A legacy image setup/deletion lacking generation evidence conservatively
+fences that owner's image resources. Truly malformed/unverifiable state stays
+closed; a malformed held record is never treated as released. No expiry, timer,
+new key, implicit abandonment or automatic replay is used. Recovery remains
+original-identity/current-ACL bound, even though conflict detection is independent
+of identity. An unresolved write on the same affected content may therefore still
+need its original recovery; unrelated work continues.
+
+Exact stop confirmation is persisted before releasing an original writer. If the
+release acknowledgement is lost while another writer remains active, a renewed
+original session can retry that exact confirmation without borrowing the other
+writer's authority or releasing its resources. Persistence failure or subsequent
+context revocation leaves the original writer held.
 
 ## Account and access when discovery is empty
 
@@ -128,14 +176,15 @@ node scripts/m0-pending-image-recovery-smoke.cjs
 The smoke test creates UUID-owned local SenseNet fixtures and **seeds a synthetic
 stopped old-session journal** through the real Store/Coordinator CAS API inside
 the existing local Docker runtime. It does not fabricate a production receipt
-or edit live journal files. It checks another timeline's rejection/unlocked
-selection, explicit discovery from a renewed real OIDC session, original-key
+or edit live journal files. It checks another timeline's successful independent
+publication while the original intent remains unchanged, rejection/unlocked
+selection on the conflicting timeline, explicit discovery from a renewed real OIDC session, original-key
 reconciliation/closure, then a real fresh publication of three native variants.
 The original binary hash and initial/final repository counts are checked.
 Uncertain own state is preserved on failure. This proves the local recovery/UI
 flow, not an interrupted cloud commit or production stop evidence.
 
-The final successful run is recorded in the ignored project-local report
+An earlier successful run is recorded in the ignored project-local report
 `deployment/.local/pending-image-recovery/81c86292-3a3f-4dff-8195-6101e5de190b/report.json`:
 three acceptance checks passed, zero browser `HasPermission` requests, original
 preserved, 3018 → 3018 records. The full Docker suite passed 469/469 tests; Docker
@@ -179,6 +228,44 @@ run; independent final review found no product-code defects. Run
 `--transient-image-reads` separately; combining the two scenarios is rejected.
 No merge, production publication, production recovery or journal reset was done.
 
+## December 6 conflict-scoped acceptance
+
+```powershell
+docker compose -f compose.local.yaml up -d --build
+node scripts/m0-pending-image-recovery-smoke.cjs --account-bound-recovery
+node scripts/m0-pending-image-recovery-smoke.cjs --account-bound-recovery --held-conflicting-writer
+```
+
+Both runs passed all eight real local acceptance checks. Reports are retained at:
+
+- `deployment/.local/pending-image-recovery/a82ab1a9-2183-4b3e-80f1-cb5650b75a3b/report.json`
+- `deployment/.local/pending-image-recovery/2b93039f-7ea4-48b8-b933-51b19b7dbf26/report.json`
+
+The first keeps the original pending intent after releasing its stopped writer;
+the second deliberately retains both the stopped writer and legacy pending row.
+Another timeline publishes three native variants while those original bindings
+remain unchanged at seven checkpoints, including shared original image reads.
+Both the original account in a renewed session and another real account with
+owner Save are blocked before writing to the conflicting timeline. The foreign
+account cannot discover or adopt the old draft; revoking the original account's
+current Save also denies discovery/recovery. After original-key recovery and
+exact stopped-request confirmation, that same timeline publishes successfully.
+
+Stop evidence is the synthetic seed invocation's actual process exit, not an
+elapsed timeout. The original intent is intentionally seeded through the local
+Store/Coordinator; OIDC sessions, ACL checks, browser/API requests and native
+publication are real. This does not establish a production invocation's stop.
+Each run preserved original binary bytes and both parents' fields/settings/version,
+sent zero browser HasPermission requests, removed only its own UUID fixtures and
+returned the repository count from 3018 to 3018. Screenshots were inspected.
+
+The final Docker suite passed **513/513**; Docker lint and `build:m0` passed.
+Fresh visitor timeline library/detail and media library checks passed with zero
+app errors, writes or HasPermission requests. Scoped CAS regressions also cover
+same/different account holders, legacy scope derivation, immutable pending rows,
+malformed held state and old-handler compatibility. No merge or production
+publication/recovery was performed.
+
 Rövid kézi ellenőrzés a helyi appban:
 
 1. Nyisd meg a `https://localhost:8080` appot, majd egy timeline **Edit Timeline →
@@ -188,6 +275,9 @@ Rövid kézi ellenőrzés a helyi appban:
 3. Saját régi draft új sessionből is megjelenhet, idegen vagy aktuális szerkesztési
    jog nélkül elérhetetlen draft helyett magyarázat jelenjen meg. Műveletet csak az
    eredeti kulccsal és az eredeti request igazolt leállása után zárj le.
-4. Helyreállítás után ellenőrizz újra kézzel, majd készíts új előnézetet és
+4. A fenti helyi tesztben ellenőrizd, hogy a függő mentés mellett egy másik
+   timeline publikálható, az eredeti timeline ütköző mentése viszont ugyanazzal
+   és másik fiókkal is blokkolódik. Az idegen fiók nem veheti át a draftot.
+5. Helyreállítás után ellenőrizz újra kézzel, majd készíts új előnézetet és
    publikálj a saját helyi teszttartalmon. Három képméret jelenjen meg; az eredeti
    kép és a szülő gyermektípus-beállításai maradjanak meg.

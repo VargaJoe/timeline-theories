@@ -147,7 +147,7 @@ export class ImagePublication {
     catch (error) {
       const details = error && typeof error === 'object' && 'details' in error ? error.details as Record<string, unknown> | undefined : undefined;
       const failure = error as { code?: string; status?: number } | undefined;
-      this.writeBlocked = failure?.code === 'pending_recovery_required' && failure.status === 409 && details?.blockedBeforeWrite === true && details.uncertain !== true;
+      this.writeBlocked = ['pending_recovery_required', 'coordinator_busy'].includes(failure?.code || '') && failure?.status === 409 && details?.blockedBeforeWrite === true && details.uncertain !== true;
       const uuid = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
       if (this.writeBlocked) this.recoveryStep = undefined;
       else if (details && uuid(details.operationId) && uuid(details.stoppedRequestId)) this.recoveryStep = { key, operationId: details.operationId, stoppedRequestId: details.stoppedRequestId };

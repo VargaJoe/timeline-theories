@@ -287,12 +287,15 @@ export class ImageAssets {
       await this.addNew(root?.Id ?? owner.Id, root ? 'Folder' : 'SystemFolder');
       await this.assertSources(payload.manifest, { stamps: true, publicOwner: await this.isPublic(owner) });
       if (root) { try { await this.node(root.Path + '/' + payload.generationId); fail('image_generation_exists', 'Resume the original generation request.', 409); } catch (error) { if (error.status !== 404) throw error; } }
-      return { owner };
+      return { owner, root: root ? { Id: root.Id, Path: root.Path } : null };
     }
-    if (payload.action === 'image-delete') return { setId: (await this.deletePreflight(owner, payload.setId)).Id };
+    if (payload.action === 'image-delete') {
+      const set = await this.deletePreflight(owner, payload.setId);
+      return { owner, root: { Id: set.root.Id, Path: set.root.Path }, setId: set.Id, manifest: set.manifest };
+    }
     const set = await this.set(payload.setId, owner.Id, { owner, sealed: false });
     if (payload.action === 'image-seal') await this.assertSources(set.manifest, { stamps: true, publicOwner: await this.isPublic(owner) });
-    return { setId: set.Id, manifest: set.manifest, sealed: set.Sealed };
+    return { owner, root: { Id: set.root.Id, Path: set.root.Path }, setId: set.Id, manifest: set.manifest, sealed: set.Sealed };
   }
   async addNew(id, type) { await this.repo.assert([{ target: id, action: 'create', type }]); }
   async write(payload, transient) {

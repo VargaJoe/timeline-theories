@@ -174,7 +174,7 @@ export async function apply(context, id, key, store) {
   const plan = await store.plan(id, context.principal); await context.check();
   const previous = await store.reserve(context.principal, key, plan);
   if (previous) { await receiptTargets(context,plan,previous); return previous; }
-  await context.journal.assertRecoveryBoundary(plan.steps.map(step=>step.payload.operationId));
+  await context.journal.assertRecoveryBoundary(plan.steps.map(step=>step.payload));
   const receipts = new Map();
   for (const [index, step] of plan.steps.entries()) {
     await context.check();
