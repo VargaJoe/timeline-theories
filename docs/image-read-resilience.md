@@ -65,9 +65,17 @@ Unit regressions cover bounded attempts, a hung body, interrupted streams,
 identity/cancellation boundaries, invalid-data cache purge, large-original chunk
 cancellation, explicit card retry and late preview results.
 
-The owner subsequently closed the historical Eastrail attempt, confirmed by its
-successful recovery request and the current UI. A new production draft job then
-returned HTTP502. Its original intent/key is preserved; its saved result is still
-needed to diagnose that write failure. This remains under investigation separately
-from the verified image-read resilience. The original recovery procedure is in
-[pending-cover-publication-recovery.md](pending-cover-publication-recovery.md).
+## Separate publication limitation
+
+A production draft job subsequently returned HTTP502. Read-only inspection of
+its saved result on 2026-12-05 confirmed `backend_failure` with the message
+`The repository rejected the request.` The gateway did not retain the upstream
+status or exception, so that record does not establish the original rejection's
+cause. The original attempt has since been closed; a later twelve-poster draft
+remains pending.
+
+This release improves image reads and preview preparation; it does not claim to
+fix the separate publication failure. Publication recovery remains a follow-up.
+No saved publication is automatically retried, replaced or unlocked by these
+changes. See [pending-cover-publication-recovery.md](pending-cover-publication-recovery.md)
+for the exact-key recovery procedure.
