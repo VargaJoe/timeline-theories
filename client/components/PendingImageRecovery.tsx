@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { pendingImagePublications, recoverPendingImage, type PendingImagePublication } from '../services/imageRecoveryService';
+import { pendingImagePublications, recoverPendingImage, type PendingImagePublication, type PendingImageDiscovery } from '../services/imageRecoveryService';
 
 /** Explicit recovery survives a page reload without keeping tokens or image
  * bytes in browser storage. A check never automatically closes an attempt. */
 export function PendingImageRecovery({ disabled = false, onResolved }: { disabled?: boolean; onResolved?: () => void }) {
   const [pending, setPending] = useState<PendingImagePublication[]>();
+  const [account, setAccount] = useState<PendingImageDiscovery['account']>();
+  const [pendingState, setPendingState] = useState<PendingImageDiscovery['pendingState']>();
   const [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [error, setError] = useState('');
   const [selected, setSelected] = useState(''), [requestId, setRequestId] = useState(''), [confirmed, setConfirmed] = useState(false);
   const controller = useRef<AbortController>();
@@ -17,10 +19,10 @@ export function PendingImageRecovery({ disabled = false, onResolved }: { disable
   async function discover() {
     if (busy || disabled) return;
     const abort = new AbortController(); controller.current?.abort(); controller.current = abort;
-    setBusy(true); setError(''); setMessage(''); setPending(undefined); choose();
+    setBusy(true); setError(''); setMessage(''); setPending(undefined); setAccount(undefined); setPendingState(undefined); choose();
     try {
-      const items = await pendingImagePublications(abort.signal);
-      if (!abort.signal.aborted) { setPending(items); if (items.length === 1) choose(items[0]); }
+      const result = await pendingImagePublications(abort.signal);
+      if (!abort.signal.aborted) { setPending(result.data); setAccount(result.account); setPendingState(result.pendingState); if (result.data.length === 1) choose(result.data[0]); }
     } catch (caught) { if (!abort.signal.aborted) setError(caught instanceof Error ? caught.message : 'Unfinished publications could not be checked.'); }
     finally { if (!abort.signal.aborted) setBusy(false); }
   }
@@ -32,11 +34,11 @@ export function PendingImageRecovery({ disabled = false, onResolved }: { disable
       const result = await recoverPendingImage(operation, abort.signal, abandon ? { requestId, confirmStopped: true, abandon: true } : {});
       if (abort.signal.aborted) return;
       if (!result.pending) {
-        setPending(items => items?.filter(item => item.operationId !== operation.operationId)); choose();
+        setPending(items => items?.filter(item => item.operationId !== operation.operationId)); setPendingState(undefined); choose();
         onResolved?.();
         const failed = result.abandoned || result.failure || result.notPrepared;
-        setMessage(!failed && result.confirmed ? 'The saved step is confirmed. You can prepare a fresh preview. Existing images are preserved.'
-          : 'The failed attempt is closed. Existing images and unfinished copies are preserved. You can prepare a fresh preview.');
+        setMessage(!failed && result.confirmed ? 'The saved step is confirmed. Existing images are preserved. Check unfinished publications again to see whether another write still needs recovery.'
+          : 'The failed attempt is closed. Existing images and unfinished copies are preserved. Check unfinished publications again to see whether another write still needs recovery.');
       } else setMessage('The saved result is still unconfirmed. No upload was repeated. Verify the original server request has stopped before closing this attempt.');
     } catch (caught) { if (!abort.signal.aborted) setError(caught instanceof Error ? caught.message : 'Publication recovery could not finish.'); }
     finally { if (!abort.signal.aborted) setBusy(false); }
@@ -45,7 +47,9 @@ export function PendingImageRecovery({ disabled = false, onResolved }: { disable
     <summary>Recover an unfinished publication</summary>
     <p>A previous image save can block new publications, including on another timeline. Check your saved attempts here, even after reopening the page.</p>
     <button type="button" disabled={busy || disabled} onClick={() => void discover()}>Check my unfinished publications</button>
-    {pending?.length === 0 && <p>No recoverable unfinished cover drafts were found for your account and current access. Other pending writes need their original plan or key.</p>}
+    {account && <p>Current backend account: <strong>{account.name || 'Unnamed account'}</strong> (#{account.id}).</p>}
+    {pendingState === 'clear' && <p>No unfinished application writes were found at this check.</p>}
+    {pendingState === 'unavailable' && <p>A pending application write cannot be recovered with this backend account and current access. Use the original backend account with current edit access, or recover the write with its original plan or key.</p>}
     {!!pending?.length && <>
       <label>Unfinished publication <select value={selected} disabled={busy || disabled} onChange={event => choose(pending.find(item => item.operationId === event.target.value))}>
         <option value="">Choose a publication</option>

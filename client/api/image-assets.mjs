@@ -3,6 +3,7 @@ import { DomainError, assertId, assertObject } from '../domain/content.mjs';
 import { assertUuid, hash, stableJson } from './store.mjs';
 import { storedCoverMime } from './covers.mjs';
 import { MAX_POSTER_SOURCES } from '../utils/posterStripLayout.mjs';
+import { repositoryFailureDetails } from './repository-diagnostics.mjs';
 
 export const IMAGE_PROTOCOL = 'timeline-image-assets-v1';
 export const IMAGE_STORAGE_NAME = '(images)';
@@ -98,8 +99,7 @@ export class ImageAssets {
   }
   invalidate(id) { this.roots.delete(id); }
   async node(target) { return this.repo.api(target, null, { query: { '$select': projection, metadata: 'no' } }); }
-  async storage(owner, { force = false, fresh = false } = {}) {
-    if (!force && owner.ImageStorageEnabled === false) return null;
+  async storage(owner, { fresh = false } = {}) {
     if (!fresh && this.roots.has(owner.Id)) return this.roots.get(owner.Id);
     let row, name = IMAGE_STORAGE_NAME;
     try { row = await this.node(owner.Path + '/' + name); }
@@ -108,7 +108,7 @@ export class ImageAssets {
       // Existing published sets remain readable until an explicit preserving
       // migration. Never rename or move content as a side effect of reading it.
       name = '_images';
-      try { row = await this.node(owner.Path + '/' + name); } catch (legacyError) { if (legacyError.status === 404) return null; throw legacyError; }
+      try { row = await this.node(owner.Path + '/' + name); } catch (legacyError) { if (legacyError.status === 404) { this.roots.set(owner.Id, null); return null; } throw legacyError; }
     }
     const canonical = name === IMAGE_STORAGE_NAME;
     if (row.Type !== (canonical ? 'SystemFolder' : 'Folder') || canonical && row.IsSystemContent !== true || row.Name !== name || row.Path !== owner.Path + '/' + name || row.ParentId !== owner.Id) fail('image_storage_collision', 'The reserved image folder belongs to different content.', 409);
@@ -119,7 +119,6 @@ export class ImageAssets {
     const result = { ...row, value }; this.roots.set(owner.Id, result); return result;
   }
   async selection(owner) {
-    if (owner.ImageStorageEnabled === false) return { stamp: null, root: null };
     try { const root = await this.storage(owner, { fresh: true }); return { root, stamp: root ? hash({ id: root.Id, description: root.Description }) : null }; }
     catch (error) { if ([400, 403, 404, 409].includes(error.status)) return { stamp: 'blocked', blocked: true }; throw error; }
   }
@@ -268,17 +267,13 @@ export class ImageAssets {
   }
   async ensureStorage(owner, onDispatch) {
     let root = await this.storage(owner, { force: true }); if (root) return root;
-    // SystemFolder is a stock special type, but its CTD must still be visible
-    // to this caller. Refuse before changing any owner child-type settings.
+    // Stock SystemFolder ignores its parent's allowed child types. Its CTD
+    // must still be visible and AddNew must still be authorized for this caller.
     await this.repo.assert([{ target: owner.Id, action: 'create', type: 'SystemFolder' }]);
     const before = hash(ownerData(owner));
     const ownerOriginal = owner.CoverImageBin?.ContentType ? digest(await this.repo.coverBytes(owner.Id, { image: false })) : null;
-    const allowed = await this.repo.api(owner.Id, 'EffectiveAllowedChildTypes', { query: { '$select': 'Name', metadata: 'no' } });
-    if (!Array.isArray(allowed?.results)) fail('backend_contract', 'The owner child-type settings are unavailable.', 502);
-    const names = [...new Set([...allowed.results.map(row => row.Name), 'Folder', 'File'])];
-    if (!owner.ImageStorageEnabled) await this.repo.api(owner.Id, null, { method: 'PATCH', query: { '$select': 'Id', metadata: 'no' }, body: { AllowedChildTypes: names }, onDispatch });
     const after = await this.repo.read(owner.Id, { image: false });
-    if (!after.ImageStorageEnabled || hash(ownerData(after)) !== before || ownerOriginal !== null && digest(await this.repo.coverBytes(owner.Id, { image: false })) !== ownerOriginal) fail('revision_conflict', 'Owner content changed during image storage setup.', 409);
+    if (hash(ownerData(after)) !== before || ownerOriginal !== null && digest(await this.repo.coverBytes(owner.Id, { image: false })) !== ownerOriginal) fail('revision_conflict', 'Owner content changed during image storage setup.', 409);
     const value = { protocol: IMAGE_PROTOCOL, projectPath: this.repo.paths.root, ownerId: owner.Id, activeSetId: null, generationId: null, selectionRevision: randomUUID() };
     await this.repo.api(owner.Id, null, { method: 'POST', query: { '$select': 'Id', metadata: 'no' }, body: { __ContentType: 'SystemFolder', Name: IMAGE_STORAGE_NAME, AllowedChildTypes: ['Folder', 'File'], Description: JSON.stringify(value) }, onDispatch });
     this.invalidate(owner.Id); root = await this.storage(after, { force: true, fresh: true }); return root;
@@ -340,8 +335,8 @@ export class ImageAssets {
       }
       fail('invalid_operation', 'Unsupported image mutation.');
     } catch (error) {
-      if (acknowledged || dispatched) return { ok: false, code: error.code, status: error.status || 502, message: error.message, uncertain: true, completed: [] };
-      if (TRANSPORT_ERRORS.has(error.code)) return { ok: false, code: error.code, status: error.status || 502, message: error.message, uncertain: false, completed: [] };
+      if (acknowledged || dispatched) return { ok: false, code: error.code, status: error.status || 502, message: error.message, uncertain: true, completed: [], ...repositoryFailureDetails(error) };
+      if (TRANSPORT_ERRORS.has(error.code)) return { ok: false, code: error.code, status: error.status || 502, message: error.message, uncertain: false, completed: [], ...repositoryFailureDetails(error) };
       throw error;
     }
   }

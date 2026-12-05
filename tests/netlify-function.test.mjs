@@ -706,12 +706,12 @@ test('pending image discovery is an explicit owner-session-only read with curren
     const capabilities=await (await f.app.handleRequest(f.request('capabilities',{token:null}))).json();
     assert.ok(capabilities.operations.includes('images/recovery/pending'));assert.equal(capabilities.images.recoveryDiscovery.requestRegistrationLimit,200);
     const response=await f.app.handleRequest(f.request('images/recovery/pending'));assert.equal(response.status,200,await response.clone().text());assert.equal(response.headers.get('cache-control'),'no-store');
-    const value=await response.json();assert.deepEqual(value,{data:[{operationId:payload.operationId,ownerId:20,title:'Fixture media',action:'image-draft',idempotencyKey:key,requestIds:[requestId]}]});
+    const value=await response.json();assert.deepEqual(value,{data:[{operationId:payload.operationId,ownerId:20,title:'Fixture media',action:'image-draft',idempotencyKey:key,requestIds:[requestId]}],account:{id:42,name:'AuthenticatedFixture'},pendingState:'recoverable'});
     assert.equal(JSON.stringify(value).includes(principal),false);assert.equal(JSON.stringify(value).includes('before-state'),false);
     const delegated=await f.app.handleRequest(f.request('images/recovery/pending',{token:grant.token}));assert.equal(delegated.status,403);assert.equal((await delegated.json()).error.code,'session_required');
     assert.equal((await f.app.handleRequest(f.request('images/recovery/pending',{token:null}))).status,401);
-    assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending',{token:'other-user'}))).json(),{data:[]});
-    f.state.allowSave=false;assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending'))).json(),{data:[]});
+    assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending',{token:'other-user'}))).json(),{data:[],account:{id:99,name:'AuthenticatedFixture'},pendingState:'unavailable'});
+    f.state.allowSave=false;assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending'))).json(),{data:[],account:{id:42,name:'AuthenticatedFixture'},pendingState:'unavailable'});
     assert.deepEqual(await f.app.store.pendingMutations(),before);assert.equal(f.state.patches,0);assert.equal(f.state.images.uploads,0);assert.equal(f.invocations.length,0);
   } finally {f.app.store.blobs.setJSON=originalSet;}
 });

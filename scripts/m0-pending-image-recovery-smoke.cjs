@@ -14,6 +14,8 @@ const playwright = require(process.env.M0_PLAYWRIGHT_MODULE_PATH || path.join(os
 const executablePath = process.env.M0_CHROMIUM_EXECUTABLE_PATH || path.join(process.env.LOCALAPPDATA, 'ms-playwright/chromium-1234/chrome-win64/chrome.exe');
 const FRONTEND = 'https://localhost:8080', ROOT = '/Root/Content/timelines', CONTAINER = 'timeline-local-app-1';
 const transientReads = process.argv.includes('--transient-image-reads');
+const accountBoundRecovery = process.argv.includes('--account-bound-recovery');
+if (accountBoundRecovery && transientReads) throw new Error('Run account-bound recovery and transient-read scenarios separately.');
 const docker = (args, input) => execFileSync('docker', args, { input, encoding: 'utf8', windowsHide: true, timeout: 120000, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
 const uuid = crypto.randomUUID(), prefix = 'q-pending-image-' + uuid;
 const directory = path.join(local.ROOT, 'pending-image-recovery', uuid);
@@ -24,6 +26,7 @@ const fixtures = [], accounts = local.readAccounts();
 let browser, page, seeded = false, recovered = false;
 let storeDirectory;
 const save = () => fs.writeFileSync(path.join(directory, 'report.json'), JSON.stringify(report, null, 2));
+const typeNames = value => (Array.isArray(value) ? value : value?.results || []).map(type => typeof type === 'string' ? type : type.Name).sort();
 function localStateIsIdle() {
   const read = key => {
     try { const file = path.join(storeDirectory, key); assert.ok(fs.statSync(file).size <= 20 * 1024 * 1024); return JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -41,6 +44,25 @@ async function api(route, method = 'GET', body) {
   const moduleUrl = await page.evaluate(() => performance.getEntriesByType('resource').map(entry => entry.name).find(url => new URL(url).pathname === '/services/nativeApi.ts'));
   assert.ok(moduleUrl);
   return page.evaluate(async ({ moduleUrl, route, method, body }) => (await import(moduleUrl)).nativeRequest(route, { method, ...(body ? { body: JSON.stringify(body) } : {}) }), { moduleUrl, route, method, body });
+}
+async function recoveryApi(route, body, key) {
+  return page.evaluate(async ({ route, body, key }) => {
+    const native = await import('/services/nativeApi.ts');
+    try { const response = await native.nativeResponse(route, { method: body ? 'POST' : 'GET', cache: 'no-store',
+      ...(body ? { body: JSON.stringify(body), headers: { 'Idempotency-Key': key } } : {}) });
+      return { status: response.status, value: await response.json() };
+    } catch (error) { return { status: error.status, code: error.code }; }
+  }, { route, body, key });
+}
+async function signIn(account, observeRequest) {
+  const context = await browser.newContext({ ignoreHTTPSErrors: false, viewport: { width: 1440, height: 1100 } });
+  page = await context.newPage(); if (observeRequest) page.on('request', observeRequest);
+  await page.goto(FRONTEND + '/timelines'); await page.getByRole('button', { name: /Login with/ }).click();
+  await page.waitForURL(url => url.origin === local.AUTHORITY);
+  await page.locator('input[name="Username"],input[type="email"]').first().fill(account.loginUsername || account.username);
+  await page.locator('input[type="password"]').fill(account.password); await page.getByRole('button', { name: /^Login$|^Log in$|^Sign in$/i }).click();
+  await page.waitForURL(url => url.origin === FRONTEND); await page.getByRole('button', { name: /Logout/ }).waitFor();
+  return context;
 }
 async function openEditor(timeline) {
   await page.goto(FRONTEND + '/timelines/' + encodeURIComponent(timeline.Name));
@@ -69,10 +91,23 @@ async function run() {
     await local.upload(ROOT + '/MediaLibrary', { name: media.Name + '.png', contentType: 'MediaItem', contentId: media.Id, field: 'CoverImageBin', bytes: original, mime: 'image/png', account: accounts.admin });
     for (const item of [oldTimeline, newTimeline, media]) await permissions(item.Id, [{ identity: '/Root/IMS/BuiltIn/Portal/Visitor', ...READ_PERMISSIONS }, { identity: accounts.editor.path, ...WRITE_PERMISSIONS }]);
     for (const item of [oldTimeline, newTimeline]) await create(item.Path, 'TimelineEntry', item.Id + '-entry', { DisplayName: 'Poster', Position: 1, MediaItem: [media.Id] });
+    const ownerProjection = { $select: 'Id,Name,DisplayName,Description,AllowedChildTypes,ModificationDate,Version', $expand: 'AllowedChildTypes', metadata: 'no' };
+    const originalOwner = await local.api(newTimeline.Id, { account: accounts.admin, query: ownerProjection });
+    if (accountBoundRecovery) {
+      report.parentAllowedTypes = typeNames(originalOwner.AllowedChildTypes); save();
+      const effective = await local.api(newTimeline.Id, { operation: 'EffectiveAllowedChildTypes', account: accounts.admin, query: { $select: 'Name', metadata: 'no' } });
+      report.effectiveParentAllowedTypes = typeNames(effective); save();
+      // SenseNet includes its special SystemFolder in the effective list even
+      // though ordinary child content is restricted to TimelineEntry.
+      assert.deepEqual(typeNames(effective).filter(type => type !== 'SystemFolder'), ['TimelineEntry']);
+    }
     browser = await playwright.chromium.launch({ headless: true, executablePath });
-    const context = await browser.newContext({ ignoreHTTPSErrors: false, viewport: { width: 1440, height: 1100 } }); page = await context.newPage();
-    const wire = []; let hasPermissionRequests = 0;
-    page.on('request', request => { const url = new URL(request.url()); if (/\/HasPermission$/i.test(url.pathname)) hasPermissionRequests++; if (url.origin === FRONTEND && url.pathname.startsWith('/api/')) wire.push({ method: request.method(), path: url.pathname }); });
+    const wire = []; let hasPermissionRequests = 0, sessionHash;
+    const observeRequest = request => { const url = new URL(request.url()); if (/\/HasPermission$/i.test(url.pathname)) hasPermissionRequests++; if (url.origin === FRONTEND && url.pathname.startsWith('/api/')) {
+      wire.push({ method: request.method(), path: url.pathname }); const auth = request.headers().authorization;
+      if (auth?.startsWith('Bearer ')) sessionHash = crypto.createHash('sha256').update(auth.slice(7)).digest('hex');
+    } };
+    let context = await signIn(accounts.editor, observeRequest);
     const metadataPattern = '**/api/v1/images/preview-sources', sourcePattern = '**/api/v1/content/' + media.Id + '/cover';
     const faults = { metadata: 0, original: 0 };
     const gatewayFailure = route => route.fulfill({ status: 520, contentType: 'application/json', body: JSON.stringify({ type: 'https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-520/', status: 520, error_code: 520, cloudflare_error: true }) });
@@ -80,11 +115,6 @@ async function run() {
       await page.route(metadataPattern, route => faults.metadata++ === 0 ? gatewayFailure(route) : route.continue());
       await page.route(sourcePattern, route => faults.original++ === 0 ? gatewayFailure(route) : route.continue());
     }
-    await page.goto(FRONTEND + '/timelines'); await page.getByRole('button', { name: /Login with/ }).click();
-    await page.waitForURL(url => url.origin === local.AUTHORITY);
-    await page.locator('input[name="Username"],input[type="email"]').first().fill(accounts.editor.loginUsername || accounts.editor.username);
-    await page.locator('input[type="password"]').fill(accounts.editor.password); await page.getByRole('button', { name: /^Login$|^Log in$|^Sign in$/i }).click();
-    await page.waitForURL(url => url.origin === FRONTEND); await page.getByRole('button', { name: /Logout/ }).waitFor();
     let panel = await openEditor(newTimeline);
     assert.equal(wire.filter(item => item.path === '/api/v1/images/recovery/pending').length, 0, 'Editor mount must not request recovery discovery.');
     const owner = await api('/content/' + oldTimeline.Id);
@@ -97,16 +127,41 @@ const input=JSON.parse(fs.readFileSync(0,'utf8'));let found;for(const pid of fs.
 if(!found)throw Error('Existing local emulator unavailable');Object.assign(process.env,found);const config=loadConfig();if(!config.local||config.repositoryUrl!=='https://localhost:41016'||config.authority!=='https://localhost:41017'||config.blobOptions.siteID!=='timeline-theories-m0-local')throw Error('Local fixture binding rejected');
 if(!input.owner.Name.startsWith('q-pending-image-')||input.owner.Path!=='/Root/Content/timelines/Timelines/'+input.owner.Name)throw Error('Fixture owner rejected');
 const store=new Store(config),coordinator=new Coordinator(config);if((await store.pendingMutations()).length||(await coordinator.inspect()).state==='held')throw Error('Pre-existing pending writer must be preserved');
-const principal='session:'+input.identity+':'+hash(input.oldSession),operationId=imageOperationId(principal,input.generationId+':draft','image-draft');
+const principal='session:'+input.identity+':'+input.oldSessionHash,operationId=imageOperationId(principal,input.generationId+':draft','image-draft');
 const payload={operationId,action:'image-draft',targetId:input.owner.Id,generationId:input.generationId,expectedRevision:input.owner.revision,manifest:{schemaVersion:1,kind:'timeline-composite',projectPath:config.projectRoot,ownerId:input.owner.Id,generationId:input.generationId,sourceIds:[input.sourceId],recipe:{template:'poster-strip-v1',sourceIds:[input.sourceId],seed:1},sourceStamps:[{id:input.sourceId,stamp:hash('local-fixture')}],variants:[]}};payload.requestHash=hash(payload);
 await coordinator.run(async()=>{if((await store.pendingMutations()).length)throw Error('Concurrent pending writer');await store.prepareMutation(principal,payload,{owner:input.owner});},{requestId:input.requestId,identity:input.identity,principal,operationId});
 await coordinator.run(async()=>{},{requestId:input.laterRequestId,identity:input.identity,principal:'session:'+input.identity+':'+hash('later-local-fixture')});
 console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrites:0}));`;
-    const seedInput = { owner, identity: identity.Id, sourceId: media.Id, generationId: crypto.randomUUID(), requestId: crypto.randomUUID(), laterRequestId: crypto.randomUUID(), oldSession: crypto.randomUUID() };
+    assert.match(sessionHash, /^[a-f0-9]{64}$/);
+    const oldSessionHash = sessionHash;
+    const seedInput = { owner, identity: identity.Id, sourceId: media.Id, generationId: crypto.randomUUID(), requestId: crypto.randomUUID(), laterRequestId: crypto.randomUUID(), oldSessionHash };
     // Persist the exact intent BEFORE dispatch. A lost seed acknowledgement
     // must preserve the fixture rather than delete a potentially pending owner.
     report.seedIntent = seedInput; seeded = true; save();
     report.seed = JSON.parse(docker(['exec', '-i', CONTAINER, 'node', '--input-type=module', '-e', seedCode], JSON.stringify(seedInput))); save();
+    if (accountBoundRecovery) {
+      await context.close(); context = await signIn(accounts.admin, observeRequest);
+      panel = await openEditor(oldTimeline);
+      const foreign = await recoveryApi('/images/recovery/pending');
+      assert.equal(foreign.status, 200); assert.equal(foreign.value.pendingState, 'unavailable');
+      assert.equal(foreign.value.account.name, accounts.admin.username); assert.deepEqual(foreign.value.data, []);
+      assert.equal(JSON.stringify(foreign.value).includes(report.seed.operationId), false);
+      assert.equal((await recoveryApi('/images/recovery', { operationId: report.seed.operationId }, seedInput.generationId + ':draft')).status, 404);
+      const foreignPanel = panel.locator('details.image-editor-recovery'); await foreignPanel.locator('summary').click();
+      await foreignPanel.getByRole('button', { name: 'Check my unfinished publications', exact: true }).click();
+      await foreignPanel.getByText(/cannot be recovered.*account|not recoverable.*account|original backend account/i).waitFor();
+      await panel.screenshot({ path: path.join(directory, 'foreign-account.png') });
+      report.checks.push('Different real OIDC account with owner Save sees no foreign draft or references; exact guessed recovery is 404');
+      await context.close(); context = await signIn(accounts.editor, observeRequest); panel = await openEditor(newTimeline);
+      assert.notEqual(sessionHash, oldSessionHash, 'Recovery must use a genuinely renewed backend credential');
+      report.renewedCredentialVerified = true;
+      await permissions(oldTimeline.Id, [{ identity: accounts.editor.path, Save: 'deny' }]);
+      const denied = await recoveryApi('/images/recovery/pending');
+      assert.equal(denied.value.pendingState, 'unavailable'); assert.deepEqual(denied.value.data, []);
+      assert.equal((await recoveryApi('/images/recovery', { operationId: report.seed.operationId }, seedInput.generationId + ':draft')).status, 403);
+      await permissions(oldTimeline.Id, [{ identity: accounts.editor.path, ...WRITE_PERMISSIONS }]);
+      report.checks.push('Original account in a separate renewed OIDC session cannot discover/recover after Save revocation; restored own fixture ACL enables discovery');
+    }
     await preview(panel);
     if (transientReads) {
       await panel.locator('.image-editor-candidates [data-image-state="loaded"]').waitFor();
@@ -156,6 +211,15 @@ console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrit
     await preview(panel); await panel.getByRole('button', { name: 'Publish', exact: true }).click();
     await panel.locator('.image-editor-state').filter({ hasText: /^Published$/ }).waitFor({ timeout: 180000 });
     const presentation = await api('/content/' + newTimeline.Id + '/image-presentation/editor'); assert.equal(presentation.state, 'active'); assert.equal(presentation.variants.length, 3);
+    if (accountBoundRecovery) {
+      const afterOwner = await local.api(newTimeline.Id, { account: accounts.admin, query: ownerProjection });
+      assert.deepEqual(afterOwner, originalOwner, 'Publishing must preserve parent fields, allowed types and version');
+      const afterEffective = await local.api(newTimeline.Id, { operation: 'EffectiveAllowedChildTypes', account: accounts.admin, query: { $select: 'Name', metadata: 'no' } });
+      assert.deepEqual(typeNames(afterEffective), report.effectiveParentAllowedTypes);
+      const storage = await local.api(newTimeline.Path + '/(images)', { account: accounts.admin, query: { $select: 'Id,Type,IsSystemContent', metadata: 'no' } });
+      assert.equal(storage.Type, 'SystemFolder'); assert.equal(storage.IsSystemContent, true);
+      report.checks.push('Real native SystemFolder publication succeeds with ordinary children restricted to TimelineEntry; parent fields/settings/version unchanged');
+    }
     const result = await local.request(local.REPOSITORY + '/binaryhandler.ashx?' + new URLSearchParams({ nodeid: String(media.Id), propertyname: 'CoverImageBin' }), { account: accounts.admin });
     assert.equal(sha256(result.bytes), sha256(original));
     assert.equal(hasPermissionRequests, 0); report.hasPermissionRequests = hasPermissionRequests;

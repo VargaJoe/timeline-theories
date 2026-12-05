@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { repositoryFailureDetails } from './repository-diagnostics.mjs';
 import { Store, WRITER_REQUEST_DISCOVERY_LIMIT } from './store.mjs';
 import { Coordinator } from './coordinator.mjs';
 import { MutationJournal } from './journal.mjs';
@@ -183,7 +184,7 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
         context.repo.beforeWrite = async () => { await job?.assertOwner(); await guard.assertOwner(); await context.check(); await guard.assertOwner(); await job?.assertOwner(); };
         await context.check(); await context.journal.assertRecoveryBoundary([operationId]);
         const result = await context.journal.mutation(payload, transient);
-        if (!result?.ok) throw new DomainError(result?.code || 'image_write_failed', result?.message || 'Image write failed.', result?.status || 502, { uncertain: result?.uncertain === true, ...(result?.uncertain ? { operationId, stoppedRequestId: imageRequestId } : {}) });
+        if (!result?.ok) throw new DomainError(result?.code || 'image_write_failed', result?.message || 'Image write failed.', result?.status || 502, { uncertain: result?.uncertain === true, ...repositoryFailureDetails(result), ...(result?.uncertain ? { operationId, stoppedRequestId: imageRequestId } : {}) });
         // A receipt is private state, never permission: current owner Save and
         // selected source Open is rechecked for draft receipts.
         const authorizedSet = result.result?.setId && !result.result.deleted ? await context.repo.images.set(result.result.setId, targetId) : null;
