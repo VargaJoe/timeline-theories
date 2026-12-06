@@ -50,7 +50,9 @@ Client code shares only unfinished reads within the same identity and invalidati
 epoch. Settled batch reads remain fresh; changing identity or invalidating reads
 prevents old responses populating the cache. Apply invalidates before dispatch
 and after every result, including partial receipts and lost responses, preserving
-the exact saved plan/key. List routes use four ordered workers and retain their
+the exact saved plan/key. Snapshot batches use at most eight complete caller-ACL
+reads concurrently, including image discovery; list routes and preview-source
+reads keep four workers. List routes retain their
 prior 403/404 omission behavior. No polling/refocus refresh is introduced.
 
 Production read-only baseline on December 6, deployed commit `bc23298b`:
@@ -58,7 +60,10 @@ Production read-only baseline on December 6, deployed commit `bc23298b`:
 route **10141 ms**. These are anonymous API observations, not the signed-in
 browser's entire page time. Controlled tests reduce original-image reads from
 five sequential waves to three, and 31 list reads from 31 waves to eight.
-M0 reader/Visitor comparisons across four types preserve all eight snapshots and
+The first preview measured 2487 ms for entries, 3854 ms for the entries route,
+and 9115 ms for media. Media latency therefore still needed work; snapshot
+concurrency was raised from four to eight complete reads with explicit bounds,
+input-order and failure-drain regressions. M0 reader/Visitor comparisons across four types preserve all eight snapshots and
 revisions, including unchanged denial of the existing private fixture.
 
 ## Reproduce in the local project
@@ -94,7 +99,8 @@ owner actions.
 
 ## Local acceptance, December 6
 
-Full Docker suite: **574/574**; Docker lint and `build:m0` passed. The ten-case
+Full Docker suite: **575/575** after the eight-read batch follow-up; Docker lint
+and `build:m0` passed. The ten-case
 native run passed at
 `deployment/.local/pending-image-recovery/e36404e9-de9b-4a7f-98d8-e4dd07cd224d/report.json`.
 It retained the old pending row, immutable registration and raw held scope/nonce
@@ -110,3 +116,7 @@ applies and the legacy-root shadowing case. Both have dedicated regressions and
 no open review findings remain. The stopped intent is synthetic local state;
 this evidence does not establish a production invocation stopped or prove an
 authorized production publication completed.
+
+The final eight-read batch was also checked through the actual M0 gateway:
+eight ordered snapshots across the four types, duplicate snapshot equality,
+private-content 403 and no partial data or repository writes.
