@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mutationScope, mergeScopes, scopesConflict, validateScope, scopeContains } from '../client/api/mutation-scopes.mjs';
+import { mutationScope, currentMutationScope, mergeScopes, scopesConflict, validateScope, scopeContains } from '../client/api/mutation-scopes.mjs';
 
 const generationA = '10000000-0000-4000-8000-000000000001';
 const generationB = '10000000-0000-4000-8000-000000000002';
@@ -117,7 +117,7 @@ test('presentation reads approved sources and set, and fences owner selection ch
 });
 
 test('scope validation rejects unknown shapes, resource keys, modes and excessive bounds', () => {
-  const bad = [null, {}, { ...scope(['node:1', 'read']), version: 2 }, scope(['unknown:1', 'read']), scope(['node:01', 'read']), scope(['node:1', 'execute']), scope(['project', 'read']), scope(['name:1:UPPER', 'write']), scope(['name:1:' + 'a'.repeat(2048), 'write']), scope(['image-generation:1:unsafe', 'write']), { version: 1, resources: Array.from({ length: 60001 }, () => ({ key: 'node:1', mode: 'read' })) }];
+  const bad = [null, {}, { ...scope(['node:1', 'read']), version: 3 }, scope(['unknown:1', 'read']), scope(['node:01', 'read']), scope(['node:1', 'execute']), scope(['project', 'read']), scope(['name:1:UPPER', 'write']), scope(['name:1:' + 'a'.repeat(2048), 'write']), scope(['image-generation:1:unsafe', 'write']), { version: 1, resources: Array.from({ length: 60001 }, () => ({ key: 'node:1', mode: 'read' })) }];
   for (const value of bad) {
     assert.throws(() => validateScope(value), TypeError); conflicts(value, update(20));
     assert.deepEqual(mergeScopes([update(20), value]), scope(['project', 'write']));
@@ -156,4 +156,188 @@ test('intentional read-only coordination has no write conflicts and is still val
   assert.deepEqual(validateScope(scope()),scope());
   conflicts(scope(),update(20),false); conflicts(scope(),scope(['project','write']),false);
   assert.equal(scopeContains(update(20),scope()),true);
+});
+
+const projectPath = '/Root/TimelineTheories';
+const ownerRevision = 'sha256:' + 'a'.repeat(64);
+const manifestHash = 'b'.repeat(64);
+const imageManifest = (ownerId = 100, generationId = generationA) => ({
+  schemaVersion: 1, kind: 'timeline-composite', projectPath, ownerId, generationId,
+  sourceIds: [200], sourceStamps: [{ id: 200, stamp: 'c'.repeat(64) }],
+  recipe: { template: 'poster-strip-v1', sourceIds: [200] }, variants: [],
+});
+const imageSnapshot = (ownerId = 100) => snapshot(ownerId, 'Timeline', 10, { Path: `${projectPath}/Timelines/item-${ownerId}`, revision: ownerRevision });
+function stagedInput(generationId = generationA) {
+  return { payload: { action: 'image-draft', targetId: 100, generationId, expectedRevision: ownerRevision, manifest: imageManifest(100, generationId) }, before: { owner: imageSnapshot(), root: null } };
+}
+function currentDraft(generationId = generationA, extra = {}) {
+  const { payload, before } = stagedInput(generationId);
+  return currentMutationScope({ ...payload, ...extra }, before);
+}
+function stagedVariant(generationId = generationA, setId = 102, action = 'image-variant') {
+  const variant = { name: 'w1', width: 1, height: 1, mimeType: 'image/png', byteLength: 20, sha256: 'd'.repeat(64) };
+  const payload = { action, targetId: 100, setId, manifestHash,
+    ...(action === 'image-seal' ? { variants: [{ id: 103, ...variant }] } : { variant }) };
+  const owner = imageSnapshot();
+  const before = { owner, root: { Id: 101, Path: owner.Path + '/(images)' }, setId, manifest: imageManifest(100, generationId), sealed: false };
+  return { payload, before };
+}
+function currentPresentation(generationId = generationB, setId = 112) {
+  return currentMutationScope({ action: 'cover-presentation', type: 'Timeline', targetId: 100, expectedRevision: ownerRevision, setId,
+    presentation: setId === null ? { setId: null } : { setId, generationId, manifestHash, sourceStamps: imageManifest().sourceStamps } },
+  { snapshot: imageSnapshot(), root: { Id: 101, Path: imageSnapshot().Path + '/(images)' } });
+}
+const v2 = (...resources) => ({ ...scope(...resources), version: 2 });
+
+test('historical v1 image derivation retains its exact conservative owner and source footprint', () => {
+  const { payload, before } = stagedInput();
+  delete before.root;
+  assert.deepEqual(mutationScope(payload, before, { legacy: true }), scope(
+    ['image-generation:100:' + generationA, 'write'], ['image-root:100', 'write'],
+    ['node:100', 'write'], ['node:200', 'read'], ['subtree:10', 'read'], ['subtree:100', 'read']));
+  assert.deepEqual(currentMutationScope(payload, before, { legacy: true }), v2(
+    ['image-generation:100:' + generationA, 'write'], ['image-root:100', 'change'], ['subtree:10', 'read'], ['subtree:100', 'read']));
+  assert.equal(Object.hasOwn(before, 'root'), false);
+});
+
+test('v2 additive staging coexists with another generation and independent selection', () => {
+  const stage = currentDraft();
+  conflicts(stage, currentDraft(generationB), false);
+  conflicts(stage, currentPresentation(), false);
+  assert.equal(stage.resources.some(resource => resource.key.startsWith('node:')), false);
+  conflicts(stage, update(100, { Title: 'new title' }, imageSnapshot()), false);
+  conflicts(stage, update(200), false);
+  assert.deepEqual(currentDraft(generationA, { principal: 'alice', identity: 1 }), currentDraft(generationA, { principal: 'bob', identity: 2 }));
+});
+
+test('v2 legacy storage stays fenced against a potentially delayed canonical create', () => {
+  const original = stagedInput(); delete original.before.root;
+  const creator = currentMutationScope(original.payload, original.before, { legacy: true });
+  for (const action of ['image-draft', 'image-variant', 'image-seal']) {
+    const { payload, before } = action === 'image-draft' ? stagedInput(generationB) : stagedVariant(generationB, 112, action);
+    for (const root of [{ Id: 101 }, { Id: 101, Path: before.owner.Path + '/_images' }, { Id: 101, Path: imageSnapshot(999).Path + '/(images)' }]) {
+      const legacy = currentMutationScope(payload, { ...before, root });
+      assert.ok(legacy.resources.some(resource => resource.key === 'image-root:100' && resource.mode === 'read'));
+      conflicts(creator, legacy);
+    }
+    const canonical = currentMutationScope(payload, { ...before, root: { Id: 101, Path: before.owner.Path + '/(images)' } });
+    conflicts(creator, canonical, false);
+  }
+  assert.equal(Object.hasOwn(original.before, 'root'), false, 'the historical creator snapshot stays unchanged');
+});
+
+test('v2 activation needs an exact canonical root binding before it may commute with a delayed creator', () => {
+  const original = stagedInput(); delete original.before.root;
+  const creator = currentMutationScope(original.payload, original.before, { legacy: true });
+  const payload = { action: 'cover-presentation', type: 'Timeline', targetId: 100, expectedRevision: ownerRevision, setId: 112,
+    presentation: { setId: 112, generationId: generationB, manifestHash, sourceStamps: imageManifest().sourceStamps } };
+  const owner = imageSnapshot(), canonical = { Id: 101, Path: owner.Path + '/(images)' };
+  for (const root of [undefined, null, { Id: 101 }, { Id: 101, Path: owner.Path + '/_images' },
+    { ...canonical, Id: 0 }, { ...canonical, Path: imageSnapshot(999).Path + '/(images)' }]) {
+    const selected = currentMutationScope(payload, { snapshot: owner, ...(root === undefined ? {} : { root }) });
+    assert.ok(selected.resources.some(resource => resource.key === 'image-root:100' && resource.mode === 'read'));
+    conflicts(creator, selected);
+  }
+  conflicts(creator, currentMutationScope(payload, { snapshot: owner, root: canonical }), false);
+});
+
+test('v2 generation UUID and set ID aliases fence variant, seal and deletion of that generation', () => {
+  for (const action of ['image-variant', 'image-seal']) {
+    const { payload, before } = stagedVariant(generationA, 102, action);
+    const staged = currentMutationScope(payload, before);
+    conflicts(currentDraft(), staged);
+    conflicts(currentDraft(generationB), staged, false);
+    conflicts(currentPresentation(generationA, 102), staged);
+    conflicts(currentPresentation(), staged, false);
+    assert.ok(staged.resources.some(resource => resource.key === 'image-generation:100:102' && resource.mode === 'write'));
+    assert.equal(staged.resources.some(resource => resource.key.startsWith('node:')), false);
+    const deletion = mutationScope({ action: 'image-delete', targetId: 100, setId: 102 }, before);
+    conflicts(staged, deletion);
+  }
+});
+
+test('v2 staging keeps owner and ancestor deletion/rename guards without source read fences', () => {
+  const { payload, before } = stagedInput();
+  before.ancestors = [2];
+  const stage = currentMutationScope(payload, before);
+  conflicts(stage, remove(imageSnapshot()));
+  conflicts(stage, update(100, { Name: 'renamed' }, imageSnapshot()));
+  conflicts(stage, remove(snapshot(2, 'Timeline')));
+  conflicts(stage, update(2, { Name: 'ancestor' }, snapshot(2, 'Timeline')));
+  conflicts(stage, remove(snapshot(200)), false);
+  conflicts(stage, remove(snapshot(999)), false);
+});
+
+test('v2 selection retains owner/source reads and exclusively fences activations and clearing', () => {
+  const selected = currentPresentation();
+  assert.ok(selected.resources.some(resource => resource.key === 'image-selection:100' && resource.mode === 'write'));
+  assert.ok(selected.resources.some(resource => resource.key === 'node:100' && resource.mode === 'read'));
+  assert.ok(selected.resources.some(resource => resource.key === 'image-root:100' && resource.mode === 'change'));
+  conflicts(selected, currentPresentation(generationA, 102));
+  conflicts(selected, currentPresentation(undefined, null));
+  conflicts(selected, update(100, { Title: 'changed' }, imageSnapshot()));
+  conflicts(selected, update(200));
+  conflicts(selected, remove(snapshot(200)));
+  conflicts(selected, remove(imageSnapshot()));
+  conflicts(selected, update(100, { Name: 'renamed' }, imageSnapshot()));
+  conflicts(selected, update(999), false);
+  conflicts(selected, v2(['image-root:100', 'write']));
+});
+
+test('v2 does not refine missing or malformed generation bindings and pre-journal mappings', () => {
+  const original = stagedInput();
+  const cases = [
+    [{ action: 'image-draft', targetId: 100 }, {}],
+    [original.payload, {}],
+    [{ ...original.payload, generationId: generationB }, original.before],
+    [{ ...original.payload, expectedRevision: 'unknown' }, original.before],
+    [{ ...original.payload, manifest: { ...original.payload.manifest, ownerId: 999 } }, original.before],
+    [{ ...original.payload, manifest: { ...original.payload.manifest, recipe: { template: 'foreign', sourceIds: [200] } } }, original.before],
+    [{ ...original.payload, manifest: { ...original.payload.manifest, sourceStamps: [{ id: 201, stamp: 'c'.repeat(64) }] } }, original.before],
+    [original.payload, { ...original.before, owner: imageSnapshot(999) }],
+    [original.payload, { ...original.before, root: { Id: 'not-an-id' } }],
+    [original.payload, { ...original.before, manifest: imageManifest(100, generationB) }],
+  ];
+  const { payload, before } = stagedVariant();
+  cases.push([payload, {}], [payload, { ...before, setId: 999 }], [payload, { ...before, sealed: true }],
+    [{ ...payload, manifestHash: 'invalid' }, before], [{ ...payload, variant: undefined }, before],
+    [payload, { ...before, manifest: { generationId: generationA } }]);
+  for (const [candidate, snapshot] of cases) assert.deepEqual(currentMutationScope(candidate, snapshot, { legacy: true }), v2(['project', 'write']));
+  assert.deepEqual(currentMutationScope(null), v2(['project', 'write']));
+  assert.deepEqual(currentMutationScope({ action: 'unknown', targetId: 100 }), v2(['project', 'write']));
+  assert.deepEqual(original, stagedInput(), 'scope derivation cannot mutate the approved payload or captured state');
+});
+
+test('v2 activation refuses unverifiable set, generation, source and owner bindings', () => {
+  const payload = { action: 'cover-presentation', type: 'Timeline', targetId: 100, expectedRevision: ownerRevision, setId: 112,
+    presentation: { setId: 112, generationId: generationB, manifestHash, sourceStamps: imageManifest().sourceStamps } };
+  const before = { snapshot: imageSnapshot() };
+  const cases = [{ ...payload, presentation: { ...payload.presentation, setId: 113 } },
+    { ...payload, presentation: { ...payload.presentation, generationId: 'unknown' } },
+    { ...payload, presentation: { ...payload.presentation, sourceStamps: [{ id: 200, stamp: 'unknown' }] } },
+    { ...payload, presentation: { ...payload.presentation, sourceStamps: [] } },
+    { ...payload, setId: null, presentation: { setId: null, generationId: generationB } }];
+  for (const candidate of cases) assert.deepEqual(currentMutationScope(candidate, before), v2(['project', 'write']));
+  assert.deepEqual(currentMutationScope(payload, { snapshot: imageSnapshot(999) }), v2(['project', 'write']));
+});
+
+test('mixed v1 and v2 validation, conflict, containment and merge preserve logical resources', () => {
+  assert.deepEqual(validateScope(v2(['node:2', 'read'], ['node:1', 'change'])), v2(['node:1', 'change'], ['node:2', 'read']));
+  assert.throws(() => validateScope(scope(['image-selection:100', 'write'])), TypeError);
+  assert.deepEqual(validateScope(v2(['image-selection:100', 'write'])), v2(['image-selection:100', 'write']));
+  assert.throws(() => validateScope(v2(['unknown:100', 'write'])), TypeError);
+  conflicts(scope(['node:1', 'read']), v2(['node:1', 'read']), false);
+  conflicts(scope(['node:1', 'write']), v2(['node:1', 'read']));
+  assert.equal(scopeContains(scope(['node:1', 'write']), v2(['node:1', 'read'])), true);
+  assert.equal(scopeContains(v2(['node:1', 'write']), scope(['node:1', 'read'])), true);
+  assert.equal(scopeContains(scope(['node:1', 'write']), v2(['image-selection:1', 'write'])), false);
+  assert.equal(scopeContains(scope(['project', 'write']), currentPresentation()), true);
+  assert.deepEqual(mergeScopes([scope(['node:1', 'read']), v2(['node:1', 'change'])]), v2(['node:1', 'write']));
+  assert.deepEqual(mergeScopes([scope(['node:1', 'read'])]), scope(['node:1', 'read']));
+  for (const members of [[scope(['project', 'write']), currentDraft()], [currentDraft(), scope(['project', 'write'])], [null, currentDraft()], [currentDraft(), null]]) {
+    assert.deepEqual(mergeScopes(members), v2(['project', 'write']));
+  }
+  const payload = { action: 'update', targetId: 20, type: 'MediaItem', fields: { Title: 'change' } };
+  const before = { snapshot: snapshot(20) };
+  assert.deepEqual(currentMutationScope(payload, before), { ...mutationScope(payload, before), version: 2 });
 });

@@ -173,7 +173,7 @@ test('a conflicting write blocks publication without falsely locking selection o
     assert.equal(button(tree, 'Generate preview').props.disabled, false);
     assert.equal(button(tree, 'Random selection').props.disabled, false);
     const message = find(tree, node => node.props?.role === 'alert').props.children;
-    assert.match(message, /overlapping save/); assert.match(message, /step was blocked before writing/); assert.match(message, /after the conflicting save finishes or is recovered/);
+    assert.match(message, /unfinished publication|content change/); assert.match(message, /step was blocked before writing/); assert.match(message, /resolving your saved attempt or the current content change/);
     assert.doesNotMatch(message, /Selection stays locked|Retry publication checks/);
     find(tree, node => node.type === 'PendingImageRecovery').props.onResolved(); tree = ui.flush();
     assert.equal(find(tree, node => node.props?.role === 'alert'), undefined, 'Recovering the older operation clears its stale editor error.');

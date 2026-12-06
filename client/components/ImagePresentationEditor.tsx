@@ -109,11 +109,13 @@ function ImagePresentationEditorSession({ ownerId, kind, candidates, originalSto
         ['revision_conflict', 'image_source_changed', 'image_source_not_public', 'image_owner_privacy_conflict', 'image_storage_collision', 'image_set_state', 'image_stale', 'image_draft_changed', 'permission_denied', 'backend_denied', 'image_integrity', 'invalid_image_asset', 'function_deadline', 'image_publication_abandoned', 'image_publication_not_prepared'].includes(caught.code) && !caught.applyResult?.retrySamePlan && !caught.applyResult?.uncertainTargets?.length;
       if (blockedBeforeWrite) { intent.current = undefined; previewOwner.current = undefined; setGenerated(undefined); }
       else if (beforeDispatch) intent.current = undefined;
-      const next = blockedBeforeWrite ? ' This publication step was blocked before writing. You can change the selection; prepare a new preview after the conflicting save finishes or is recovered.'
+      const ownUnfinished = caught instanceof NativeApiError && caught.code === 'pending_recovery_required';
+      const next = blockedBeforeWrite ? ' This publication step was blocked before writing. You can change the selection and prepare a new preview after resolving your saved attempt or the current content change.'
         : beforeDispatch ? ' No image changes were sent. You can retry or change the selection.'
         : confirmed ? ' Prepare a new preview with the current images.'
         : ' Retry publication checks and continues this same image set. Selection stays locked until the saved outcome is resolved.';
-      const message = blockedBeforeWrite ? 'An overlapping save is still running or needs recovery. Let it finish, or open “Recover an unfinished publication” below. Other items remain editable.'
+      const message = blockedBeforeWrite ? ownUnfinished ? 'An unfinished publication or a conflicting content change needs recovery. Check your saved attempts under “Recover an unfinished publication”.'
+        : 'A content change is being published. Prepare a new preview when it finishes.'
         : caught instanceof Error ? caught.message : 'Publication could not finish.';
       setTerminal(confirmed); setError(message + next); setStatus('');
     } }

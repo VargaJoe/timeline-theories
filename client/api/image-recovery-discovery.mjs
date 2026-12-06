@@ -37,9 +37,10 @@ export async function discoverPendingImageDrafts(context, store) {
   if (!context.credential || context.grant || !context.principal.startsWith(`session:${context.identity.Id}:`)) throw new DomainError('session_required', 'Image recovery discovery requires the current authenticated backend owner session.', 403);
   await context.check();
   const pending = await store.pendingMutations(), candidates = [];
-  let unsupportedPending = false;
+  let unsupportedPending = false, ownPending = false;
   for (const row of pending) {
     if (!await ownsOriginalPrincipal(store, row?.principal, context.identity.Id)) continue;
+    ownPending = true;
     const checked = checkedDraft(row, context.repo.paths.root);
     if (!checked) { unsupportedPending = true; continue; }
     let owner;
@@ -63,9 +64,8 @@ export async function discoverPendingImageDrafts(context, store) {
     data.push({ operationId: row.operation_id, ownerId, title: title.slice(0, 500), action: 'image-draft', idempotencyKey, requestIds, ...(!requestIds.length ? { requestReferenceRequired: true } : {}) });
   }
   await context.check();
-  // The shared writer fence can belong to another account, or an operation
-  // this account cannot currently inspect. Disclose its availability only;
-  // never disclose foreign identity, owner or operation references.
+  // Discovery describes only this account's unfinished work. Another editor's
+  // additive draft is neither a recovery task nor an unavailable draft here.
   const account = { id: context.identity.Id, name: typeof context.identity.Name === 'string' ? context.identity.Name.slice(0, 500) : '' };
-  return { data, account, pendingState: data.length ? 'recoverable' : pending.length ? 'unavailable' : 'clear', ...(unsupportedPending ? { unsupportedPending: true } : {}) };
+  return { data, account, pendingState: data.length ? 'recoverable' : ownPending ? 'unavailable' : 'clear', ...(unsupportedPending ? { unsupportedPending: true } : {}) };
 }

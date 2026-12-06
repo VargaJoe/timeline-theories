@@ -113,8 +113,8 @@ test('panel makes no automatic request and requires exact-request stop confirmat
   assert.match(status, /failed attempt is closed/); assert.doesNotMatch(status, /saved step is confirmed/);
   assert.match(status, /Check unfinished publications again/);assert.doesNotMatch(textContent(tree), /No unfinished application writes|prepare a fresh preview/);
   button(tree, 'Check my unfinished publications').props.onClick(); await tick(); tree = ui.render();
-  assert.equal(reads, 2);assert.match(textContent(tree), /cannot be recovered with this backend account and current access/);
-  assert.match(textContent(tree), /original backend account with current edit access/);assert.equal(button(tree, 'Close original failed attempt'), undefined);
+  assert.equal(reads, 2);assert.match(textContent(tree), /Your account has an unfinished operation that is unavailable here with current access/);
+  assert.match(textContent(tree), /original plan or key/);assert.equal(button(tree, 'Close original failed attempt'), undefined);
 });
 
 test('panel distinguishes an explicit empty shared check from unavailable recovery', async () => {
@@ -123,6 +123,6 @@ test('panel distinguishes an explicit empty shared check from unavailable recove
   const ui = host(); let tree = ui.render();
   assert.equal(reads, 0);assert.doesNotMatch(textContent(tree), /No unfinished application writes/);
   button(tree, 'Check my unfinished publications').props.onClick(); await tick(); tree = ui.render();
-  assert.equal(reads, 1);assert.match(textContent(tree), /No unfinished application writes were found at this check/);
+  assert.equal(reads, 1);assert.match(textContent(tree), /No unfinished publications were found for your account/);
   assert.match(textContent(tree), /CurrentBackendAccount \(#42\)/);assert.equal(button(tree, 'Check original saved outcome'), undefined);
 });

@@ -83,6 +83,9 @@ let getToken: () => string | undefined = () => undefined;
 let identity = '';
 const snapshots = new Map<number, NativeSnapshot>();
 const targets = new Map<string, number>();
+let snapshotReadEpoch = 0;
+const snapshotReads = new Map<number, Promise<NativeSnapshot>>();
+const snapshotLookups = new Map<string, Promise<NativeSnapshot>>();
 const pending = new Map<string, { planId: string; key: string }>();
 const activeJobs = new Map<string, { identity: string; headers: Headers }>();
 const CHUNK_BYTES = 2 * 1024 * 1024;
@@ -106,10 +109,11 @@ function cancelActiveJobs(): void {
   }
   activeJobs.clear();
 }
-export function invalidateNativeSnapshots(): void { cancelActiveJobs(); snapshots.clear(); targets.clear(); pending.clear(); gatewayAvailability = undefined; gatewayDiscovery = undefined; writeReadinessExpires = 0; writeReadiness = undefined; identity = ''; }
+function invalidateSnapshotReads(): void { snapshotReadEpoch++; snapshotReads.clear(); snapshotLookups.clear(); }
+export function invalidateNativeSnapshots(): void { cancelActiveJobs(); snapshots.clear(); targets.clear(); invalidateSnapshotReads(); pending.clear(); gatewayAvailability = undefined; gatewayDiscovery = undefined; writeReadinessExpires = 0; writeReadiness = undefined; identity = ''; }
 function currentIdentity(): string {
   const next = `${environment.repositoryUrl}\n${environment.projectRoot}\n${environment.authority}\n${getToken() || ''}`;
-  if (identity !== next) { cancelActiveJobs(); snapshots.clear(); targets.clear(); pending.clear(); gatewayAvailability = undefined; gatewayDiscovery = undefined; writeReadinessExpires = 0; writeReadiness = undefined; identity = next; }
+  if (identity !== next) { cancelActiveJobs(); snapshots.clear(); targets.clear(); invalidateSnapshotReads(); pending.clear(); gatewayAvailability = undefined; gatewayDiscovery = undefined; writeReadinessExpires = 0; writeReadiness = undefined; identity = next; }
   return next;
 }
 function nativeUrl(path: string): string {
@@ -352,7 +356,7 @@ export function canUseLegacyRead(error: unknown): error is NativeApiError {
 export function markNativeGatewayUnavailable(error: NativeApiError): void {
   const subject = currentIdentity();
   gatewayAvailability = { identity: subject, expires: Date.now() + 15000, value: { ready: false, writable: false, error } };
-  writeReadinessExpires = 0; writeReadiness = undefined; snapshots.clear(); targets.clear();
+  writeReadinessExpires = 0; writeReadiness = undefined; snapshots.clear(); targets.clear(); invalidateSnapshotReads();
 }
 async function discoverGateway(): Promise<NativeGatewayAvailability> {
   const subject = currentIdentity();
@@ -449,20 +453,54 @@ export function cachedNativeSnapshot(target: string | number): NativeSnapshot | 
   const id = typeof target === 'number' ? target : targets.get(String(target));
   return id === undefined ? undefined : snapshots.get(id);
 }
+function assertSnapshotRead(subject: string, epoch: number): void {
+  assertNativeIdentity(subject);
+  if (epoch !== snapshotReadEpoch) throw new NativeApiError('Content snapshots were invalidated during the request. Retry the read.', 409, 'native_snapshot_invalidated');
+}
+function trackSnapshotRead<Key>(reads: Map<Key, Promise<NativeSnapshot>>, key: Key, read: Promise<NativeSnapshot>): void {
+  reads.set(key, read);
+  const clear = () => { if (reads.get(key) === read) reads.delete(key); };
+  // Observe both outcomes without creating a detached rejected finally promise.
+  void read.then(clear, clear);
+}
 export async function nativeSnapshot(target: string | number, { parent = false, refresh = false } = {}): Promise<NativeSnapshot> {
   const cached = cachedNativeSnapshot(target);
   if (cached && !refresh) return cached;
-  const value = await nativeRequest<NativeSnapshot>('/lookup', { method: 'POST', body: JSON.stringify({ target: nativeTarget(target), ...(parent ? { parent: true } : {}) }) });
-  rememberNativeSnapshot(value); targets.set(String(target), value.Id);
-  return value;
+  const subject = currentIdentity(), epoch = snapshotReadEpoch, lookupTarget = nativeTarget(target);
+  const key = JSON.stringify({ target: lookupTarget, parent });
+  let read = snapshotLookups.get(key);
+  if (!read) {
+    read = (async () => {
+      const value = await nativeRequest<NativeSnapshot>('/lookup', { method: 'POST', body: JSON.stringify({ target: lookupTarget, ...(parent ? { parent: true } : {}) }) });
+      assertSnapshotRead(subject, epoch);
+      return rememberNativeSnapshot(value);
+    })();
+    trackSnapshotRead(snapshotLookups, key, read);
+  }
+  const value = await read; assertSnapshotRead(subject, epoch); targets.set(String(target), value.Id); return value;
 }
 export async function nativeSnapshots(ids: number[]): Promise<NativeSnapshot[]> {
-  const values: NativeSnapshot[] = [];
-  const uniqueIds = [...new Set(ids)];
-  for (let index = 0; index < uniqueIds.length; index += 100) {
-    const batch = await nativeRequest<NativeSnapshot[]>('/snapshots', { method: 'POST', body: JSON.stringify({ ids: uniqueIds.slice(index, index + 100) }) });
-    for (const value of batch) values.push(rememberNativeSnapshot(value));
+  const subject = currentIdentity(), epoch = snapshotReadEpoch;
+  const uniqueIds = [...new Set(ids)], missing = uniqueIds.filter(id => !snapshotReads.has(id));
+  let previousBatch: Promise<NativeSnapshot[]> | undefined;
+  for (let index = 0; index < missing.length; index += 100) {
+    const batchIds = missing.slice(index, index + 100);
+    const batch = (previousBatch ?? Promise.resolve()).then(async () => {
+      assertSnapshotRead(subject, epoch);
+      const values = await nativeRequest<NativeSnapshot[]>('/snapshots', { method: 'POST', body: JSON.stringify({ ids: batchIds }) });
+      assertSnapshotRead(subject, epoch);
+      if (!Array.isArray(values) || values.length !== batchIds.length || values.some((value, offset) => value?.Id !== batchIds[offset])) {
+        throw new NativeApiError('The native gateway returned a different snapshot batch.', 502, 'native_snapshot_batch_invalid');
+      }
+      return values.map(rememberNativeSnapshot);
+    });
+    for (const [offset, id] of batchIds.entries()) trackSnapshotRead(snapshotReads, id, batch.then(values => values[offset]));
+    previousBatch = batch;
   }
+  // Only unfinished reads are shared. Later loads still perform fresh caller-ACL
+  // reads, including when a settled snapshot already exists in the editor cache.
+  const values = await Promise.all(uniqueIds.map(id => snapshotReads.get(id)!));
+  assertSnapshotRead(subject, epoch);
   return values;
 }
 export function acknowledgeNativeCommands(commands: NativeCommand[]): void {
@@ -505,9 +543,16 @@ export async function applyNativeCommands(commands: NativeCommand[], checkContex
   if (currentIdentity() !== startedIdentity) throw new NativeApiError('The active repository identity changed before apply.', 409, 'identity_changed');
   let result: NativeApplyResult;
   onApplyStart();
-  try { result = await nativeRequest<NativeApplyResult>(`/plans/${operation.planId}/apply`, {
-    method: 'POST', body: '{}', headers: { 'Idempotency-Key': operation.key },
-  }); } catch (error) { throw nativeCommandFailure(commands, error); }
+  try {
+    assertNativeIdentity(startedIdentity);
+    // Apply may mutate before returning a partial receipt or losing transport.
+    // Fence both earlier reads and reads started while its outcome was pending.
+    invalidateSnapshotReads();
+    result = await nativeRequest<NativeApplyResult>(`/plans/${operation.planId}/apply`, {
+      method: 'POST', body: '{}', headers: { 'Idempotency-Key': operation.key },
+    });
+  } catch (error) { throw nativeCommandFailure(commands, error); }
+  finally { if (currentIdentity() === startedIdentity) invalidateSnapshotReads(); }
   checkContext();
   if (!isNativeApplyResult(result)) throw new NativeApiError('The native gateway returned an invalid apply receipt.', 502, 'native_receipt_invalid');
   if (!result.ok) {

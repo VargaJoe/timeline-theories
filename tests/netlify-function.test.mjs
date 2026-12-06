@@ -43,6 +43,7 @@ async function setup(t, extra = {}) {
     try {
       const url = new URL(req.url, 'https://localhost'), credential = req.headers.apikey || req.headers.authorization?.replace(/^Bearer /, '');
       state.requests.push({ method: req.method, path: url.pathname, permissions: url.searchParams.get('permissions'), select: url.searchParams.get('$select'), expand: url.searchParams.get('$expand'), credential });
+      if (state.onRequest) await state.onRequest({ req, url });
       if (url.pathname.endsWith('/GetCurrentUser')) return send(res, credential === 'rejected' ? 401 : 200, { Id: credential === 'other-user' ? 99 : 42, Name: 'AuthenticatedFixture', Path: '/Root/IMS/Public/AuthenticatedFixture' });
       if (await imageFixture.handle(req, res, url)) return;
       if (url.pathname.endsWith('/GetSchema')) {
@@ -139,58 +140,80 @@ test('anonymous content and snapshot reads work when production GetSchema is per
   assert.equal(state.requests.some(row=>row.credential),false);assert.equal(state.requests.every(row=>row.method==='GET'),true);assert.equal(state.patches,0);
 });
 
-test('snapshot batches bound complete caller reads to four and preserve input order and duplicates', async t => {
-  const {app,request,state,content,contents}=await setup(t),ids=[14,10,13,12,11,15,16,10];
+test('snapshot batches bound complete caller reads to eight and preserve input order and duplicates', async t => {
+  const {app,request,state,content,contents}=await setup(t),ids=[14,10,13,12,11,15,16,17,18,19,20,10];
   for(const id of new Set(ids))contents.set(id,{...content,Id:id,Name:'media-'+id,Path:content.Path+'-'+id,Title:'Media '+id});
   let active=0,peak=0,releaseWave,releaseFirst;
   const wave=new Promise(resolve=>{releaseWave=resolve;}),first=new Promise(resolve=>{releaseFirst=resolve;}),started=[],finished=[];
-  // The first snapshot waits for the other workers and a later full read.
+  // The first exact read waits for the other workers and a later completion.
   // A fallback releases a broken serial implementation so assertions can fail.
   const fallback=setTimeout(()=>{releaseWave();releaseFirst();},1000);
   t.after(()=>{clearTimeout(fallback);releaseWave();releaseFirst();});
   state.onRead=async({id,url})=>{
-    if(url.searchParams.get('$select')==='Id,ParentId,Name,Path,Type') {
-      started.push(id);active++;peak=Math.max(peak,active);const firstWave=started.length<=4;
-      if(started.length===4)releaseWave();
+    if(!url.searchParams.has('$select')) {
+      started.push(id);active++;peak=Math.max(peak,active);const firstWave=started.length<=8;
+      if(started.length===8)releaseWave();
       if(firstWave)await wave;
       if(firstWave&&id===ids[0])await first;
-    } else if(!url.searchParams.has('$select')) {
       finished.push(id);active--;if(id!==ids[0])releaseFirst();
     }
   };
   const response=await app.handleRequest(request('snapshots',{method:'POST',token:null,body:{ids}}));
   assert.equal(response.status,200,await response.clone().text());const {data}=await response.json();
-  assert.equal(peak,4);assert.equal(active,0);
+  assert.equal(peak,8);assert.equal(active,0);
   // Independent HTTP requests may reach the repository in a different order.
   // The first wave and duplicates must be complete; response order is checked below.
   const numeric=(a,b)=>a-b;
-  assert.deepEqual(started.slice(0,4).sort(numeric),ids.slice(0,4).sort(numeric));
+  assert.deepEqual(started.slice(0,8).sort(numeric),ids.slice(0,8).sort(numeric));
   assert.deepEqual([...started].sort(numeric),[...ids].sort(numeric));assert.notEqual(finished[0],ids[0]);
   assert.deepEqual(data.map(row=>row.Id),ids);assert.deepEqual(data.map(row=>row.Title),ids.map(id=>'Media '+id));
   for(const row of data)assert.match(row.revision,/^sha256:[0-9a-f]{64}$/);
   assert.equal(state.requests.some(row=>row.credential),false);assert.equal(state.requests.every(row=>row.method==='GET'),true);assert.equal(state.patches,0);
 });
 
+test('eight snapshot workers include unfinished image enrichment before starting a ninth content read', async t => {
+  const {app,request,state,content,contents}=await setup(t),ids=[10,11,12,13,14,15,16,17,18],started=[],roots=[],waiting=[];
+  for(const id of ids)contents.set(id,{...content,Id:id,Name:'media-'+id,Path:content.Path+'-'+id});
+  let releaseWave,released=false;
+  const wave=new Promise(resolve=>{releaseWave=resolve;});
+  const release=()=>{released=true;for(const resolve of waiting)resolve();};
+  const fallback=setTimeout(()=>{releaseWave();release();},5000);
+  t.after(()=>{clearTimeout(fallback);release();});
+  state.onRead=async({id,url})=>{if(!url.searchParams.has('$select'))started.push(id);};
+  state.onRequest=async({url})=>{
+    const owner=[...contents.values()].find(row=>decodeURIComponent(url.pathname)==='/OData.svc'+row.Path+"('(images)')");
+    if(!owner)return;
+    roots.push(owner.Id);if(roots.length===8)releaseWave();
+    if(!released)await new Promise(resolve=>waiting.push(resolve));
+  };
+  const running=app.handleRequest(request('snapshots',{method:'POST',token:null,body:{ids}}));
+  await wave;
+  assert.deepEqual([...started].sort((a,b)=>a-b),ids.slice(0,8));
+  assert.deepEqual([...roots].sort((a,b)=>a-b),ids.slice(0,8),'all eight complete reads remain occupied by image discovery');
+  release();const response=await running;assert.equal(response.status,200,await response.clone().text());
+  assert.deepEqual((await response.json()).data.map(row=>row.Id),ids);assert.deepEqual([...started].sort((a,b)=>a-b),ids);
+});
+
 test('snapshot batches validate every ID before dispatching any content read', async t => {
   const {app,request,state}=await setup(t);
   for(const invalid of [0,-1,1.5,'11',null,Number.MAX_SAFE_INTEGER+1]) {
-    const response=await app.handleRequest(request('snapshots',{method:'POST',token:null,body:{ids:[10,11,invalid]}}));
+    const response=await app.handleRequest(request('snapshots',{method:'POST',token:null,body:{ids:[10,11,12,13,14,15,16,17,invalid]}}));
     assert.equal(response.status,400);assert.equal((await response.json()).error.code,'invalid_target');
   }
   assert.equal(state.requests.length,0);assert.equal(state.patches,0);
 });
 
-test('snapshot batch denial drains started reads, stops new IDs and returns no partial data', async t => {
-  const {app,request,state,content,contents}=await setup(t),ids=[10,11,12,13,14,15];
+test('snapshot batch denial drains eight started reads, never starts the ninth and returns no partial data', async t => {
+  const {app,request,state,content,contents}=await setup(t),ids=[10,11,12,13,14,15,16,17,18,19,20,21];
   for(const id of ids)contents.set(id,{...content,Id:id});
   state.deniedIds.add(11);
   let release,denialStarted;
   const blocked=new Promise(resolve=>{release=resolve;}),denial=new Promise(resolve=>{denialStarted=resolve;}),started=[],finished=[];
   const fallback=setTimeout(release,1000);t.after(()=>{clearTimeout(fallback);release();});
   state.onRead=async({id,url})=>{
-    if(url.searchParams.get('$select')==='Id,ParentId,Name,Path,Type') {
-      started.push(id);if(id===11)denialStarted();else await blocked;
-    } else if(!url.searchParams.has('$select'))finished.push(id);
+    if(!url.searchParams.has('$select')) {
+      started.push(id);if(id===11)denialStarted();else { await blocked;finished.push(id); }
+    }
   };
   let returned=false;
   const running=app.handleRequest(request('snapshots',{method:'POST',token:null,body:{ids}})).then(response=>{returned=true;return response;});
@@ -198,8 +221,8 @@ test('snapshot batch denial drains started reads, stops new IDs and returns no p
   release();const response=await running;assert.equal(response.status,403);
   const value=await response.json();assert.equal(value.error.code,'backend_denied');assert.equal(Object.hasOwn(value,'data'),false);
   // Independent HTTPS reads may arrive in any order; the membership proves
-  // that the denied first wave never starts IDs 14/15 and is fully drained.
-  assert.deepEqual([...started].sort((a,b)=>a-b),[10,11,12,13]);assert.deepEqual([...finished].sort((a,b)=>a-b),[10,12,13]);
+  // that the denied eight-read wave never starts the ninth ID18 or later IDs.
+  assert.deepEqual([...started].sort((a,b)=>a-b),[10,11,12,13,14,15,16,17]);assert.deepEqual([...finished].sort((a,b)=>a-b),[10,12,13,14,15,16,17]);
   assert.equal(state.requests.some(row=>row.credential),false);assert.equal(state.requests.every(row=>row.method==='GET'),true);assert.equal(state.patches,0);
 });
 
@@ -710,7 +733,7 @@ test('pending image discovery is an explicit owner-session-only read with curren
     assert.equal(JSON.stringify(value).includes(principal),false);assert.equal(JSON.stringify(value).includes('before-state'),false);
     const delegated=await f.app.handleRequest(f.request('images/recovery/pending',{token:grant.token}));assert.equal(delegated.status,403);assert.equal((await delegated.json()).error.code,'session_required');
     assert.equal((await f.app.handleRequest(f.request('images/recovery/pending',{token:null}))).status,401);
-    assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending',{token:'other-user'}))).json(),{data:[],account:{id:99,name:'AuthenticatedFixture'},pendingState:'unavailable'});
+    assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending',{token:'other-user'}))).json(),{data:[],account:{id:99,name:'AuthenticatedFixture'},pendingState:'clear'});
     f.state.allowSave=false;assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending'))).json(),{data:[],account:{id:42,name:'AuthenticatedFixture'},pendingState:'unavailable'});
     assert.deepEqual(await f.app.store.pendingMutations(),before);assert.equal(f.state.patches,0);assert.equal(f.state.images.uploads,0);assert.equal(f.invocations.length,0);
   } finally {f.app.store.blobs.setJSON=originalSet;}
@@ -740,11 +763,12 @@ test('image preparation returns a job before repository work, concurrent retries
   assert.equal(changed.status, 409); assert.equal((await changed.json()).error.code, 'idempotency_conflict');
 });
 
-test('an older conflicting source write rejects a new image job before dispatch without lending current recovery IDs or retrying it', async t => {
-  const f = await queuedImageDraft(t), count = f.contents.size, olderPrincipal = 'session:99:private-original-caller';
-  const original = { operationId: randomUUID(), action: 'update', targetId: 10, type: 'MediaItem', fields: { Title: 'Private older write' } };
+test('this account cannot bypass its own unfinished publication with a new session and generation key', async t => {
+  const f = await queuedImageDraft(t), count = f.contents.size, olderPrincipal = 'session:42:private-original-caller';
+  const olderGeneration=randomUUID();
+  const original = { operationId: imageOperationId(olderPrincipal,olderGeneration+':draft','image-draft'), action: 'image-draft', targetId: 20, generationId:olderGeneration, expectedRevision:f.body.expectedRevision, manifest:{...f.body.manifest,generationId:olderGeneration} };
   const older = { ...original, requestHash: hash(original) };
-  await f.app.store.prepareMutation(olderPrincipal, older, { snapshot: { Id: 10, revision: 'private-before' } });
+  await f.app.store.prepareMutation(olderPrincipal, older, { owner:f.contents.get(20),root:null });
   const before = await f.app.store.pendingMutations();
   const queued = await f.app.handleRequest(f.input()); assert.equal(queued.status, 202);
   const id = (await queued.json()).job.id, saved = (await f.app.jobs.read(id, 'input')).data;
@@ -753,7 +777,7 @@ test('an older conflicting source write rejects a new image job before dispatch 
   assert.equal(blocked.status, 409);
   const value = await blocked.json();
   assert.equal(value.error.code, 'pending_recovery_required'); assert.deepEqual(value.error.details, { blockedBeforeWrite: true });
-  for (const privateValue of [olderPrincipal, older.operationId, older.fields.Title, saved.image.operationId, saved.requestId]) assert.equal(JSON.stringify(value).includes(privateValue), false);
+  for (const privateValue of [olderPrincipal, older.operationId, saved.image.operationId, saved.requestId]) assert.equal(JSON.stringify(value).includes(privateValue), false);
   assert.equal(await f.app.store.mutationRow(saved.principal, saved.image.operationId), null);
   assert.deepEqual(await f.app.store.pendingMutations(), before);
   assert.equal(f.contents.size, count, 'The rejected step performs no repository mutation.');

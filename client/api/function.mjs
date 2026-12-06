@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { repositoryFailureDetails } from './repository-diagnostics.mjs';
-import { mutationScope, mergeScopes } from './mutation-scopes.mjs';
+import { currentMutationScope as mutationScope, mergeScopes } from './mutation-scopes.mjs';
 import { Store, WRITER_REQUEST_DISCOVERY_LIMIT } from './store.mjs';
 import { Coordinator } from './coordinator.mjs';
 import { MutationJournal } from './journal.mjs';
@@ -44,7 +44,7 @@ async function bodyJson(request, limit = TRANSFER_JSON_BYTES) {
   let input; try { input = JSON.parse((await bytes(request, limit)).toString()); } catch (error) { if (error instanceof DomainError) throw error; throw new DomainError('invalid_json','Invalid JSON body.'); }
   assertObject(input); return input;
 }
-async function readSnapshots(repo, ids, read = id => repo.read(id)) {
+async function readSnapshots(repo, ids, read = id => repo.read(id), concurrency = 8) {
   const data = new Array(ids.length); let next = 0, failed;
   async function worker() {
     while (!failed && next < ids.length) {
@@ -55,7 +55,7 @@ async function readSnapshots(repo, ids, read = id => repo.read(id)) {
   }
   // Bound complete caller-ACL reads, preserve input order, and drain started
   // reads before returning the earliest input failure without a partial batch.
-  await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, worker));
   if (failed) throw failed.error;
   return data;
 }
@@ -131,7 +131,7 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
         if (!source.CoverImageBin || !['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'].includes(source.CoverImageBin.ContentType)) throw new DomainError('cover_unavailable', 'Upload an original cover before preparing image sizes.', 404);
         if (!source.ModificationDate || typeof source.Version !== 'string' || !source.Version) throw new DomainError('backend_revision_unavailable', 'Source version metadata is unavailable.', 503);
         return { id: source.Id, url: `/api/v1/content/${source.Id}/cover`, version: 'sha256:' + hash(source) };
-      });
+      }, 4);
       await context.check();
       return descriptor(200, { data: { owner, sources } }, [owner.Id, ...ids]);
     }

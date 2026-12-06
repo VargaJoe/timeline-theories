@@ -53,7 +53,7 @@ export class StockRepository extends Repository {
             // Request parsing can wrap an M0 Open denial as RequestError400
             // with an explicit SenseNetSecurityException exceptiontype.
             if ([400, 500].includes(res.statusCode) && (/^(?:SenseNetSecurityException|AccessDeniedException)$/.test(exceptionType) || /AccessDenied|PermissionDenied|permission.*denied/i.test(backend))) status = 403;
-            if (res.statusCode === 400 && /NodeIsOutOfDate|ContentNameAlreadyExists|NameAlreadyExists|already exists/i.test(backend)) status = 409;
+            if (res.statusCode === 400 && /NodeIsOutOfDate|ContentNameAlreadyExists|NodeAlreadyExists|NameAlreadyExists|already exists/i.test(backend)) status = 409;
             const code = status === 401 ? 'backend_credential_rejected' : status === 403 ? 'backend_denied' : status === 404 ? 'target_unavailable' : status === 409 ? 'revision_conflict' : 'backend_failure';
             reject(new DomainError(code, 'The repository rejected the request.', status,
               repositoryRejection(res.statusCode, method.toUpperCase(), exceptionType))); return;
@@ -101,27 +101,25 @@ export class StockRepository extends Repository {
     return content;
   }
   async read(target, options = {}) {
-    const header = await this.api(target, null, { query: { '$select': HEADERS.join(','), metadata: 'no' } });
-    this.scope(header, options);
-    const domain = TYPES.includes(header.Type);
     // GetSchema is separately permission-filtered: a caller may Open a public
     // item while receiving an empty schema list. Read the exact authorized item
-    // without selecting optional fields that older schemas may not contain,
-    // then project only our application allowlist. Writes still require the
-    // real schema in writableFields; no privileged schema credential is used.
-    const query = domain ? { metadata: 'no' } : { '$select': [...HEADERS, ...STAMPS].join(','), metadata: 'no' };
-    if (header.Type === 'TimelineEntry') query['$expand'] = 'MediaItem';
-    if (COVER_TYPES.has(header.Type)) query['$expand'] = 'AllowedChildTypes';
-    const data = await this.api(header.Id, null, { query }); this.scope(data, options);
-    if (data.Type !== header.Type || data.Id !== header.Id) fail('revision_conflict', 'Target changed during the snapshot.');
-    const select = [...HEADERS, ...STAMPS, ...(domain ? FIELDS[header.Type].filter(name => !OPTIONAL_FIELDS.has(name) || Object.hasOwn(data, name)) : []), ...(COVER_TYPES.has(header.Type) ? ['CoverImageBin'] : [])];
+    // without selecting optional fields older schemas may not contain. Stock
+    // expansion ignores references absent from a type, allowing one exact GET
+    // instead of a separate type/header round trip. Project only our allowlist;
+    // writes still require the real schema with the same caller credential.
+    const data = await this.api(target, null, { query: { '$expand': 'AllowedChildTypes,MediaItem', metadata: 'no' } });
+    if (!Number.isSafeInteger(data?.Id) || data.Id < 1) fail('invalid_target', 'The repository did not return a readable target.', 403);
+    this.scope(data, options);
+    if (typeof target === 'number' && data.Id !== target) fail('revision_conflict', 'The repository returned a different target during the snapshot.');
+    const domain = TYPES.includes(data.Type);
+    const select = [...HEADERS, ...STAMPS, ...(domain ? FIELDS[data.Type].filter(name => !OPTIONAL_FIELDS.has(name) || Object.hasOwn(data, name)) : []), ...(COVER_TYPES.has(data.Type) ? ['CoverImageBin'] : [])];
     const snapshot = Object.fromEntries([...new Set(select)].map(field => [field, data[field] ?? null]));
-    if (header.Type === 'TimelineEntry') snapshot.MediaItem = referenceId(data.MediaItem);
+    if (data.Type === 'TimelineEntry') snapshot.MediaItem = referenceId(data.MediaItem);
     if (!data.ModificationDate || typeof data.Version !== 'string') fail('backend_revision_unavailable', 'Repository snapshot version metadata is unavailable.', 503);
     // Stock media_src is a download address, not a reliable image-change stamp.
     const binaryToken = data.CoverImageBin?.__mediaresource ?? null;
-    if (COVER_TYPES.has(header.Type)) snapshot.CoverImageBin = binaryToken ? { __mediaresource: { ...binaryToken }, ContentType: binaryToken.content_type ?? null, ETag: binaryToken.media_etag ?? null, SnapshotToken: binaryToken.media_src ?? null } : null;
-    if (COVER_TYPES.has(header.Type)) {
+    if (COVER_TYPES.has(data.Type)) snapshot.CoverImageBin = binaryToken ? { __mediaresource: { ...binaryToken }, ContentType: binaryToken.content_type ?? null, ETag: binaryToken.media_etag ?? null, SnapshotToken: binaryToken.media_src ?? null } : null;
+    if (COVER_TYPES.has(data.Type)) {
       const names = (Array.isArray(data.AllowedChildTypes) ? data.AllowedChildTypes : data.AllowedChildTypes?.results || []).map(type => typeof type === 'string' ? type : type.Name);
       // Retain the old positive marker in existing owner revision snapshots,
       // but never use ordinary allowed types as evidence that storage is absent:
@@ -129,20 +127,28 @@ export class StockRepository extends Repository {
       snapshot.ImageStorageEnabled = names.includes('Folder') && names.includes('File');
     }
     const revisionBase = structuredClone(snapshot);
+    const enrichments = [];
     if (binaryToken?.content_type) {
-      const response = await this.request(this.binaryUrl(snapshot.Id), { method: 'HEAD', maxBytes: 0 });
-      const size = response.headers['content-length'] === undefined ? null : Number(response.headers['content-length']);
-      // This stock BinaryHandler omits Content-Length on HEAD. Unknown size is
-      // not an empty binary; the caller can use ContentType and a bounded GET.
-      snapshot.CoverImageBin.Size = Number.isSafeInteger(size) && size >= 0 ? size : null;
+      enrichments.push((async () => {
+        const response = await this.request(this.binaryUrl(snapshot.Id), { method: 'HEAD', maxBytes: 0 });
+        const size = response.headers['content-length'] === undefined ? null : Number(response.headers['content-length']);
+        // This stock BinaryHandler omits Content-Length on HEAD. Unknown size is
+        // not an empty binary; the caller can use ContentType and a bounded GET.
+        snapshot.CoverImageBin.Size = Number.isSafeInteger(size) && size >= 0 ? size : null;
+      })());
     } else if (snapshot.CoverImageBin) snapshot.CoverImageBin.Size = 0;
-    if (COVER_TYPES.has(header.Type)) {
-      const selection = await this.images.selection(snapshot);
-      snapshot.ImageStorageEnabled ||= !!selection.root || selection.blocked === true;
-      revisionBase.ImageStorageEnabled = snapshot.ImageStorageEnabled;
-      revisionBase.ImageSelectionStamp = selection.stamp;
-      if (options.image !== false) snapshot.image = selection.blocked ? { state: 'blocked' } : await this.images.presentation(snapshot);
+    if (COVER_TYPES.has(data.Type)) {
+      enrichments.push((async () => {
+        const selection = await this.images.selection(snapshot);
+        snapshot.ImageStorageEnabled ||= !!selection.root || selection.blocked === true;
+        revisionBase.ImageStorageEnabled = snapshot.ImageStorageEnabled;
+        revisionBase.ImageSelectionStamp = selection.stamp;
+        if (options.image !== false) snapshot.image = selection.blocked ? { state: 'blocked' } : await this.images.presentation(snapshot);
+      })());
     }
+    // Both branches retain the caller's ACL. Drain every dispatched read before
+    // reporting a failure, preserving the original HEAD-first error precedence.
+    for (const result of await Promise.allSettled(enrichments)) if (result.status === 'rejected') throw result.reason;
     snapshot.revision = snapshotRevision(revisionBase);
     return snapshot;
   }
@@ -181,11 +187,20 @@ export class StockRepository extends Repository {
     let query = '+TypeIs:' + type + (includeHidden ? '' : ' +Hidden:0');
     if (search) query += ' +DisplayName:' + JSON.stringify('*' + search.replace(/[\\*?]/g, '') + '*');
     const page = await this.collection(parent, { query: query + (includeHidden ? ' .AUTOFILTERS:OFF .LIFESPAN:OFF' : ''), '$select': 'Id', '$orderby': 'Id', '$skip': skip, '$top': top, metadata: 'no' });
-    const items = [];
-    for (const row of page.results) {
-      try { items.push(await this.read(assertId(row.Id))); } catch (error) { if (![403, 404].includes(error.status)) throw error; }
-    }
-    return { items, page: { skip, top, nextSkip: page.results.length === top ? skip + top : null } };
+    const ids = page.results.map(row => assertId(row.Id)), items = new Array(ids.length);
+    let next = 0, failed;
+    const worker = async () => {
+      while (!failed && next < ids.length) {
+        const index = next++;
+        try { items[index] = await this.read(ids[index]); }
+        catch (error) { if (![403, 404].includes(error.status) && (!failed || index < failed.index)) failed = { index, error }; }
+      }
+    };
+    // Collection membership is not Open proof. Bound complete exact caller reads,
+    // retain list order, skip newly unreadable rows, and drain genuine failures.
+    await Promise.all(Array.from({ length: Math.min(4, ids.length) }, worker));
+    if (failed) throw failed.error;
+    return { items: items.filter(item => item !== undefined), page: { skip, top, nextSkip: page.results.length === top ? skip + top : null } };
   }
   async collection(path, query) {
     const url = this.config.repositoryUrl + '/OData.svc' + path.split('/').map(encodeURIComponent).join('/') + '?' + new URLSearchParams(query);

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DomainError } from '../domain/content.mjs';
 import { Store, openAppState, assertUuid, stableJson, pendingMutationScope } from './store.mjs';
-import { mutationScope, mergeScopes, scopesConflict, validateScope } from './mutation-scopes.mjs';
+import { currentMutationScope as mutationScope, mergeScopes, scopesConflict, validateScope } from './mutation-scopes.mjs';
 
 const globalScope = () => ({ version: 1, resources: [{ key: 'project', mode: 'write' }] });
 const matches = (owner, query) => Object.entries(query).every(([key, value]) => owner?.[key] === value);
@@ -42,11 +42,11 @@ export class Coordinator {
       ...(active.length > 1 ? { owners: active.map(publicOwner) } : {}) };
   }
   async legacyScope(owner) {
-    if (owner.scope) return validateScope(owner.scope);
+    if (owner.scope?.version === 2) return validateScope(owner.scope);
     // Historical records prove provenance, not stop. Derive only affected
     // resources, without borrowing the current caller's identity or ACL.
     const registered = (await this.store.read(`writer-requests/${owner.requestId}`))?.data;
-    if (!registered || ['requestId', 'identity', 'principal', 'nonce', 'operationId', 'planId'].some(key => registered[key] !== owner[key])) return globalScope();
+    if (!registered || ['requestId', 'identity', 'principal', 'nonce', 'operationId', 'planId'].some(key => registered[key] !== owner[key])) return owner.scope ? validateScope(owner.scope) : globalScope();
     if (owner.operationId) {
       const row = await this.store.mutationRow(owner.principal, owner.operationId);
       if (row) return pendingMutationScope(row);
@@ -65,7 +65,7 @@ export class Coordinator {
         return mergeScopes(scopes);
       }
     }
-    return globalScope();
+    return owner.scope ? validateScope(owner.scope) : globalScope();
   }
   async acquire(options) {
     const { requestId, identity, principal, planId, jobId, operationId, waitMs = 0 } = options;
@@ -88,7 +88,8 @@ export class Coordinator {
       for (const [id, held] of Object.entries(owners)) {
         const heldScope = await this.legacyScope(held);
         if (scopesConflict(scope, heldScope)) { conflict = true; break; }
-        owners[id] = { ...held, scope: heldScope };
+        // The effective v2 footprint is for comparison only. An older holder's
+        // original raw scope/nonce must survive for its exact guard/release.
       }
       if (!conflict) {
         // A pre-deploy v1 stop handler only understands top-level owner. Keep

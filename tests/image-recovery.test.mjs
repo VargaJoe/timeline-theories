@@ -19,8 +19,10 @@ async function setup({ prepared = true, action = 'image-variant', scoped = false
   const store = new Store(config), coordinator = new Coordinator(config), principal = 'session:42:original-fixture-token-hash', key = 'saved-image-key';
   const payload = { operationId: imageOperationId(principal, key, action), action, targetId: 10, setId: 20, variant: { name: 'w400', width: 400, height: 200, mimeType: 'image/webp', byteLength: 100, sha256: 'a'.repeat(64) } };
   if (action === 'image-draft') payload.generationId = randomUUID();
+  const manifest = {schemaVersion:1,kind:'timeline-composite',projectPath:config.projectRoot,ownerId:10,generationId:randomUUID(),sourceIds:[30],sourceStamps:[{id:30,stamp:'b'.repeat(64)}],recipe:{template:'poster-strip-v1',sourceIds:[30]},variants:[]};
+  if(scoped)payload.manifestHash=hash(manifest);
   payload.requestHash = hash(payload);
-  if (prepared) await store.prepareMutation(principal, payload, { setId: 20, path: config.projectRoot + '/ImageAssets/10/generation' });
+  if (prepared) await store.prepareMutation(principal, payload, { setId: 20, path: config.projectRoot + '/ImageAssets/10/generation', ...(scoped?{owner:{Id:10,Type:'Timeline',ParentId:2,Path:config.projectRoot+'/Timelines/owner'},root:{Id:11},manifest}: {}) });
   const stoppedRequestId = randomUUID();
   const scope = scoped && prepared ? pendingMutationScope(await store.mutationRow(principal, payload.operationId)) : undefined;
   const writer = await coordinator.acquire({ requestId: stoppedRequestId, identity: 42, principal, operationId: payload.operationId, scope });

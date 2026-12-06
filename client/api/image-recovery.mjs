@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DomainError, assertObject } from '../domain/content.mjs';
 import { assertUuid, hash, pendingMutationScope } from './store.mjs';
-import { mutationScope } from './mutation-scopes.mjs';
+import { currentMutationScope as mutationScope } from './mutation-scopes.mjs';
 import { imageOperationId } from './image-assets.mjs';
 import { MutationJournal } from './journal.mjs';
 import { imageJobInput } from './image-jobs.mjs';

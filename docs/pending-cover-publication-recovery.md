@@ -1,5 +1,12 @@
 # Recovering an old cover publication
 
+The December 6 follow-up separates additive draft generations from the active
+selection. A foreign unfinished draft no longer reserves canonical publication
+on the same timeline; that account alone retains its original recovery task.
+See [draft isolation and snapshot reads](cover-draft-isolation.md) for the current
+model, compatibility boundaries and verification commands. Earlier acceptance
+sections below describe the behavior at their recorded revision.
+
 An unfinished repository write fences only overlapping resources. Independent
 targets remain writable, whether the same account or another account edits them.
 The earlier implementation used a project-wide pending fence and held writer;
@@ -65,11 +72,12 @@ write of that resource. The scopes include content revisions, ancestor deletion
 and rename, exact sibling names, timeline membership/order, media references,
 image root initialization, generation mutations and source image reads.
 
-Different image generations under an existing root can be prepared independently.
-Missing-root setup reserves that owner's image root. Different variants within
+Different image generations under canonical storage can be prepared independently,
+including while another account's older draft remains uncertain. Fixed-name root
+creation is create-only and safely shares a validated concurrent winner. Different variants within
 one generation are serialized because variant membership/count and sealing are
-shared invariants. Changing an original conflicts with a generation using its
-version; deleting or renaming an ancestor conflicts with its descendants.
+shared invariants. Activation validates source versions and reserves the active
+selection separately. Deleting or renaming an ancestor conflicts with descendants.
 
 The writer record is a single strongly read CAS index of multiple owners. Each
 owner retains its immutable request/identity/nonce/scope while independent owners
@@ -111,15 +119,14 @@ Exact private references are retained in the ignored local evidence and project
 memory, rather than published in this document. The previously abandoned attempt
 was a third, already terminal operation.
 
-Discovery now returns the **current authenticated backend account** plus
-`pendingState`: `clear` only when the shared pending index was empty at the check,
-`recoverable` when authorized own drafts are available, or `unavailable` when a
-shared pending write cannot be offered to this account. The last state covers
-another account, revoked access, unsupported operations and unverifiable original
-keys without disclosing foreign identities, owners or operation references.
+Discovery returns the **current authenticated backend account** plus
+`pendingState`: `clear` when that account has no pending work,
+`recoverable` when authorized own drafts are available, or `unavailable` when its
+own pending work cannot be offered with current access. Foreign drafts do not
+change this availability and never disclose identities, owners or operation references.
 The browser retains this envelope instead of discarding it when unwrapping
 `data`. Resolving one attempt asks for an explicit recheck; it does not claim that
-all shared blockers are gone. No automatic discovery or content polling is added.
+all own pending work is resolved. No automatic discovery or content polling is added.
 
 Use the original backend account with current owner Save access. A new OIDC
 session for that same identity can recover its earlier session's original key;

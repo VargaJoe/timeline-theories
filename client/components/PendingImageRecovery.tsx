@@ -45,11 +45,11 @@ export function PendingImageRecovery({ disabled = false, onResolved }: { disable
   }
   return <details className="image-editor-recovery">
     <summary>Recover an unfinished publication</summary>
-    <p>An unfinished save can block overlapping changes. Unrelated items remain editable. Check your saved attempts here, even after reopening the page.</p>
+    <p>Check your unfinished publications here, even after reopening the page. Other accounts’ drafts do not require recovery by you.</p>
     <button type="button" disabled={busy || disabled} onClick={() => void discover()}>Check my unfinished publications</button>
     {account && <p>Current backend account: <strong>{account.name || 'Unnamed account'}</strong> (#{account.id}).</p>}
-    {pendingState === 'clear' && <p>No unfinished application writes were found at this check.</p>}
-    {pendingState === 'unavailable' && <p>A pending application write cannot be recovered with this backend account and current access. Use the original backend account with current edit access, or recover the write with its original plan or key.</p>}
+    {pendingState === 'clear' && <p>No unfinished publications were found for your account.</p>}
+    {pendingState === 'unavailable' && <p>Your account has an unfinished operation that is unavailable here with current access. Use its original plan or key, and check your current edit access.</p>}
     {!!pending?.length && <>
       <label>Unfinished publication <select value={selected} disabled={busy || disabled} onChange={event => choose(pending.find(item => item.operationId === event.target.value))}>
         <option value="">Choose a publication</option>
