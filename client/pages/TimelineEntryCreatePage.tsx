@@ -1,3 +1,4 @@
+import { routeSegment } from '../routeSegment.mjs';
 import { useState, useRef } from 'react';
 import { NativeCreationIntent } from '../services/nativeApi';
 import { useParams, useNavigate } from 'react-router-dom';
@@ -65,7 +66,7 @@ export default function TimelineEntryCreatePage() {
         entryLabel,
         importance,
       }, parentPath, creation.current);
-      navigate(`/timelines/${timelineName}`);
+      navigate(`/timelines/${routeSegment(timelineName)}`);
     } catch (error) {
       setError(error instanceof Error ? error.message : 'Failed to create timeline entry.');
     } finally {

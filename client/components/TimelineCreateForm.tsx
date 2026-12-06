@@ -1,3 +1,4 @@
+import { routeSegment } from '../routeSegment.mjs';
 import React, { useState, useRef } from 'react';
 import { NativeCreationIntent } from '../services/nativeApi';
 import ReactQuill from 'react-quill';
@@ -52,7 +53,7 @@ export const TimelineCreateForm: React.FC = () => {
       setLoading(false);
       setTimeout(() => {
         try { checkContext(); } catch { return; }
-        navigate(`/timelines/${timeline.name}`);
+        navigate(`/timelines/${routeSegment(timeline.name)}`);
       }, 1500);
     } catch (err) {
       setLoading(false);
