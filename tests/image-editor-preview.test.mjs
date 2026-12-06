@@ -158,7 +158,7 @@ test('pending notPrepared recovery keeps selection locked until explicit stopped
   } finally { ui.unmount(); state.restore(); }
 });
 
-test('an older global write blocks publication without falsely locking selection or offering current-job recovery', async () => {
+test('a conflicting write blocks publication without falsely locking selection or offering current-job recovery', async () => {
   const state = fixture(), rawButton = (tree, label) => find(tree, node => node.type === 'button' && node.props.children === label);
   state.publication = { hasStartedMutation: true, blockedBeforeWrite: true, recovery: undefined, async publish() { throw Error('A previous application write must be recovered by its original caller.'); }, async recover() { throw Error('A blocked current job must not be recovered as the older operation.'); } };
   const ui = host({ ownerId: 90, kind: 'timeline-composite', candidates: [11, 12, 13].map(id => ({ id, title: 'Poster ' + id, url: '/original/' + id })), onSaved: () => { throw Error('The blocked step must not publish'); } });
@@ -173,7 +173,7 @@ test('an older global write blocks publication without falsely locking selection
     assert.equal(button(tree, 'Generate preview').props.disabled, false);
     assert.equal(button(tree, 'Random selection').props.disabled, false);
     const message = find(tree, node => node.props?.role === 'alert').props.children;
-    assert.match(message, /previous application write/); assert.match(message, /step was blocked before writing/); assert.match(message, /after the original operation is recovered/);
+    assert.match(message, /overlapping save/); assert.match(message, /step was blocked before writing/); assert.match(message, /after the conflicting save finishes or is recovered/);
     assert.doesNotMatch(message, /Selection stays locked|Retry publication checks/);
     find(tree, node => node.type === 'PendingImageRecovery').props.onResolved(); tree = ui.flush();
     assert.equal(find(tree, node => node.props?.role === 'alert'), undefined, 'Recovering the older operation clears its stale editor error.');

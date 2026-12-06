@@ -1,6 +1,7 @@
 import { DomainError, FIELDS } from '../domain/content.mjs';
-import { stableJson, hash } from './store.mjs';
+import { stableJson, hash, pendingMutationScope } from './store.mjs';
 import { isImageMutation } from './image-assets.mjs';
+import { mutationScope, mergeScopes, scopesConflict, scopeContains } from './mutation-scopes.mjs';
 
 export class MutationJournal {
   constructor(store,principal,repo){this.store=store;this.principal=principal;this.repo=repo;}
@@ -9,15 +10,26 @@ export class MutationJournal {
   // survive an interrupted cleanup. The plan must stay recoverable until that
   // fence is actually cleared, rather than saving a premature failed result.
   async isPending(payload){return (await this.store.pendingMutations()).some(row=>row.principal===this.principal&&row.operation_id===payload.operationId);}
-  async assertRecoveryBoundary(operationIds){
+  async scopeFor(payload) {
+    const row = await this.row(payload);
+    return row ? pendingMutationScope(row) : mutationScope(payload, await this.before(payload));
+  }
+  async scopeForAll(payloads) {
+    const scopes = [];
+    for (let offset=0;offset<payloads.length;offset+=4) scopes.push(...await Promise.all(payloads.slice(offset,offset+4).map(payload=>this.scopeFor(payload))));
+    return mergeScopes(scopes);
+  }
+  async assertRecoveryBoundary(payloads, scope = this.activeScope){
+    const operationIds = payloads.map(payload => typeof payload === 'string' ? payload : payload.operationId);
+    scope ??= payloads.every(payload => typeof payload !== 'string') ? await this.scopeForAll(payloads) : { version: 1, resources: [{ key: 'project', mode: 'write' }] };
     const pending=await this.store.pendingMutations();
-    if(pending.some(row=>row.principal!==this.principal||!operationIds.includes(row.operation_id))){
+    if(pending.some(row=>(row.principal!==this.principal||!operationIds.includes(row.operation_id))&&scopesConflict(scope,pendingMutationScope(row)))){
       // A saved current receipt/intent can outlive its invocation. Only an
       // absent current operation proves this rejection preceded its dispatch.
       // Keep this guarantee scoped to one step; a multi-step plan may already
       // have applied members and does not need thousands of extra state reads.
       const blockedBeforeWrite=operationIds.length===1&&!await this.store.mutationRow(this.principal,operationIds[0]);
-      throw new DomainError('pending_recovery_required','A previous application write has an uncertain outcome. Its original caller must retry the saved plan/key before another application write.',409,blockedBeforeWrite?{blockedBeforeWrite:true}:undefined);
+      throw new DomainError('pending_recovery_required','A conflicting application write has an uncertain outcome. Its original caller must recover the saved operation before another overlapping write.',409,blockedBeforeWrite?{blockedBeforeWrite:true}:undefined);
     }
   }
   async receipt(payload) {
@@ -75,16 +87,21 @@ export class MutationJournal {
   async prepare(payload,before) { return this.store.prepareMutation(this.principal,payload,before); }
   async complete(payload,result){return this.store.completeMutation(this.principal,payload,result);}
   async fail(payload,result){return this.store.partialMutation(this.principal,payload,result);}
-  async mutation(payload, transient) {
-    const previous=await this.receipt(payload);if(previous.found)return previous.ok===false?{...previous.failure,replayed:true}:{ok:true,result:previous.result,replayed:true};
+  async before(payload) {
     let before;
     if (isImageMutation(payload)) before = await this.repo.images.before(payload);
     else if(payload.action==='create') {
       const parent=await this.repo.read(payload.parentId,{parent:true}),targetPath=parent.Path+'/'+payload.fields.Name;
       try{await this.repo.read(targetPath);throw new DomainError('duplicate_name','The requested Name already exists. Choose a new occurrence Name or operation.',409);}catch(error){if(error.status!==404)throw error;}
       before={path:targetPath,parent};
-    } else if(payload.action==='order')before={members:await this.repo.children(payload.targetId,'order')};
+    } else if(payload.action==='order')before={members:await this.repo.children(payload.targetId,'order'),timeline:await this.repo.read(payload.targetId)};
     else before={snapshot:await this.repo.read(payload.targetId)};
+    return before;
+  }
+  async mutation(payload, transient) {
+    const previous=await this.receipt(payload);if(previous.found)return previous.ok===false?{...previous.failure,replayed:true}:{ok:true,result:previous.result,replayed:true};
+    const before = await this.before(payload), actualScope = mutationScope(payload, before);
+    if (this.activeScope && !scopeContains(this.activeScope, actualScope)) throw new DomainError('write_scope_changed', 'Affected resources changed before dispatch. Prepare a fresh preview.', 409);
     const prepared=await this.prepare(payload,before); // Shared pending CAS commits before external dispatch.
     if(!prepared.created) {
       // Another invocation already reserved dispatch. The native backend has

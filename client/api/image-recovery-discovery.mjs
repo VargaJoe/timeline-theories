@@ -63,5 +63,9 @@ export async function discoverPendingImageDrafts(context, store) {
     data.push({ operationId: row.operation_id, ownerId, title: title.slice(0, 500), action: 'image-draft', idempotencyKey, requestIds, ...(!requestIds.length ? { requestReferenceRequired: true } : {}) });
   }
   await context.check();
-  return { data, ...(unsupportedPending ? { unsupportedPending: true } : {}) };
+  // The shared writer fence can belong to another account, or an operation
+  // this account cannot currently inspect. Disclose its availability only;
+  // never disclose foreign identity, owner or operation references.
+  const account = { id: context.identity.Id, name: typeof context.identity.Name === 'string' ? context.identity.Name.slice(0, 500) : '' };
+  return { data, account, pendingState: data.length ? 'recoverable' : pending.length ? 'unavailable' : 'clear', ...(unsupportedPending ? { unsupportedPending: true } : {}) };
 }

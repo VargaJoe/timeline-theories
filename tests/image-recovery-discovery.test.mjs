@@ -24,7 +24,7 @@ function fixture(rows = [draft()], registrations = []) {
     setJSON() { state.writes++; throw Error('Discovery must never write application state.'); },
     list(options) { state.lists++; assert.deepEqual(options,{prefix:store.prefix+'writer-requests/',paginate:true}); return (async function*(){ const keys=[...records.keys()].filter(key=>key.startsWith('writer-requests/')); yield {blobs:keys.map(key=>({key:store.prefix+key,etag:'immutable'}))}; })(); },
   };
-  const context = { principal:'session:42:renewed-session', identity:{Id:42}, credential:{mode:'Bearer',value:'current-private-credential'}, scopes:['covers:write'], async check(){state.checks++;}, repo:{paths:{root},images:{async owner(id, options){state.owners++; assert.deepEqual(options,{write:true}); return {Id:id,Type:'Timeline',Title:'Current owner title'};}}} };
+  const context = { principal:'session:42:renewed-session', identity:{Id:42,Name:'CurrentAccount',Path:'/Root/IMS/Private/CurrentAccount'}, credential:{mode:'Bearer',value:'current-private-credential'}, scopes:['covers:write'], async check(){state.checks++;}, repo:{paths:{root},images:{async owner(id, options){state.owners++; assert.deepEqual(options,{write:true}); return {Id:id,Type:'Timeline',Title:'Current owner title'};}}} };
   return { store, records, state, context };
 }
 
@@ -32,8 +32,8 @@ test('renewed owner discovery verifies exact draft/key and historical requests w
   const row = draft(), exact = registration(row), foreignPrincipal = registration(row,{principal:'session:99:private-foreign'}), foreignIdentity = registration(row,{identity:99}), foreignOperation = registration(row,{operationId:randomUUID()});
   const f = fixture([row],[exact,foreignPrincipal,foreignIdentity,foreignOperation]), before = structuredClone([...f.records]);
   const result = await discoverPendingImageDrafts(f.context,f.store);
-  assert.deepEqual(result,{data:[{operationId:row.operation_id,ownerId:90,title:'Current owner title',action:'image-draft',idempotencyKey:JSON.parse(row.payload).generationId+':draft',requestIds:[exact.requestId]}]});
-  for (const value of [row.principal,row.before_state,row.payload,exact.nonce,foreignPrincipal.requestId,foreignIdentity.requestId,foreignOperation.requestId,f.context.credential.value]) assert.equal(JSON.stringify(result).includes(value),false);
+  assert.deepEqual(result,{data:[{operationId:row.operation_id,ownerId:90,title:'Current owner title',action:'image-draft',idempotencyKey:JSON.parse(row.payload).generationId+':draft',requestIds:[exact.requestId]}],account:{id:42,name:'CurrentAccount'},pendingState:'recoverable'});
+  for (const value of [row.principal,row.before_state,row.payload,exact.nonce,foreignPrincipal.requestId,foreignIdentity.requestId,foreignOperation.requestId,f.context.credential.value,f.context.identity.Path]) assert.equal(JSON.stringify(result).includes(value),false);
   assert.equal(f.state.writes,0); assert.deepEqual([...f.records],before); assert.equal(f.state.owners,2);
 });
 
@@ -42,7 +42,7 @@ test('original grant ownership follows its saved backend identity even after ren
   f.records.set('grant-ids/'+grantId,{id:grantId,identity:42,expires:1});
   assert.equal((await discoverPendingImageDrafts(f.context,f.store)).data[0].operationId,own.operation_id);
   f.records.set('grant-ids/'+grantId,{id:grantId,identity:99});
-  assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[]});
+  assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'unavailable'});
   assert.equal(f.state.writes,0);
 });
 
@@ -54,7 +54,7 @@ test('scope, current owner session, current credential and owner Save gate disco
     if(fault==='credential')f.context.credential=null;
     if(fault==='identity-check')f.context.check=async()=>{throw new DomainError('credential_revoked','Expired current session.',401);};
     if(fault.startsWith('owner-save'))f.context.repo.images.owner=async()=>{if(fault==='owner-save'||++f.state.owners===2)throw new DomainError('backend_denied','Current Save denied.',403);return{Id:90,Title:'Private owner'};};
-    if(fault.startsWith('owner-save'))assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[]});
+    if(fault.startsWith('owner-save'))assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'unavailable'});
     else await assert.rejects(discoverPendingImageDrafts(f.context,f.store),error=>['scope_denied','session_required','credential_revoked'].includes(error.code));
     if(['scope','grant','credential','identity-check'].includes(fault))assert.equal(f.state.reads.length,0);
     assert.equal(f.state.writes,0);
@@ -81,11 +81,24 @@ test('malformed own drafts, altered hashes, foreign bindings and unproven origin
       const{requestHash,...original}=payload;payload.requestHash=hash(original);row.request_hash=payload.requestHash;
     }
     if(!['json','oversize'].includes(fault))row.payload=JSON.stringify(payload);
-    const f=fixture([row]);assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],unsupportedPending:true},fault);
+    const f=fixture([row]);assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'unavailable',unsupportedPending:true},fault);
     assert.equal(f.state.owners,0);assert.equal(f.state.lists,0);assert.equal(f.state.writes,0);
   }
   const foreign=draft('session:99:private-foreign');foreign.payload='{';
-  const f=fixture([foreign]);assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[]});
+  const f=fixture([foreign]);assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'unavailable'});
+});
+
+test('only an empty shared pending index reports clear; foreign blockers disclose availability without ownership', async () => {
+  const empty=fixture([]);
+  assert.deepEqual(await discoverPendingImageDrafts(empty.context,empty.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'clear'});
+  const foreign=draft('session:99:secret-foreign-session'), f=fixture([foreign]);
+  const result=await discoverPendingImageDrafts(f.context,f.store);
+  assert.deepEqual(result,{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'unavailable'});
+  for(const secret of [foreign.principal,foreign.operation_id,JSON.parse(foreign.payload).generationId,foreign.before_state])assert.equal(JSON.stringify(result).includes(secret),false);
+  assert.equal(f.state.owners,0);assert.equal(f.state.lists,0);assert.equal(f.state.writes,0);
+  const own=draft(), mixed=fixture([own,foreign],[registration(own)]), value=await discoverPendingImageDrafts(mixed.context,mixed.store);
+  assert.equal(value.pendingState,'recoverable');assert.equal(value.data.length,1);assert.equal(value.data[0].operationId,own.operation_id);
+  assert.equal(JSON.stringify(value).includes(foreign.operation_id),false);
 });
 
 test('bounded, missing or mismatched registration history returns no guessed request IDs', async () => {

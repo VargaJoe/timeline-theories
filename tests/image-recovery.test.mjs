@@ -1,7 +1,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { Store, hash } from '../client/api/store.mjs';
+import { Store, hash, pendingMutationScope } from '../client/api/store.mjs';
 import { Coordinator } from '../client/api/coordinator.mjs';
 import { DomainError } from '../client/domain/content.mjs';
 import { ImageAssets, imageOperationId } from '../client/api/image-assets.mjs';
@@ -14,7 +14,7 @@ import { startBlobFixture } from './helpers/netlify-blobs-fixture.mjs';
 let blobs;
 before(async () => { blobs = await startBlobFixture(); });
 after(async () => { await blobs.close(); });
-async function setup({ prepared = true, action = 'image-variant' } = {}) {
+async function setup({ prepared = true, action = 'image-variant', scoped = false } = {}) {
   const config = { repositoryUrl: 'https://repository.fixture.invalid', authority: 'https://authority.fixture.invalid', projectRoot: '/Root/Content/' + randomUUID(), blobOptions: blobs.blobOptions };
   const store = new Store(config), coordinator = new Coordinator(config), principal = 'session:42:original-fixture-token-hash', key = 'saved-image-key';
   const payload = { operationId: imageOperationId(principal, key, action), action, targetId: 10, setId: 20, variant: { name: 'w400', width: 400, height: 200, mimeType: 'image/webp', byteLength: 100, sha256: 'a'.repeat(64) } };
@@ -22,7 +22,8 @@ async function setup({ prepared = true, action = 'image-variant' } = {}) {
   payload.requestHash = hash(payload);
   if (prepared) await store.prepareMutation(principal, payload, { setId: 20, path: config.projectRoot + '/ImageAssets/10/generation' });
   const stoppedRequestId = randomUUID();
-  const writer = await coordinator.acquire({ requestId: stoppedRequestId, identity: 42, principal, operationId: payload.operationId });
+  const scope = scoped && prepared ? pendingMutationScope(await store.mutationRow(principal, payload.operationId)) : undefined;
+  const writer = await coordinator.acquire({ requestId: stoppedRequestId, identity: 42, principal, operationId: payload.operationId, scope });
   const state = { reads: 0, ownerReads: 0, writes: 0, checks: 0, known: true, readable: true };
   const repo = { images: { owner: async () => {
     state.ownerReads++;
@@ -75,6 +76,43 @@ test('exact owner stop confirmation reconciles a lost response and durable retri
   const nextSession = { ...f.context, principal: 'session:42:new-owner-session-hash' };
   const replay = await recoverImage(nextSession, f.input, f.key, f.store, f.coordinator);
   assert.equal(replay.status, 200); assert.equal(replay.value.confirmed, true); assert.equal(f.state.writes, 0);
+});
+
+test('normal recovery retains exact stop proof after a lost release acknowledgement with another active owner', async () => {
+  const f = await setup({ scoped: true });
+  const independent = await f.coordinator.acquire({ requestId: randomUUID(), identity: 99, principal: 'session:99:independent', scope: { version: 1, resources: [{ key: 'node:999', mode: 'write' }] } });
+  const release = f.coordinator.releaseAbandoned.bind(f.coordinator);
+  f.coordinator.releaseAbandoned = async (...args) => {
+    assert.deepEqual((await f.store.read(`image-stopped-confirmations/${f.payload.operationId}/${f.stoppedRequestId}`)).data,
+      { operationId: f.payload.operationId, stoppedRequestId: f.stoppedRequestId, identity: 42, principal: f.principal });
+    await release(...args); throw new Error('lost stopped release acknowledgement');
+  };
+  await assert.rejects(recoverImage(f.context, f.input, f.key, f.store, f.coordinator), /lost stopped release acknowledgement/);
+  assert.equal((await f.coordinator.record()).data.owner, null);
+  await f.coordinator.assertHeld(independent);
+  assert.equal((await f.store.pendingMutations()).length, 1);
+  f.coordinator.releaseAbandoned = async () => { throw new Error('The unrelated writer must never be released.'); };
+  const result = await recoverImage({ ...f.context, principal: 'session:42:renewed' }, f.input, f.key, f.store, f.coordinator);
+  assert.equal(result.status, 200); assert.equal(result.value.confirmed, true);
+  await f.coordinator.assertHeld(independent);
+  assert.equal((await f.store.pendingMutations()).length, 0); assert.equal(f.state.writes, 0);
+  await f.coordinator.releaseOwned(independent);
+});
+
+test('normal recovery preserves held ownership if stop proof persistence or subsequent context validation fails', async () => {
+  for (const stage of ['proof-write', 'context-revoked']) {
+    const f = await setup(), before = await f.coordinator.inspect(), immutable = f.store.immutable.bind(f.store);
+    let proofSaved = false;
+    f.store.immutable = async (key, ...args) => {
+      if (!key.startsWith('image-stopped-confirmations/')) return immutable(key, ...args);
+      if (stage === 'proof-write') throw new DomainError('state_unavailable', 'Stop proof persistence failed.', 503);
+      const result = await immutable(key, ...args); proofSaved = true; return result;
+    };
+    f.context.check = async () => { if (proofSaved) throw new DomainError('grant_revoked', 'Current caller was revoked.', 403); };
+    await assert.rejects(recoverImage(f.context, f.input, f.key, f.store, f.coordinator), error => error.code === (stage === 'proof-write' ? 'state_unavailable' : 'grant_revoked'));
+    assert.deepEqual(await f.coordinator.inspect(), before);
+    assert.equal((await f.store.pendingMutations()).length, 1); assert.equal(f.state.writes, 0);
+  }
 });
 
 test('wrong request, key, operation, identity or missing stop confirmation cannot release the writer', async () => {
@@ -547,7 +585,7 @@ test('pre-writer job recovery rejects wrong keys, request UUIDs, backend identit
   await f.coordinator.acquire({ requestId: randomUUID(), identity: 42, principal: f.principal, operationId: randomUUID() });
   const held = await f.coordinator.inspect();
   f.coordinator.releaseAbandoned = async () => { throw new Error('No different held actor may be released.'); };
-  await assert.rejects(recoverImage(f.context, f.input, f.key, f.store, f.coordinator), error => error.code === 'coordinator_owner_conflict');
+  await assert.rejects(recoverImage(f.context, f.input, f.key, f.store, f.coordinator), error => error.code === 'coordinator_busy');
   assert.deepEqual(await f.coordinator.inspect(), held); assert.equal(await f.store.mutationRow(f.principal, f.payload.operationId), null); assert.equal(f.state.writes, 0);
 });
 

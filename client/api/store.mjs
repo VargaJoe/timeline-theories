@@ -1,6 +1,7 @@
 import { getStore } from '@netlify/blobs';
 import { createHash, randomBytes, randomUUID, createCipheriv, createDecipheriv, timingSafeEqual } from 'node:crypto';
 import { DomainError } from '../domain/content.mjs';
+import { mutationScope, scopesConflict, validateScope } from './mutation-scopes.mjs';
 
 export const hash = value => createHash('sha256').update(typeof value === 'string' ? value : stableJson(value)).digest('hex');
 export const WRITER_REQUEST_DISCOVERY_LIMIT = 200;
@@ -10,6 +11,16 @@ export function stableJson(value) {
   return JSON.stringify(value);
 }
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export function pendingMutationScope(row) {
+  try {
+    const payload = JSON.parse(row.payload), before = JSON.parse(row.before_state);
+    const { requestHash, ...original } = payload;
+    if (row.operation_id !== payload.operationId || row.request_hash !== requestHash || hash(original) !== requestHash) throw Error('Invalid pending binding');
+    const derived = mutationScope(payload, before, { legacy: row.scope === undefined });
+    if (row.scope !== undefined && stableJson(validateScope(row.scope)) !== stableJson(derived)) throw Error('Invalid pending scope');
+    return derived;
+  } catch { return { version: 1, resources: [{ key: 'project', mode: 'write' }] }; }
+}
 export function assertUuid(value, label = 'ID') {
   if (typeof value !== 'string' || !uuidPattern.test(value)) throw new DomainError('invalid_id', `${label} must be a UUID.`);
   return value;
@@ -206,7 +217,8 @@ export class Store {
       if (existing.request_hash !== payload.requestHash) throw new DomainError('idempotency_conflict', 'Operation ID already exists with different content.', 409);
       return { row: existing, created: false };
     }
-    const row = { principal, operation_id: payload.operationId, request_hash: payload.requestHash, payload: JSON.stringify(payload), before_state: JSON.stringify(before), state: 'pending', result: null, started: Date.now() };
+    const scope = mutationScope(payload, before);
+    const row = { principal, operation_id: payload.operationId, request_hash: payload.requestHash, payload: JSON.stringify(payload), before_state: JSON.stringify(before), scope, state: 'pending', result: null, started: Date.now() };
     let created = false;
     try { await this.updatePending(state => {
       created = false;
@@ -215,7 +227,7 @@ export class Store {
         if (current.request_hash !== payload.requestHash) throw new DomainError('idempotency_conflict', 'Operation ID already exists with different content.', 409);
         return null;
       }
-      if (Object.keys(state.entries).length) throw new DomainError('pending_recovery_required', 'A previous application write has an uncertain outcome. Its original caller must recover the saved operation before preparing another dispatch.', 409);
+      if (Object.values(state.entries).some(other => scopesConflict(scope, pendingMutationScope(other)))) throw new DomainError('pending_recovery_required', 'A conflicting application write has an uncertain outcome. Its original caller must recover the saved operation before another overlapping dispatch.', 409);
       state.entries[slot] = row; created = true; return state;
     }); } catch (error) {
       // Recheck receipts as well as pending state before promising that this

@@ -87,7 +87,8 @@ export class JobService {
     const saved = await this.owned(id, context), caller = owner(context);
     const [claim, cancellation, dispatch, writer] = await Promise.all([this.read(id, 'claim'), this.read(id, 'cancel'), this.read(id, 'dispatch-unconfirmed'), this.blobs.getWithMetadata(this.prefix + 'writer', { type: 'json', consistency: 'strong' })]);
     let recovery;
-    const held = writer?.data, current = held?.owner;
+    const held = writer?.data;
+    const current = held?.owners ? Object.values(held.owners).find(value => value.jobId === id && value.principal === caller.principal && value.identity === caller.identity) : held?.owner;
     if (held?.binding === this.binding && held.state === 'held' && current?.jobId === id && current.principal === caller.principal && current.identity === caller.identity && (saved.planId && current.planId === saved.planId || saved.image && current.operationId === saved.image.operationId)) {
       assertUuid(current.requestId, 'Stopped request ID');
       if (saved.image) assertUuid(current.operationId, 'Image operation ID'); else assertUuid(current.planId, 'Plan ID');
@@ -267,8 +268,8 @@ export class JobService {
         const details = failure.error.details;
         const explicitReference = details && (Object.hasOwn(details, 'operationId') || Object.hasOwn(details, 'stoppedRequestId'));
         const matchingReference = details?.operationId === row.image.operationId && typeof details.stoppedRequestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(details.stoppedRequestId);
-        if (failure.error.code === 'pending_recovery_required' || explicitReference && !matchingReference) {
-          // The global fence belongs to an older operation. This rejected
+        if (failure.error.code === 'pending_recovery_required' || details?.blockedBeforeWrite === true || explicitReference && !matchingReference) {
+          // A conflicting fence belongs to an older operation. This rejected
           // job's IDs cannot identify or recover that blocking dispatch.
           if (details) {
             delete details.operationId;

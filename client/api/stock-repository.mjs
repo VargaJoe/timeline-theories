@@ -4,6 +4,7 @@ import { Repository } from './repository.mjs';
 import { DomainError, TYPES, FIELDS, assertId, assertMembership, safeName, validateFields } from '../domain/content.mjs';
 import { ImageAssets, isImageMutation } from './image-assets.mjs';
 import { storedCoverMime } from './covers.mjs';
+import { repositoryRejection } from './repository-diagnostics.mjs';
 
 const HEADERS = ['Id', 'ParentId', 'Name', 'Path', 'Type'];
 const STAMPS = ['CreationDate', 'CreatedById', 'ModificationDate', 'ModifiedById', 'Version', 'VersionId'];
@@ -54,7 +55,8 @@ export class StockRepository extends Repository {
             if ([400, 500].includes(res.statusCode) && (/^(?:SenseNetSecurityException|AccessDeniedException)$/.test(exceptionType) || /AccessDenied|PermissionDenied|permission.*denied/i.test(backend))) status = 403;
             if (res.statusCode === 400 && /NodeIsOutOfDate|ContentNameAlreadyExists|NameAlreadyExists|already exists/i.test(backend)) status = 409;
             const code = status === 401 ? 'backend_credential_rejected' : status === 403 ? 'backend_denied' : status === 404 ? 'target_unavailable' : status === 409 ? 'revision_conflict' : 'backend_failure';
-            reject(new DomainError(code, 'The repository rejected the request.', status)); return;
+            reject(new DomainError(code, 'The repository rejected the request.', status,
+              repositoryRejection(res.statusCode, method.toUpperCase(), exceptionType))); return;
           }
           resolve({ value: json?.d ?? json, bytes, contentType: res.headers['content-type'], headers: res.headers, status: res.statusCode });
         });
@@ -121,10 +123,10 @@ export class StockRepository extends Repository {
     if (COVER_TYPES.has(header.Type)) snapshot.CoverImageBin = binaryToken ? { __mediaresource: { ...binaryToken }, ContentType: binaryToken.content_type ?? null, ETag: binaryToken.media_etag ?? null, SnapshotToken: binaryToken.media_src ?? null } : null;
     if (COVER_TYPES.has(header.Type)) {
       const names = (Array.isArray(data.AllowedChildTypes) ? data.AllowedChildTypes : data.AllowedChildTypes?.results || []).map(type => typeof type === 'string' ? type : type.Name);
-      // Empty expanded references may mean a legacy owner OR CTD references
-      // filtered by this caller. Resolve that ambiguity with one bounded root
-      // lookup; a positively absent field retains the old-schema fast path.
-      snapshot.ImageStorageEnabled = names.includes('Folder') && names.includes('File') ? true : Object.hasOwn(data, 'AllowedChildTypes') && names.length === 0 ? null : false;
+      // Retain the old positive marker in existing owner revision snapshots,
+      // but never use ordinary allowed types as evidence that storage is absent:
+      // stock SystemFolder may exist under any owner, including restricted ones.
+      snapshot.ImageStorageEnabled = names.includes('Folder') && names.includes('File');
     }
     const revisionBase = structuredClone(snapshot);
     if (binaryToken?.content_type) {
@@ -136,7 +138,7 @@ export class StockRepository extends Repository {
     } else if (snapshot.CoverImageBin) snapshot.CoverImageBin.Size = 0;
     if (COVER_TYPES.has(header.Type)) {
       const selection = await this.images.selection(snapshot);
-      if (snapshot.ImageStorageEnabled === null) snapshot.ImageStorageEnabled = !!selection.root || selection.blocked === true;
+      snapshot.ImageStorageEnabled ||= !!selection.root || selection.blocked === true;
       revisionBase.ImageStorageEnabled = snapshot.ImageStorageEnabled;
       revisionBase.ImageSelectionStamp = selection.stamp;
       if (options.image !== false) snapshot.image = selection.blocked ? { state: 'blocked' } : await this.images.presentation(snapshot);

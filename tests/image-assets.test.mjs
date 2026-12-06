@@ -36,21 +36,25 @@ function imageRepositoryFixture(owner, rows = []) {
   return { repo, contents, requests, host, state: fixture.state };
 }
 
-test('new storage creates a SystemFolder with its own child settings and retains owner content', async () => {
+test('new storage creates a SystemFolder without modifying a restricted owner or its child settings', async () => {
   const owner = { ...imageOwner(), Title: 'Preserve owner', AllowedChildTypes: { results: [{ Name: 'TimelineEntry' }] } }, before = structuredClone(owner);
   const { repo, contents, requests } = imageRepositoryFixture(owner);
   const snapshot = await repo.read(owner.Id, { image: false }), root = await repo.images.ensureStorage(snapshot);
   assert.equal(root.Name, '(images)'); assert.equal(root.Path, owner.Path + '/(images)'); assert.equal(root.Type, 'SystemFolder'); assert.equal(root.IsSystemContent, true);
   const stored = contents.get(root.Id); assert.deepEqual(stored.AllowedChildTypes.results.map(type => type.Name), ['Folder', 'File']);
-  assert.deepEqual(owner.AllowedChildTypes.results.map(type => type.Name).filter(name => ['TimelineEntry', 'Folder', 'File'].includes(name)).sort(), ['File', 'Folder', 'TimelineEntry']);
-  for (const key of ['Title', 'Name', 'Path', 'Type']) assert.equal(owner[key], before[key]);
+  assert.deepEqual(owner, before, 'all owner content, child restrictions and revision metadata remain unchanged');
   assert.equal(JSON.parse(root.Description).ownerId, owner.Id); assert.equal(JSON.parse(root.Description).activeSetId, null);
   const creates = requests.filter(request => request.method === 'POST'); assert.equal(creates.length, 1); assert.equal(creates[0].body.__ContentType, 'SystemFolder');
-  assert(requests.some(request => request.path.endsWith('/EffectiveAllowedChildTypes') && request.path.includes('content(20)')));
+  assert.equal(requests.some(request => request.method === 'PATCH'), false, 'storage creation never patches the owner');
+  assert.equal(requests.some(request => /\/(?:Effective)?AllowedChildTypes$/.test(request.path)), false, 'child restrictions are not read as a separate setup operation');
   assert(requests.filter(request => request.path.endsWith("('(images)')")).every(request => request.query.$select.split(',').includes('IsSystemContent')));
   const writes = requests.filter(request => ['POST', 'PATCH'].includes(request.method)).length;
-  await repo.images.ensureStorage(await repo.read(owner.Id, { image: false }));
+  const after = await repo.read(owner.Id, { image: false });
+  assert.equal(after.ImageStorageEnabled, true, 'the restricted owner can discover its new SystemFolder without an owner-field change');
+  assert.equal((await repo.images.selection(after)).root.Id, root.Id);
+  await repo.images.ensureStorage(after);
   assert.equal(requests.filter(request => ['POST', 'PATCH'].includes(request.method)).length, writes, 'reopening existing storage never changes child settings or creates another root');
+  assert.equal(requests.some(request => /\/HasPermission$/i.test(request.path)), false);
 });
 
 test('SystemFolder root and its generated Folder/File subtree obey default and OFF autofilters', async () => {
@@ -82,7 +86,7 @@ test('root creation requires SystemFolder permission even when ordinary Folder a
 });
 
 test('canonical storage takes precedence; only its 404 permits read-only legacy fallback', async () => {
-  const owner = { ...imageOwner(), ImageStorageEnabled: true }, legacy = imageRoot(owner, { legacy: true, id: 40 }), canonical = imageRoot(owner);
+  const owner = { ...imageOwner(), ImageStorageEnabled: false }, legacy = imageRoot(owner, { legacy: true, id: 40 }), canonical = imageRoot(owner);
   const { repo, contents, requests, host } = imageRepositoryFixture(owner, [legacy]);
   assert.equal((await repo.images.storage(owner)).Id, legacy.Id);
   assert.deepEqual(requests.map(request => request.path), ['/OData.svc' + owner.Path + "('(images)')", '/OData.svc' + owner.Path + "('_images')"]);
@@ -97,6 +101,45 @@ test('canonical storage takes precedence; only its 404 permits read-only legacy 
   await assert.rejects(repo.images.storage(owner), error => error.code === 'image_storage_collision');
   canonical.Type = 'SystemFolder'; canonical.IsSystemContent = false; repo.images.invalidate(owner.Id);
   await assert.rejects(repo.images.storage(owner), error => error.code === 'image_storage_collision');
+});
+
+test('a restricted owner snapshot discovers denied storage and does not mask it as legacy', async () => {
+  const owner = { ...imageOwner(), AllowedChildTypes: { results: [{ Name: 'TimelineEntry' }] } }, root = imageRoot(owner);
+  const { repo, host, requests } = imageRepositoryFixture(owner, [root]);
+  host.deniedIds.add(root.Id);
+  const snapshot = await repo.read(owner.Id);
+  assert.equal(snapshot.ImageStorageEnabled, true);
+  assert.deepEqual(snapshot.image, { state: 'blocked' });
+  const rootReads = requests.filter(request => request.path.includes("('(images)')") || request.path.includes("('_images')"));
+  assert.equal(rootReads.length, 1, 'a denied canonical root cannot trigger a legacy lookup or a second descriptor read');
+  assert(rootReads[0].path.endsWith("('(images)')"));
+  assert(requests.every(request => request.method === 'GET'));
+});
+
+test('absent storage is checked once per snapshot without treating child types as access', async () => {
+  for (const allowed of [undefined, { results: [{ Name: 'TimelineEntry' }] }, { results: [{ Name: 'Folder' }, { Name: 'File' }] }]) {
+    const owner = { ...imageOwner(), ...(allowed ? { AllowedChildTypes: allowed } : {}) };
+    const { repo, requests } = imageRepositoryFixture(owner);
+    const snapshot = await repo.read(owner.Id);
+    assert.deepEqual(snapshot.image, { state: 'legacy' });
+    assert.equal(snapshot.ImageStorageEnabled, allowed?.results.some(type => type.Name === 'Folder') === true, 'retain the legacy positive revision marker without using it to suppress discovery');
+    assert.equal(requests.filter(request => request.path.includes("('(images)')") || request.path.includes("('_images')")).length, 2);
+    assert(requests.every(request => request.method === 'GET'));
+  }
+});
+
+test('storage setup still checks owner content and original bytes before creating its root', async () => {
+  for (const change of ['content', 'original']) {
+    const owner = { ...imageOwner(), Title: 'Original owner', CoverImageBin: { ContentType: 'image/png' } };
+    let writes = 0, originalReads = 0;
+    const images = new ImageAssets({ paths: { root: '/Root/Content/Images' }, assert: async () => {},
+      read: async () => ({ ...owner, ...(change === 'content' ? { Title: 'Concurrent edit' } : {}) }),
+      coverBytes: async () => Buffer.from(change === 'original' && originalReads++ ? 'changed original' : 'preserved original'),
+      api: async (_target, _operation, options) => { if (options?.method) writes++; } });
+    images.storage = async () => null;
+    await assert.rejects(images.ensureStorage(owner), error => error.code === 'revision_conflict');
+    assert.equal(writes, 0, 'a concurrent owner or original edit prevents storage creation');
+  }
 });
 test('stored generic MIME uses only supported signatures and never relabels a known mismatch', () => {
   const samples = [['image/png', Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])], ['image/jpeg', Buffer.from([255, 216, 255, 224])], ['image/webp', Buffer.from('RIFFxxxxWEBP')]];
@@ -167,7 +210,8 @@ test('snapshots hash only pointer metadata and make no schema or native image op
   root.Version='V100.0';root.ModificationDate='2027-01-01T00:00:00Z';assert.equal((await repo.read(20)).revision,before.revision);
   root.Description=JSON.stringify({...JSON.parse(root.Description),selectionRevision:randomUUID()});assert.notEqual((await repo.read(20,{image:false})).revision,before.revision);
   owner.AllowedChildTypes={results:[]};assert.equal((await repo.read(20)).ImageStorageEnabled,true,'filtered CTD references cannot hide managed images');
-  delete owner.AllowedChildTypes;calls.length=0;await repo.read(20);assert.equal(calls.some(call=>typeof call.target==='string'),false);
+  owner.AllowedChildTypes={results:[{Name:'TimelineEntry'}]};assert.equal((await repo.read(20)).ImageStorageEnabled,true,'ordinary child restrictions cannot hide a special SystemFolder or legacy root');
+  delete owner.AllowedChildTypes;calls.length=0;assert.equal((await repo.read(20)).ImageStorageEnabled,true);assert.equal(calls.filter(call=>typeof call.target==='string').length,2,'a missing field cannot hide a managed root');
 });
 
 test('reserved folder and generation path or owner substitution fail closed', async () => {
