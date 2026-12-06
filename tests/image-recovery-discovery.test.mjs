@@ -42,7 +42,7 @@ test('original grant ownership follows its saved backend identity even after ren
   f.records.set('grant-ids/'+grantId,{id:grantId,identity:42,expires:1});
   assert.equal((await discoverPendingImageDrafts(f.context,f.store)).data[0].operationId,own.operation_id);
   f.records.set('grant-ids/'+grantId,{id:grantId,identity:99});
-  assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'unavailable'});
+  assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'clear'});
   assert.equal(f.state.writes,0);
 });
 
@@ -85,15 +85,15 @@ test('malformed own drafts, altered hashes, foreign bindings and unproven origin
     assert.equal(f.state.owners,0);assert.equal(f.state.lists,0);assert.equal(f.state.writes,0);
   }
   const foreign=draft('session:99:private-foreign');foreign.payload='{';
-  const f=fixture([foreign]);assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'unavailable'});
+  const f=fixture([foreign]);assert.deepEqual(await discoverPendingImageDrafts(f.context,f.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'clear'});
 });
 
-test('only an empty shared pending index reports clear; foreign blockers disclose availability without ownership', async () => {
+test('an empty own pending set reports clear without disclosing another account draft', async () => {
   const empty=fixture([]);
   assert.deepEqual(await discoverPendingImageDrafts(empty.context,empty.store),{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'clear'});
   const foreign=draft('session:99:secret-foreign-session'), f=fixture([foreign]);
   const result=await discoverPendingImageDrafts(f.context,f.store);
-  assert.deepEqual(result,{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'unavailable'});
+  assert.deepEqual(result,{data:[],account:{id:42,name:'CurrentAccount'},pendingState:'clear'});
   for(const secret of [foreign.principal,foreign.operation_id,JSON.parse(foreign.payload).generationId,foreign.before_state])assert.equal(JSON.stringify(result).includes(secret),false);
   assert.equal(f.state.owners,0);assert.equal(f.state.lists,0);assert.equal(f.state.writes,0);
   const own=draft(), mixed=fixture([own,foreign],[registration(own)]), value=await discoverPendingImageDrafts(mixed.context,mixed.store);

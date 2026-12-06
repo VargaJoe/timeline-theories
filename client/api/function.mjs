@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { repositoryFailureDetails } from './repository-diagnostics.mjs';
-import { mutationScope, mergeScopes } from './mutation-scopes.mjs';
+import { currentMutationScope as mutationScope, mergeScopes } from './mutation-scopes.mjs';
 import { Store, WRITER_REQUEST_DISCOVERY_LIMIT } from './store.mjs';
 import { Coordinator } from './coordinator.mjs';
 import { MutationJournal } from './journal.mjs';

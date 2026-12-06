@@ -144,17 +144,16 @@ test('snapshot batches bound complete caller reads to four and preserve input or
   for(const id of new Set(ids))contents.set(id,{...content,Id:id,Name:'media-'+id,Path:content.Path+'-'+id,Title:'Media '+id});
   let active=0,peak=0,releaseWave,releaseFirst;
   const wave=new Promise(resolve=>{releaseWave=resolve;}),first=new Promise(resolve=>{releaseFirst=resolve;}),started=[],finished=[];
-  // The first snapshot waits for the other workers and a later full read.
+  // The first exact read waits for the other workers and a later completion.
   // A fallback releases a broken serial implementation so assertions can fail.
   const fallback=setTimeout(()=>{releaseWave();releaseFirst();},1000);
   t.after(()=>{clearTimeout(fallback);releaseWave();releaseFirst();});
   state.onRead=async({id,url})=>{
-    if(url.searchParams.get('$select')==='Id,ParentId,Name,Path,Type') {
+    if(!url.searchParams.has('$select')) {
       started.push(id);active++;peak=Math.max(peak,active);const firstWave=started.length<=4;
       if(started.length===4)releaseWave();
       if(firstWave)await wave;
       if(firstWave&&id===ids[0])await first;
-    } else if(!url.searchParams.has('$select')) {
       finished.push(id);active--;if(id!==ids[0])releaseFirst();
     }
   };
@@ -188,9 +187,9 @@ test('snapshot batch denial drains started reads, stops new IDs and returns no p
   const blocked=new Promise(resolve=>{release=resolve;}),denial=new Promise(resolve=>{denialStarted=resolve;}),started=[],finished=[];
   const fallback=setTimeout(release,1000);t.after(()=>{clearTimeout(fallback);release();});
   state.onRead=async({id,url})=>{
-    if(url.searchParams.get('$select')==='Id,ParentId,Name,Path,Type') {
-      started.push(id);if(id===11)denialStarted();else await blocked;
-    } else if(!url.searchParams.has('$select'))finished.push(id);
+    if(!url.searchParams.has('$select')) {
+      started.push(id);if(id===11)denialStarted();else { await blocked;finished.push(id); }
+    }
   };
   let returned=false;
   const running=app.handleRequest(request('snapshots',{method:'POST',token:null,body:{ids}})).then(response=>{returned=true;return response;});
@@ -710,7 +709,7 @@ test('pending image discovery is an explicit owner-session-only read with curren
     assert.equal(JSON.stringify(value).includes(principal),false);assert.equal(JSON.stringify(value).includes('before-state'),false);
     const delegated=await f.app.handleRequest(f.request('images/recovery/pending',{token:grant.token}));assert.equal(delegated.status,403);assert.equal((await delegated.json()).error.code,'session_required');
     assert.equal((await f.app.handleRequest(f.request('images/recovery/pending',{token:null}))).status,401);
-    assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending',{token:'other-user'}))).json(),{data:[],account:{id:99,name:'AuthenticatedFixture'},pendingState:'unavailable'});
+    assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending',{token:'other-user'}))).json(),{data:[],account:{id:99,name:'AuthenticatedFixture'},pendingState:'clear'});
     f.state.allowSave=false;assert.deepEqual(await (await f.app.handleRequest(f.request('images/recovery/pending'))).json(),{data:[],account:{id:42,name:'AuthenticatedFixture'},pendingState:'unavailable'});
     assert.deepEqual(await f.app.store.pendingMutations(),before);assert.equal(f.state.patches,0);assert.equal(f.state.images.uploads,0);assert.equal(f.invocations.length,0);
   } finally {f.app.store.blobs.setJSON=originalSet;}
@@ -740,11 +739,12 @@ test('image preparation returns a job before repository work, concurrent retries
   assert.equal(changed.status, 409); assert.equal((await changed.json()).error.code, 'idempotency_conflict');
 });
 
-test('an older conflicting source write rejects a new image job before dispatch without lending current recovery IDs or retrying it', async t => {
-  const f = await queuedImageDraft(t), count = f.contents.size, olderPrincipal = 'session:99:private-original-caller';
-  const original = { operationId: randomUUID(), action: 'update', targetId: 10, type: 'MediaItem', fields: { Title: 'Private older write' } };
+test('this account cannot bypass its own unfinished publication with a new session and generation key', async t => {
+  const f = await queuedImageDraft(t), count = f.contents.size, olderPrincipal = 'session:42:private-original-caller';
+  const olderGeneration=randomUUID();
+  const original = { operationId: imageOperationId(olderPrincipal,olderGeneration+':draft','image-draft'), action: 'image-draft', targetId: 20, generationId:olderGeneration, expectedRevision:f.body.expectedRevision, manifest:{...f.body.manifest,generationId:olderGeneration} };
   const older = { ...original, requestHash: hash(original) };
-  await f.app.store.prepareMutation(olderPrincipal, older, { snapshot: { Id: 10, revision: 'private-before' } });
+  await f.app.store.prepareMutation(olderPrincipal, older, { owner:f.contents.get(20),root:null });
   const before = await f.app.store.pendingMutations();
   const queued = await f.app.handleRequest(f.input()); assert.equal(queued.status, 202);
   const id = (await queued.json()).job.id, saved = (await f.app.jobs.read(id, 'input')).data;
@@ -753,7 +753,7 @@ test('an older conflicting source write rejects a new image job before dispatch 
   assert.equal(blocked.status, 409);
   const value = await blocked.json();
   assert.equal(value.error.code, 'pending_recovery_required'); assert.deepEqual(value.error.details, { blockedBeforeWrite: true });
-  for (const privateValue of [olderPrincipal, older.operationId, older.fields.Title, saved.image.operationId, saved.requestId]) assert.equal(JSON.stringify(value).includes(privateValue), false);
+  for (const privateValue of [olderPrincipal, older.operationId, saved.image.operationId, saved.requestId]) assert.equal(JSON.stringify(value).includes(privateValue), false);
   assert.equal(await f.app.store.mutationRow(saved.principal, saved.image.operationId), null);
   assert.deepEqual(await f.app.store.pendingMutations(), before);
   assert.equal(f.contents.size, count, 'The rejected step performs no repository mutation.');

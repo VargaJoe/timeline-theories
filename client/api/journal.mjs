@@ -1,7 +1,7 @@
 import { DomainError, FIELDS } from '../domain/content.mjs';
 import { stableJson, hash, pendingMutationScope } from './store.mjs';
 import { isImageMutation } from './image-assets.mjs';
-import { mutationScope, mergeScopes, scopesConflict, scopeContains } from './mutation-scopes.mjs';
+import { currentMutationScope as mutationScope, mergeScopes, scopesConflict, scopeContains } from './mutation-scopes.mjs';
 
 export class MutationJournal {
   constructor(store,principal,repo){this.store=store;this.principal=principal;this.repo=repo;}
@@ -23,7 +23,21 @@ export class MutationJournal {
     const operationIds = payloads.map(payload => typeof payload === 'string' ? payload : payload.operationId);
     scope ??= payloads.every(payload => typeof payload !== 'string') ? await this.scopeForAll(payloads) : { version: 1, resources: [{ key: 'project', mode: 'write' }] };
     const pending=await this.store.pendingMutations();
-    if(pending.some(row=>(row.principal!==this.principal||!operationIds.includes(row.operation_id))&&scopesConflict(scope,pendingMutationScope(row)))){
+    let conflict=false;
+    for (const row of pending) {
+      if (row.principal===this.principal&&operationIds.includes(row.operation_id)) continue;
+      let targetId;try{targetId=JSON.parse(row.payload).targetId;}catch{/* The validated scope below stays fail closed. */}
+      const candidates=payloads.filter(item=>typeof item!=='string'&&item.targetId===targetId);
+      if (typeof this.store.conflictsWithPending === 'function') {
+        // A plan may edit ordinary fields before activating on the same owner.
+        // Check every matching step before any member can dispatch.
+        for(const payload of candidates.length?candidates:[undefined]) {
+          if(await this.store.conflictsWithPending(this.principal,payload,scope,row)){conflict=true;break;}
+        }
+      } else conflict=scopesConflict(scope,pendingMutationScope(row));
+      if(conflict)break;
+    }
+    if(conflict){
       // A saved current receipt/intent can outlive its invocation. Only an
       // absent current operation proves this rejection preceded its dispatch.
       // Keep this guarantee scoped to one step; a multi-step plan may already
@@ -95,7 +109,16 @@ export class MutationJournal {
       try{await this.repo.read(targetPath);throw new DomainError('duplicate_name','The requested Name already exists. Choose a new occurrence Name or operation.',409);}catch(error){if(error.status!==404)throw error;}
       before={path:targetPath,parent};
     } else if(payload.action==='order')before={members:await this.repo.children(payload.targetId,'order'),timeline:await this.repo.read(payload.targetId)};
-    else before={snapshot:await this.repo.read(payload.targetId)};
+    else {
+      const snapshot=await this.repo.read(payload.targetId);
+      before={snapshot};
+      if(payload.action==='cover-presentation') {
+        // Existing legacy storage must not be shadowed by a delayed canonical
+        // initializer. Only an exact canonical root may share that admission.
+        const root=await this.repo.images.storage(snapshot);
+        before.root=root?{Id:root.Id,Path:root.Path}:null;
+      }
+    }
     return before;
   }
   async mutation(payload, transient) {

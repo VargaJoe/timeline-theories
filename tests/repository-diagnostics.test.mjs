@@ -29,6 +29,14 @@ test('real HTTPS repository errors keep bounded status/type while excluding nati
     assert.deepEqual(error.details, { repository: { status: 400, method: 'PATCH', error: 'ContentTypeNotAllowedException' } });
     assert.equal(JSON.stringify(error).includes(secret), false); assert.equal(JSON.stringify(error).includes('private-path'), false); return true;
   });
+  for(const name of ['ContentNameAlreadyExistsException','NodeAlreadyExistsException']) {
+    exception='SenseNet.ContentRepository.'+name;
+    await assert.rejects(repo.request(repositoryUrl,{method:'POST',body:{Name:'(images)'}}),error=>{
+      assert.equal(error.status,409);assert.equal(error.code,'revision_conflict');
+      assert.deepEqual(error.details,{repository:{status:400,method:'POST',error:name}});
+      assert.equal(JSON.stringify(error).includes(secret),false);return true;
+    });
+  }
   upstreamStatus = 500; exception = secret;
   await assert.rejects(repo.request(repositoryUrl), error => {
     assert.deepEqual(error.details, { repository: { status: 500, method: 'GET', error: 'unclassified' } });

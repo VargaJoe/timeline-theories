@@ -42,6 +42,7 @@ export function imageProtocolFixture(projectRoot, contents, send, host = {}) {
     if (req.method === 'POST' && row && state.enabled) {
       const input = await json(req); if (!['SystemFolder', 'Folder', 'File'].includes(input.__ContentType)) { send(res, 400, null); return true; }
       if (!readable(row, req) || host.allowSave === false) { send(res, 403, null); return true; }
+      if (byPath(row.Path + '/' + input.Name)) { send(res, 400, { error: { code: 'RequestError400', exceptiontype: host.duplicateNameException ?? 'NodeAlreadyExistsException', message: { value: 'A content with the same name already exists.' } } }); return true; }
       const child = { Id: nextId++, ParentId: row.Id, Type: input.__ContentType, Path: row.Path + '/' + input.Name, Version: 'V1.0', VersionId: 1, ModificationDate: new Date().toISOString(), ...input, IsSystemContent: input.__ContentType === 'SystemFolder' || systemContent(row) };
       if (input.AllowedChildTypes) child.AllowedChildTypes = { results: input.AllowedChildTypes.map(Name => ({ Name })) };
       contents.set(child.Id, child); if (!['(images)', '_images'].includes(input.Name) && input.__ContentType === 'Folder') state.sets.set(child.Id, child); send(res, 201, child); return true;

@@ -1,5 +1,7 @@
 /** Pure, identity-independent footprints for application mutations. These guard
  * application writers, not native repository writers or repository ACLs. */
+import { MAX_POSTER_SOURCES } from '../utils/posterStripLayout.mjs';
+
 const MAX_RESOURCES = 60000;
 const MAX_KEY_LENGTH = 2048;
 const MODES = new Set(['read', 'write', 'change']);
@@ -10,7 +12,7 @@ const object = value => value !== null && typeof value === 'object' && !Array.is
 const id = value => Number.isSafeInteger(value) && value > 0;
 const idText = value => /^[1-9][0-9]*$/.test(value) && id(Number(value));
 const own = (value, key) => Object.hasOwn(value, key);
-const failClosed = () => ({ version: 1, resources: [{ key: 'project', mode: 'write' }] });
+const failClosed = (version = 1) => ({ version, resources: [{ key: 'project', mode: 'write' }] });
 const invalid = () => { throw new TypeError('Invalid mutation scope.'); };
 const requireId = value => { if (!id(value)) invalid(); return value; };
 const nameKey = value => {
@@ -20,7 +22,7 @@ const nameKey = value => {
 // read+change needs both guarantees: their union has write's conflict behavior.
 const combinedMode = (a, b) => a === b ? a : 'write';
 
-function validKey(key) {
+function validKey(key, version) {
   if (typeof key !== 'string' || key.length > MAX_KEY_LENGTH) return false;
   if (key === 'project') return true;
   // Only historical name-changing operations without a captured parent take
@@ -29,6 +31,7 @@ function validKey(key) {
   const [kind, identifier, ...rest] = key.split(':');
   if (!idText(identifier)) return false;
   if (['node', 'subtree', 'namespace', 'children', 'references', 'image-root'].includes(kind)) return rest.length === 0;
+  if (version === 2 && kind === 'image-selection') return rest.length === 0;
   if (kind === 'image-generation') return rest.length === 1 && (idText(rest[0]) || UUID.test(rest[0]) && rest[0] === rest[0].toLowerCase());
   if (kind !== 'name' || rest.length !== 1) return false;
   try { return nameKey(rest[0]) === rest[0]; } catch { return false; }
@@ -37,29 +40,30 @@ function validKey(key) {
 /** Validate untrusted persisted scopes; return a sorted, deduplicated copy.
  * Invalid data throws instead of quietly becoming an empty/no-conflict scope. */
 export function validateScope(scope) {
-  if (!object(scope) || Object.keys(scope).some(key => !['version', 'resources'].includes(key)) || scope.version !== 1 || !Array.isArray(scope.resources) || scope.resources.length > MAX_RESOURCES) invalid();
+  if (!object(scope) || Object.keys(scope).some(key => !['version', 'resources'].includes(key)) || ![1, 2].includes(scope.version) || !Array.isArray(scope.resources) || scope.resources.length > MAX_RESOURCES) invalid();
   const resources = new Map();
   for (const resource of scope.resources) {
-    if (!object(resource) || Object.keys(resource).some(key => !['key', 'mode'].includes(key)) || !validKey(resource.key) || !MODES.has(resource.mode) || resource.key === 'project' && resource.mode !== 'write') invalid();
+    if (!object(resource) || Object.keys(resource).some(key => !['key', 'mode'].includes(key)) || !validKey(resource.key, scope.version) || !MODES.has(resource.mode) || resource.key === 'project' && resource.mode !== 'write') invalid();
     resources.set(resource.key, resources.has(resource.key) ? combinedMode(resources.get(resource.key), resource.mode) : resource.mode);
   }
-  if (resources.has('project')) return failClosed();
-  return { version: 1, resources: [...resources].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, mode]) => ({ key, mode })) };
+  if (resources.has('project')) return failClosed(scope.version);
+  return { version: scope.version, resources: [...resources].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, mode]) => ({ key, mode })) };
 }
 
 /** Merge a request/plan's footprints. Any malformed member stays fail closed. */
 export function mergeScopes(scopes) {
+  const version = Array.isArray(scopes) && scopes.some(scope => scope?.version === 2) ? 2 : 1;
   try {
     if (!Array.isArray(scopes) || scopes.length > MAX_RESOURCES) invalid();
     const resources = [];
     for (const scope of scopes) {
       const current = validateScope(scope);
-      if (current.resources[0]?.key === 'project') return failClosed();
+      if (current.resources[0]?.key === 'project') return failClosed(version);
       resources.push(...current.resources);
       if (resources.length > MAX_RESOURCES) invalid();
     }
-    return validateScope({ version: 1, resources });
-  } catch { return failClosed(); }
+    return validateScope({ version, resources });
+  } catch { return failClosed(version); }
 }
 
 export function scopesConflict(a, b) {
@@ -225,4 +229,116 @@ export function mutationScope(payload, before = {}, { legacy = false } = {}) {
     }
     return validateScope({ version: 1, resources });
   } catch { return failClosed(); }
+}
+
+const imageOwners = new Set(['Timeline', 'MediaItem', 'BookMediaItem']);
+const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const revision = value => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value);
+const canonicalImageRoot = (root, owner) => object(root) && id(root.Id)
+  && typeof owner?.Path === 'string' && root.Path === owner.Path + '/(images)';
+const onlyKeys = (value, keys) => {
+  if (!object(value) || Object.keys(value).some(key => !keys.includes(key))) invalid();
+};
+function checkedVariant(variant, { withId = true } = {}) {
+  onlyKeys(variant, ['id', 'name', 'width', 'height', 'mimeType', 'byteLength', 'sha256']);
+  if (withId) requireId(variant.id); else if (own(variant, 'id')) invalid();
+  if (!Number.isInteger(variant.width) || variant.width < 1 || variant.width > 4096
+    || !Number.isInteger(variant.height) || variant.height < 1 || variant.height > 4096
+    || variant.width * variant.height > 4 * 1024 * 1024 || variant.name !== `w${variant.width}`
+    || !['image/png', 'image/jpeg', 'image/webp'].includes(variant.mimeType)
+    || !Number.isSafeInteger(variant.byteLength) || variant.byteLength < 1 || variant.byteLength > 1024 * 1024
+    || !sha256(variant.sha256)) invalid();
+}
+function checkedVariants(variants, { empty = false } = {}) {
+  if (!Array.isArray(variants) || variants.length > 3 || !empty && !variants.length) invalid();
+  variants.forEach(variant => checkedVariant(variant));
+  if (new Set(variants.map(variant => variant.id)).size !== variants.length
+    || new Set(variants.map(variant => variant.name)).size !== variants.length
+    || variants.reduce((sum, variant) => sum + variant.byteLength, 0) > 3 * 1024 * 1024) invalid();
+}
+function checkedManifest(manifest, ownerId) {
+  onlyKeys(manifest, ['schemaVersion', 'kind', 'projectPath', 'ownerId', 'generationId', 'sourceIds', 'sourceStamps', 'recipe', 'variants']);
+  if (manifest.schemaVersion !== 1 || manifest.ownerId !== ownerId || typeof manifest.generationId !== 'string' || !UUID.test(manifest.generationId)
+    || !['timeline-composite', 'media-sizes'].includes(manifest.kind) || typeof manifest.projectPath !== 'string' || !manifest.projectPath.startsWith('/')
+    || manifest.projectPath.length > MAX_KEY_LENGTH || !Array.isArray(manifest.sourceIds) || !manifest.sourceIds.length
+    || manifest.sourceIds.length > MAX_POSTER_SOURCES || new Set(manifest.sourceIds).size !== manifest.sourceIds.length) invalid();
+  manifest.sourceIds.forEach(requireId);
+  if (manifest.kind === 'media-sizes' && (manifest.sourceIds.length !== 1 || manifest.sourceIds[0] !== ownerId)) invalid();
+  onlyKeys(manifest.recipe, ['template', 'sourceIds', 'seed']);
+  if (manifest.recipe.template !== (manifest.kind === 'timeline-composite' ? 'poster-strip-v1' : 'media-sizes-v1')
+    || !Array.isArray(manifest.recipe.sourceIds) || manifest.recipe.sourceIds.length !== manifest.sourceIds.length
+    || manifest.recipe.sourceIds.some((sourceId, index) => sourceId !== manifest.sourceIds[index])
+    || manifest.recipe.seed !== undefined && (!Number.isInteger(manifest.recipe.seed) || manifest.recipe.seed < 0 || manifest.recipe.seed > 2147483647)) invalid();
+  if (!Array.isArray(manifest.sourceStamps) || manifest.sourceStamps.length !== manifest.sourceIds.length) invalid();
+  manifest.sourceStamps.forEach((source, index) => {
+    onlyKeys(source, ['id', 'stamp']);
+    if (source.id !== manifest.sourceIds[index] || !sha256(source.stamp)) invalid();
+  });
+  checkedVariants(manifest.variants, { empty: true });
+  return manifest;
+}
+
+/** v1 above is the frozen derivation used to validate historical saved rows.
+ * Callers validate those immutable records before asking for this effective v2
+ * footprint; never replace the saved holder scope or use it as stop evidence.
+ * Additive staging does not change owner fields, sources, or active selection.
+ * Its retained subtree reads still fence owner/ancestor deletion and renaming;
+ * source stamps and current permissions are checked again at seal/activation. */
+export function currentMutationScope(payload, before = {}, options = {}) {
+  try {
+    if (!object(payload) || !object(before) || !object(options)) invalid();
+    const historical = mutationScope(payload, before, options);
+    if (historical.resources[0]?.key === 'project') return failClosed(2);
+    const ownerId = payload.targetId;
+    if (['image-draft', 'image-variant', 'image-seal'].includes(payload.action)) {
+      requireId(ownerId);
+      const owner = before.owner;
+      if (owner !== undefined && (!object(owner) || owner.Id !== ownerId || !imageOwners.has(owner.Type))) invalid();
+      const draft = payload.action === 'image-draft';
+      if (draft && (!owner || !revision(payload.expectedRevision))) invalid();
+      const manifest = checkedManifest(draft ? payload.manifest : before.manifest, ownerId);
+      if (owner && manifest.kind !== (owner.Type === 'Timeline' ? 'timeline-composite' : 'media-sizes')) invalid();
+      if (typeof owner?.Path === 'string' && !owner.Path.startsWith(manifest.projectPath + '/')) invalid();
+      if (payload.generationId !== undefined && payload.generationId !== manifest.generationId) invalid();
+      if (draft) {
+        if (payload.generationId !== manifest.generationId || manifest.variants.length) invalid();
+        if (before.manifest !== undefined && checkedManifest(before.manifest, ownerId).generationId !== manifest.generationId) invalid();
+      } else {
+        requireId(payload.setId);
+        if (before.setId !== payload.setId || !sha256(payload.manifestHash) || before.sealed !== undefined && before.sealed !== false) invalid();
+        if (payload.action === 'image-seal') checkedVariants(payload.variants);
+        else checkedVariant(payload.variant, { withId: false });
+      }
+      const resources = historical.resources.filter(resource => resource.key.startsWith('subtree:'));
+      // A late canonical create can shadow an existing legacy _images root.
+      // Only a proven canonical root or a potential root creator may commute;
+      // existing legacy/unproven storage retains its binding against creators.
+      const rootMode = canonicalImageRoot(before.root, owner)
+        || draft && (before.root === undefined || before.root === null) ? 'change' : 'read';
+      resources.push({ key: `image-root:${ownerId}`, mode: rootMode },
+        { key: `image-generation:${ownerId}:${manifest.generationId.toLowerCase()}`, mode: 'write' });
+      if (!draft) resources.push({ key: `image-generation:${ownerId}:${payload.setId}`, mode: 'write' });
+      return validateScope({ version: 2, resources });
+    }
+    if (payload.action === 'cover-presentation') {
+      requireId(ownerId);
+      if (!object(before.snapshot) || before.snapshot.Id !== ownerId || !imageOwners.has(before.snapshot.Type) || !revision(payload.expectedRevision)) invalid();
+      const presentation = payload.presentation;
+      onlyKeys(presentation, ['setId', 'generationId', 'manifestHash', 'sourceStamps']);
+      if (presentation.setId !== payload.setId) invalid();
+      if (payload.setId !== null) {
+        requireId(payload.setId);
+        if (typeof presentation.generationId !== 'string' || !UUID.test(presentation.generationId) || !sha256(presentation.manifestHash)
+          || !Array.isArray(presentation.sourceStamps) || !presentation.sourceStamps.length || presentation.sourceStamps.length > MAX_POSTER_SOURCES) invalid();
+        presentation.sourceStamps.forEach(source => { onlyKeys(source, ['id', 'stamp']); requireId(source.id); if (!sha256(source.stamp)) invalid(); });
+        if (new Set(presentation.sourceStamps.map(source => source.id)).size !== presentation.sourceStamps.length) invalid();
+      } else if (Object.keys(presentation).some(key => key !== 'setId')) invalid();
+      const rootMode = canonicalImageRoot(before.root, before.snapshot) ? 'change' : 'read';
+      const resources = historical.resources.map(resource => resource.key === `node:${ownerId}` ? { ...resource, mode: 'read' }
+        : resource.key === `image-root:${ownerId}` ? { ...resource, mode: rootMode } : resource);
+      resources.push({ key: `image-selection:${ownerId}`, mode: 'write' });
+      return validateScope({ version: 2, resources });
+    }
+    return validateScope({ version: 2, resources: historical.resources });
+  } catch { return failClosed(2); }
 }

@@ -99,19 +99,19 @@ export class ImageAssets {
   }
   invalidate(id) { this.roots.delete(id); }
   async node(target) { return this.repo.api(target, null, { query: { '$select': projection, metadata: 'no' } }); }
-  async storage(owner, { fresh = false } = {}) {
-    if (!fresh && this.roots.has(owner.Id)) return this.roots.get(owner.Id);
+  async storage(owner, { fresh = false, canonicalOnly = false } = {}) {
+    if (!fresh && !canonicalOnly && this.roots.has(owner.Id)) return this.roots.get(owner.Id);
     let row, name = IMAGE_STORAGE_NAME;
     try { row = await this.node(owner.Path + '/' + name); }
     catch (error) {
-      if (error.status !== 404) throw error;
+      if (error.status !== 404 || canonicalOnly) throw error;
       // Existing published sets remain readable until an explicit preserving
       // migration. Never rename or move content as a side effect of reading it.
       name = '_images';
       try { row = await this.node(owner.Path + '/' + name); } catch (legacyError) { if (legacyError.status === 404) { this.roots.set(owner.Id, null); return null; } throw legacyError; }
     }
     const canonical = name === IMAGE_STORAGE_NAME;
-    if (row.Type !== (canonical ? 'SystemFolder' : 'Folder') || canonical && row.IsSystemContent !== true || row.Name !== name || row.Path !== owner.Path + '/' + name || row.ParentId !== owner.Id) fail('image_storage_collision', 'The reserved image folder belongs to different content.', 409);
+    if (!row || !Number.isSafeInteger(row.Id) || row.Id < 1 || row.Type !== (canonical ? 'SystemFolder' : 'Folder') || canonical && row.IsSystemContent !== true || row.Name !== name || row.Path !== owner.Path + '/' + name || row.ParentId !== owner.Id) fail('image_storage_collision', 'The reserved image folder belongs to different content.', 409);
     const value = description(row.Description, 2048);
     only(value, ['protocol', 'projectPath', 'ownerId', 'activeSetId', 'generationId', 'selectionRevision']);
     if (value.protocol !== IMAGE_PROTOCOL || value.projectPath !== this.repo.paths.root || value.ownerId !== owner.Id || value.activeSetId !== null && (!Number.isSafeInteger(value.activeSetId) || value.activeSetId < 1) || (value.activeSetId === null) !== (value.generationId === null)) fail('image_storage_collision', 'The reserved image folder has a foreign binding.', 409);
@@ -266,7 +266,7 @@ export class ImageAssets {
     return result.sort((a, b) => a.id - b.id);
   }
   async ensureStorage(owner, onDispatch) {
-    let root = await this.storage(owner, { force: true }); if (root) return root;
+    let root = await this.storage(owner, { fresh: true }); if (root) return root;
     // Stock SystemFolder ignores its parent's allowed child types. Its CTD
     // must still be visible and AddNew must still be authorized for this caller.
     await this.repo.assert([{ target: owner.Id, action: 'create', type: 'SystemFolder' }]);
@@ -275,8 +275,20 @@ export class ImageAssets {
     const after = await this.repo.read(owner.Id, { image: false });
     if (hash(ownerData(after)) !== before || ownerOriginal !== null && digest(await this.repo.coverBytes(owner.Id, { image: false })) !== ownerOriginal) fail('revision_conflict', 'Owner content changed during image storage setup.', 409);
     const value = { protocol: IMAGE_PROTOCOL, projectPath: this.repo.paths.root, ownerId: owner.Id, activeSetId: null, generationId: null, selectionRevision: randomUUID() };
-    await this.repo.api(owner.Id, null, { method: 'POST', query: { '$select': 'Id', metadata: 'no' }, body: { __ContentType: 'SystemFolder', Name: IMAGE_STORAGE_NAME, AllowedChildTypes: ['Folder', 'File'], Description: JSON.stringify(value) }, onDispatch });
-    this.invalidate(owner.Id); root = await this.storage(after, { force: true, fresh: true }); return root;
+    try {
+      await this.repo.api(owner.Id, null, { method: 'POST', query: { '$select': 'Id', metadata: 'no' }, body: { __ContentType: 'SystemFolder', Name: IMAGE_STORAGE_NAME, AllowedChildTypes: ['Folder', 'File'], Description: JSON.stringify(value) }, onDispatch });
+    } catch (error) {
+      const rejection = repositoryFailureDetails(error.details).repository;
+      // An acknowledged name collision means another caller created this
+      // fixed-name root. Never retry a timeout, patch the winner's selection,
+      // or infer a collision from an arbitrary status or native message.
+      if ([401, 403].includes(error.status) || ['repository_timeout', 'repository_transport', 'repository_limit', 'backend_contract'].includes(error.code)
+        || rejection?.method !== 'POST' || !['ContentNameAlreadyExistsException', 'NodeAlreadyExistsException'].includes(rejection.error)) throw error;
+    }
+    this.invalidate(owner.Id);
+    // Both successful creates and concurrent winners must resolve to the exact
+    // authorized canonical root, never a legacy fallback or the POST response.
+    root = await this.storage(after, { fresh: true, canonicalOnly: true }); return root;
   }
   async before(payload) {
     const owner = await this.owner(payload.targetId, { write: true });

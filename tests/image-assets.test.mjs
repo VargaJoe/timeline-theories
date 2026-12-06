@@ -7,6 +7,7 @@ import { StockRepository } from '../client/api/stock-repository.mjs';
 import raster from '../scripts/helpers/image-variant-fixture.cjs';
 import { storedCoverMime } from '../client/api/covers.mjs';
 import { imageProtocolFixture } from './helpers/image-assets-protocol-fixture.mjs';
+import { repositoryRejection } from '../client/api/repository-diagnostics.mjs';
 
 const manifest = () => ({ schemaVersion: 1, kind: 'timeline-composite', projectPath: '/Root/Content/Images', ownerId: 20, generationId: randomUUID(), sourceIds: [10, 11], sourceStamps: [{ id: 10, stamp: 'a'.repeat(64) }, { id: 11, stamp: 'b'.repeat(64) }], recipe: { template: 'poster-strip-v1', sourceIds: [10, 11], seed: 42 }, variants: [] });
 const imageOwner = () => ({ Id: 20, ParentId: 2, Type: 'Timeline', Name: 'owner', Path: '/Root/Content/Images/Timelines/owner', ModificationDate: '2026-11-06T00:00:00Z', Version: 'V1.0' });
@@ -29,7 +30,7 @@ function imageRepositoryFixture(owner, rows = []) {
       res.response = { status: row ? 200 : 404, value: structuredClone(row || null) };
     }
     const response = res.response;
-    if (response.status >= 400) { const error = new Error('Fixture repository rejected the request.'); error.status = response.status; throw error; }
+    if (response.status >= 400) { const error = new Error('Fixture repository rejected the request.'); error.status = response.status; error.details = repositoryRejection(response.status, method, response.value?.error?.exceptiontype); throw error; }
     if (['POST', 'PATCH', 'DELETE'].includes(method)) options.onDispatch?.();
     return response;
   };
@@ -55,6 +56,119 @@ test('new storage creates a SystemFolder without modifying a restricted owner or
   await repo.images.ensureStorage(after);
   assert.equal(requests.filter(request => ['POST', 'PATCH'].includes(request.method)).length, writes, 'reopening existing storage never changes child settings or creates another root');
   assert.equal(requests.some(request => /\/HasPermission$/i.test(request.path)), false);
+});
+
+for (const exceptionType of ['ContentNameAlreadyExistsException', 'NodeAlreadyExistsException']) test(`a delayed root POST reuses the concurrent canonical winner after ${exceptionType} without clearing its active selection`, async () => {
+  const owner = { ...imageOwner(), AllowedChildTypes: { results: [{ Name: 'TimelineEntry' }] } }, before = structuredClone(owner);
+  const { repo, contents, requests, state, host } = imageRepositoryFixture(owner), api = repo.api.bind(repo), first = new ImageAssets(repo), second = new ImageAssets(repo);
+  host.duplicateNameException = exceptionType;
+  const original = Buffer.from(state.original), snapshot = await repo.read(owner.Id, { image: false });
+  let release, reached, delayed = false, collision;
+  const held = new Promise(resolve => { release = resolve; }), started = new Promise(resolve => { reached = resolve; });
+  repo.api = async (target, operation, options) => {
+    const rootCreate = options?.method === 'POST' && target === owner.Id && options.body.Name === '(images)';
+    if (rootCreate && !delayed) { delayed = true; reached(); await held; }
+    try { return await api(target, operation, options); } catch (error) { if (rootCreate) collision = error; throw error; }
+  };
+  const pending = first.ensureStorage(snapshot);
+  await Promise.race([started, pending.then(() => { throw new Error('Expected delayed root create.'); })]);
+  const winner = await second.ensureStorage(snapshot), selected = { ...winner.value, activeSetId: 70, generationId: randomUUID(), selectionRevision: randomUUID() };
+  await repo.api(winner.Id, null, { method: 'PATCH', body: { Description: JSON.stringify(selected) } });
+  const activeDescription = contents.get(winner.Id).Description;
+  release();
+  const recovered = await pending;
+  assert.equal(recovered.Id, winner.Id); assert.deepEqual(recovered.value, selected);
+  assert.deepEqual(collision.details, { repository: { status: 400, method: 'POST', error: exceptionType } });
+  assert.equal(contents.get(winner.Id).Description, activeDescription, 'the delayed null-pointer POST never overwrites the active selection');
+  assert.equal([...contents.values()].filter(row => row.Path === winner.Path).length, 1, 'the fixture enforces the stock unique child path');
+  assert.equal(requests.filter(request => request.method === 'POST').length, 2, 'the rejected create is never retried');
+  assert.equal(requests.filter(request => request.method === 'PATCH').length, 1, 'only the explicit test activation patches the winning root');
+  assert.deepEqual(owner, before); assert.deepEqual(state.original, original);
+  assert.equal(requests.some(request => /\/HasPermission$/i.test(request.path)), false);
+});
+
+test('storage creation refreshes cached absence and preserves a newly visible active legacy root', async () => {
+  const owner = imageOwner(), { repo, contents, requests } = imageRepositoryFixture(owner);
+  assert.equal(await repo.images.storage(owner), null);
+  const legacy = imageRoot(owner, { legacy: true, id: 40 }), selected = { ...JSON.parse(legacy.Description), activeSetId: 70, generationId: randomUUID() };
+  legacy.Description = JSON.stringify(selected); contents.set(legacy.Id, legacy);
+  const root = await repo.images.ensureStorage(owner);
+  assert.equal(root.Id, legacy.Id); assert.deepEqual(root.value, selected);
+  assert.equal(requests.some(request => ['POST', 'PATCH'].includes(request.method)), false, 'canonical setup cannot shadow an existing legacy selection');
+  assert.equal([...contents.values()].some(row => row.Name === '(images)'), false);
+});
+
+test('a definite root name collision still requires the exact authorized canonical binding', async () => {
+  for (const change of ['denied', 'foreign', 'wrong-type', 'wrong-system-flag', 'wrong-id', 'wrong-name', 'wrong-parent', 'malformed-description', 'legacy-only', 'absent']) {
+    const owner = imageOwner(), { repo, contents, requests, host } = imageRepositoryFixture(owner), api = repo.api.bind(repo);
+    const snapshot = await repo.read(owner.Id, { image: false });
+    let collisionReads = 0;
+    repo.api = async (target, operation, options) => {
+      if (options?.method === 'POST') {
+        const winner = imageRoot(owner, { legacy: change === 'legacy-only' });
+        if (change === 'foreign') winner.Description = JSON.stringify({ ...JSON.parse(winner.Description), ownerId: 21 });
+        if (change === 'wrong-type') winner.Type = 'Folder';
+        if (change === 'wrong-system-flag') winner.IsSystemContent = false;
+        if (change === 'wrong-id') winner.Id = 0;
+        if (change === 'wrong-name') winner.Name = 'foreign';
+        if (change === 'wrong-parent') winner.ParentId = 21;
+        if (change === 'malformed-description') winner.Description = 'foreign metadata';
+        if (change !== 'absent') contents.set(winner.Id, winner);
+        if (change === 'denied') host.deniedIds.add(winner.Id);
+        collisionReads = requests.length;
+        const error = new Error('Rejected'); error.status = 409; error.details = repositoryRejection(400, 'POST', 'ContentNameAlreadyExistsException'); throw error;
+      }
+      return api(target, operation, options);
+    };
+    await assert.rejects(repo.images.ensureStorage(snapshot), error => change === 'denied' ? error.status === 403 : ['legacy-only', 'absent'].includes(change) ? error.status === 404 : error.code === 'image_storage_collision');
+    const readback = requests.slice(collisionReads);
+    assert.equal(readback.length, 1, change + ': only the canonical path may be read after collision');
+    assert(readback[0].path.endsWith("('(images)')")); assert.equal(readback[0].method, 'GET');
+    assert.equal(requests.some(request => request.method === 'PATCH'), false);
+  }
+});
+
+test('root setup never converts denial, unrelated conflicts or transport uncertainty into a concurrent winner', async () => {
+  for (const rejection of [
+    { status: 403, diagnostic: repositoryRejection(403, 'POST', 'AccessDeniedException') },
+    { status: 409, diagnostic: repositoryRejection(400, 'POST', 'NodeIsOutOfDateException') },
+    { status: 409 },
+    { status: 409, diagnostic: repositoryRejection(409, 'POST', 'unclassified') },
+    { status: 409, topLevelDiagnostic: repositoryRejection(400, 'POST', 'ContentNameAlreadyExistsException').repository },
+    { status: 409, diagnostic: repositoryRejection(400, 'PATCH', 'ContentNameAlreadyExistsException') },
+    { status: 409, diagnostic: { repository: { status: '400', method: 'POST', error: 'ContentNameAlreadyExistsException' } } },
+    { status: 502, code: 'repository_timeout' },
+    { status: 502, code: 'repository_timeout', diagnostic: repositoryRejection(400, 'POST', 'ContentNameAlreadyExistsException') },
+    { status: 502, code: 'repository_transport' },
+    { status: 403, diagnostic: repositoryRejection(400, 'POST', 'ContentNameAlreadyExistsException') },
+  ]) {
+    const owner = imageOwner(), { repo, contents, requests } = imageRepositoryFixture(owner), api = repo.api.bind(repo), rejected = Object.assign(new Error('Rejected'), { status: rejection.status, code: rejection.code, details: rejection.diagnostic, repository: rejection.topLevelDiagnostic });
+    const snapshot = await repo.read(owner.Id, { image: false });
+    let writes = 0, atFailure = 0;
+    repo.api = async (target, operation, options) => {
+      if (options?.method === 'POST') { writes++; contents.set(30, imageRoot(owner)); atFailure = requests.length; throw rejected; }
+      return api(target, operation, options);
+    };
+    await assert.rejects(repo.images.ensureStorage(snapshot), error => error === rejected);
+    assert.equal(writes, 1); assert.equal(requests.length, atFailure, 'an unrelated failure cannot trigger a readback or retry');
+  }
+});
+
+test('a timed-out dispatched root create remains uncertain even if its root becomes readable', async () => {
+  const owner = imageOwner(), { repo, contents, requests } = imageRepositoryFixture(owner), api = repo.api.bind(repo), snapshot = await repo.read(owner.Id, { image: false });
+  const images = repo.images, value = manifest(); let writes = 0, atFailure = 0;
+  images.owner = async () => snapshot; images.assertSources = async () => {}; images.isPublic = async () => false;
+  repo.api = async (target, operation, options) => {
+    if (options?.method === 'POST') {
+      writes++; options.onDispatch?.(); contents.set(30, imageRoot(owner)); atFailure = requests.length;
+      const error = new Error('Repository request timed out.'); error.code = 'repository_timeout'; error.status = 502; throw error;
+    }
+    return api(target, operation, options);
+  };
+  const result = await images.write({ action: 'image-draft', targetId: owner.Id, expectedRevision: snapshot.revision, generationId: value.generationId, manifest: value });
+  assert.equal(result.ok, false); assert.equal(result.code, 'repository_timeout'); assert.equal(result.uncertain, true);
+  assert.equal(writes, 1); assert.equal(requests.length, atFailure, 'uncertain dispatch cannot be reconciled or retried as a name collision');
+  assert.equal(JSON.parse(contents.get(30).Description).activeSetId, null);
 });
 
 test('SystemFolder root and its generated Folder/File subtree obey default and OFF autofilters', async () => {

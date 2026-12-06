@@ -3,7 +3,7 @@
 // credentials or private content and must never reach receipts or job results.
 const errors = new Set(['SenseNetSecurityException', 'AccessDeniedException',
   'ContentTypeNotAllowedException', 'InvalidContentTypeException',
-  'ContentNameAlreadyExistsException', 'NodeIsOutOfDateException',
+  'ContentNameAlreadyExistsException', 'NodeAlreadyExistsException', 'NodeIsOutOfDateException',
   'InvalidContentException', 'ValidationException', 'InvalidOperationException']);
 const methods = new Set(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE']);
 export function repositoryRejection(status, method, exceptionType) {
