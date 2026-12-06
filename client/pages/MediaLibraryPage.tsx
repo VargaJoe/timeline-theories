@@ -1,3 +1,4 @@
+import { routeSegment } from '../routeSegment.mjs';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { MediaLibraryService, type MediaItem } from '../services/mediaLibraryService';
@@ -439,7 +440,7 @@ export default function MediaLibraryPage() {
               return (
                 // MagicUI card effect placeholder (replace with real import/use)
                 <PermissionContent key={item.Id} operations={[{ target: item.Id, action: 'read' }]} fallback={null}>
-                <div key={item.Id} style={{ position: 'relative', background: 'transparent', border: 'none', boxShadow: 'none', padding: 0, borderRadius: 16, overflow: 'visible', cursor: 'pointer' }} onClick={() => navigate(`/media-library/${item.Name}`)}>
+                <div key={item.Id} style={{ position: 'relative', background: 'transparent', border: 'none', boxShadow: 'none', padding: 0, borderRadius: 16, overflow: 'visible', cursor: 'pointer' }} onClick={() => navigate(`/media-library/${routeSegment(item.Name)}`)}>
                   <div style={{ background: '#fff', borderRadius: 16, boxShadow: '0 2px 8px rgba(42,77,143,0.10)', overflow: 'hidden', display: 'flex', flexDirection: 'column', alignItems: 'center', minHeight: 320, border: '1px solid #e9ecef', transition: 'box-shadow 0.2s', position: 'relative' }}>
                     {/* Cover image top, portrait aspect ratio */}
                     {MediaLibraryService.getCoverImageUrl(item) && (

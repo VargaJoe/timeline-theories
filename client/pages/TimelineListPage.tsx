@@ -1,3 +1,4 @@
+import { routeSegment } from '../routeSegment.mjs';
 import React, { useEffect, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { useSharedAuth } from '../context/useSharedAuth';
@@ -395,7 +396,7 @@ export const TimelineListPage: React.FC = () => {
                 // Filter out private timelines unless user is logged in (admin) - server-side filtering now handles character filter
                 .filter(timeline => timeline.isVisible !== false || user)
               .map(timeline => {
-                const pathSegment = timeline.name.toLowerCase();
+                const pathSegment = routeSegment(timeline.name.toLowerCase());
                 return (
                   <div key={timeline.id} style={{
                     background: '#fff',

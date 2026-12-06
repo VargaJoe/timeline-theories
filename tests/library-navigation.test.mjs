@@ -66,6 +66,7 @@ export const getTimelineMediaCovers=async()=>[];
 const coverLoader = moduleUrl('export const createTimelineCoverLoader=()=>({enqueue(){},dispose(){}});');
 const common = {
   react, 'react/jsx-runtime': jsx, 'react-router-dom': router,
+  '../routeSegment.mjs': moduleUrl(fs.readFileSync(new URL('../client/routeSegment.mjs', import.meta.url), 'utf8')),
   '../hooks/usePermissions': permissionUrl, '../services/sensenet': checked,
   '../configuration': config, '../projectPaths': paths, '../contentTypes': types,
   '../components/PageHeader': widget('PageHeader'),

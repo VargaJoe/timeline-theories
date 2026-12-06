@@ -4,14 +4,15 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "postinstall": "node scripts/router6-security-backport.mjs",
     "dev": "node ../scripts/m1-dev.mjs",
     "dev:netlify": "node ../scripts/m1-dev.mjs",
     "dev:m0": "npm --prefix .. run local:up",
     "dev:readonly": "node ../scripts/m1-dev.mjs --readonly",
     "dev:app": "vite --port 5173",
-    "build": "tsc -b && vite build",
-    "build:m0": "tsc -b && vite build --mode m0-local",
-    "build:readonly": "tsc -b && vite build --mode production-readonly",
+    "build": "node scripts/router6-security-backport.mjs --verify && tsc -b && vite build",
+    "build:m0": "node scripts/router6-security-backport.mjs --verify && tsc -b && vite build --mode m0-local",
+    "build:readonly": "node scripts/router6-security-backport.mjs --verify && tsc -b && vite build --mode production-readonly",
     "lint": "eslint .",
     "preview": "vite preview"
   },
@@ -31,7 +32,7 @@
     "react-beautiful-dnd": "^13.1.1",
     "react-dom": "^17.0.2",
     "react-quill": "^2.0.0",
-    "react-router-dom": "^7.18.7"
+    "react-router-dom": "6.30.6"
   },
   "devDependencies": {
     "@eslint/js": "^9.29.0",

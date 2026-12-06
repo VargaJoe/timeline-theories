@@ -1,3 +1,4 @@
+import { routeSegment } from '../routeSegment.mjs';
 import { lazy, Suspense, useState, useEffect, useRef } from 'react';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
@@ -483,7 +484,7 @@ export const TimelineViewPage: React.FC = () => {
               </svg>
             </button></PermissionContent>
             <PermissionContent operations={[{ target: timelinePath, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE }]} fallback={null}><Link
-              to={`/timelines/${timelineName}/add-entry`} 
+              to={`/timelines/${routeSegment(timelineName)}/add-entry`}
               title="Add Timeline Entry"
               style={{ 
                 background: '#28a745', 
@@ -950,7 +951,7 @@ export const TimelineViewPage: React.FC = () => {
             <p style={{ marginBottom: 16 }}>No entries in this timeline yet.</p>
             {canCreateEntry && (
               <Link 
-                to={`/timelines/${timelineName}/add-entry`}
+                to={`/timelines/${routeSegment(timelineName)}/add-entry`}
                 style={{
                   background: '#007bff',
                   color: '#fff',
@@ -1047,7 +1048,7 @@ export const TimelineViewPage: React.FC = () => {
                             }}>
                               {entry.mediaItem && (entry.mediaItem.image && entry.mediaItem.image.state !== 'legacy' || getCoverImageUrl(entry.mediaItem)) ? (
                                 <Link
-                                  to={`/media-library/${entry.mediaItem.Name}`}
+                                  to={`/media-library/${routeSegment(entry.mediaItem.Name)}`}
                                   style={{ display: 'block', width: '100%', height: '100%' }}
                                   title={entry.mediaItem.DisplayName}
                                 >
@@ -1094,7 +1095,7 @@ export const TimelineViewPage: React.FC = () => {
                               }}>
                                 {entry.mediaItem ? (
                                   <Link
-                                    to={`/media-library/${entry.mediaItem.Name}`}
+                                    to={`/media-library/${routeSegment(entry.mediaItem.Name)}`}
                                     style={{ color: '#1f2937', textDecoration: 'none' }}
                                     title={entry.mediaItem.DisplayName}
                                   >
@@ -1244,7 +1245,7 @@ export const TimelineViewPage: React.FC = () => {
                   <div className="entry-card-image" style={{ width: 120, height: 180, position: 'relative', overflow: 'hidden', margin: '24px auto 0 auto', borderRadius: 12, boxShadow: '0 2px 8px rgba(42,77,143,0.10)', background: '#f8f9fa' }}>
                     {entry.mediaItem && (entry.mediaItem.image && entry.mediaItem.image.state !== 'legacy' || getCoverImageUrl(entry.mediaItem)) ? (
                       <Link
-                        to={`/media-library/${entry.mediaItem.Name}`}
+                        to={`/media-library/${routeSegment(entry.mediaItem.Name)}`}
                         style={{ display: 'block', width: '100%', height: '100%' }}
                         title={entry.mediaItem.DisplayName}
                       >
@@ -1298,7 +1299,7 @@ export const TimelineViewPage: React.FC = () => {
                     }}>
                       {entry.mediaItem ? (
                         <Link
-                          to={`/media-library/${entry.mediaItem.Name}`}
+                          to={`/media-library/${routeSegment(entry.mediaItem.Name)}`}
                           style={{ color: '#2a4d8f', textDecoration: 'none' }}
                           title={entry.mediaItem.DisplayName}
                         >
