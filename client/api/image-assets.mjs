@@ -102,13 +102,22 @@ export class ImageAssets {
   async storage(owner, { fresh = false, canonicalOnly = false } = {}) {
     if (!fresh && !canonicalOnly && this.roots.has(owner.Id)) return this.roots.get(owner.Id);
     let row, name = IMAGE_STORAGE_NAME;
-    try { row = await this.node(owner.Path + '/' + name); }
-    catch (error) {
-      if (error.status !== 404 || canonicalOnly) throw error;
-      // Existing published sets remain readable until an explicit preserving
-      // migration. Never rename or move content as a side effect of reading it.
-      name = '_images';
-      try { row = await this.node(owner.Path + '/' + name); } catch (legacyError) { if (legacyError.status === 404) { this.roots.set(owner.Id, null); return null; } throw legacyError; }
+    if (canonicalOnly) row = await this.node(owner.Path + '/' + name);
+    else {
+      // Discover both supported locations with parallel HTTP reads. A legacy result
+      // never overrides canonical denial/failure; drain both dispatched reads
+      // even when one fails, including an unused legacy probe.
+      const [canonical, legacy] = await Promise.allSettled([IMAGE_STORAGE_NAME, '_images'].map(candidate => Promise.resolve().then(() => this.node(owner.Path + '/' + candidate))));
+      if (canonical.status === 'fulfilled') row = canonical.value;
+      else {
+        if (canonical.reason.status !== 404) throw canonical.reason;
+        // Existing published sets remain readable until an explicit preserving
+        // migration. Reading does not rename or move repository content.
+        name = '_images';
+        if (legacy.status === 'fulfilled') row = legacy.value;
+        else if (legacy.reason.status === 404) { this.roots.set(owner.Id, null); return null; }
+        else throw legacy.reason;
+      }
     }
     const canonical = name === IMAGE_STORAGE_NAME;
     if (!row || !Number.isSafeInteger(row.Id) || row.Id < 1 || row.Type !== (canonical ? 'SystemFolder' : 'Folder') || canonical && row.IsSystemContent !== true || row.Name !== name || row.Path !== owner.Path + '/' + name || row.ParentId !== owner.Id) fail('image_storage_collision', 'The reserved image folder belongs to different content.', 409);

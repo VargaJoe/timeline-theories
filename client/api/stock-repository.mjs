@@ -17,15 +17,35 @@ const stable = value => Array.isArray(value) ? value.map(stable) : value && type
 export const snapshotRevision = value => 'sha256:' + createHash('sha256').update(JSON.stringify(stable(value))).digest('hex');
 const fail = (code, message, status = 409) => { throw new DomainError(code, message, status); };
 const sameIds = (left, right) => left.length === right.length && new Set(right).size === right.length && left.every(id => right.includes(id));
+const SNAPSHOT_READ_CONCURRENCY = 8;
+const UPSTREAM_REQUEST_LIMIT = 16;
+function upstreamLimiter() {
+  let active = 0;
+  const waiting = [];
+  return async task => {
+    if (active < UPSTREAM_REQUEST_LIMIT) active++;
+    else await new Promise(resolve => waiting.push(resolve));
+    try { return await task(); }
+    finally {
+      // Hand the occupied slot directly to the next reader, preventing a new
+      // request from jumping ahead of an already admitted waiter.
+      const next = waiting.shift();
+      if (next) next(); else active--;
+    }
+  };
+}
 
 /** Stock HTTP transport. Concurrency and durable receipts belong to the application's coordinator. */
 export class StockRepository extends Repository {
-  constructor(config, credential, { inventoryCredential } = {}) {
+  constructor(config, credential, { inventoryCredential, limitRequest } = {}) {
     super(config, credential);
     this.inventoryCredential = inventoryCredential ?? config.inventoryCredential;
     this.schemas = new Map();
     this.inventoryVerification = null;
     this.images = new ImageAssets(this);
+    // Each authenticated invocation owns its repository. Related anonymous or
+    // inventory reads share the bound, never another invocation's caller data.
+    this.limitRequest = limitRequest ?? upstreamLimiter();
   }
 
   async request(url, { method = 'GET', body, headers: extraHeaders = {}, maxBytes = 20 * 1024 * 1024, onDispatch } = {}) {
@@ -38,34 +58,41 @@ export class StockRepository extends Repository {
     const headers = { Accept: 'application/json', ...extraHeaders, ...(this.credential ? { [this.credential.mode === 'ApiKey' ? 'ApiKey' : 'Authorization']: this.credential.mode === 'ApiKey' ? this.credential.value : 'Bearer ' + this.credential.value } : {}) };
     if (body !== undefined && !Buffer.isBuffer(body) && typeof body !== 'string') { body = JSON.stringify(body); headers['Content-Type'] = 'application/json'; }
     if (body !== undefined) headers['Content-Length'] = Buffer.byteLength(body);
-    return new Promise((resolve, reject) => {
-      const req = https.request(target, { method, headers, signal: this.config.signal, ...(this.config.ca ? { ca: this.config.ca } : {}) }, res => {
-        const parts = []; let length = 0;
-        res.on('data', part => { length += part.length; if (length > maxBytes) req.destroy(new DomainError('repository_limit', 'Repository response exceeds the byte limit.', 502)); else parts.push(part); });
-        res.on('error', () => reject(new DomainError('repository_transport', 'Repository response was interrupted.', 502)));
-        res.on('end', () => {
-          const bytes = Buffer.concat(parts); let json; try { json = JSON.parse(bytes.toString('utf8')); } catch { json = null; }
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            const exceptionType = String(json?.error?.exceptiontype ?? json?.error?.exceptionType ?? '');
-            const backendMessage = String(json?.error?.message?.value ?? json?.error?.message ?? '');
-            const backend = String(json?.error?.code ?? '') + ' ' + exceptionType + ' ' + backendMessage;
-            let status = res.statusCode === 412 ? 409 : [401, 403, 404, 409].includes(res.statusCode) ? res.statusCode : 502;
-            // Request parsing can wrap an M0 Open denial as RequestError400
-            // with an explicit SenseNetSecurityException exceptiontype.
-            if ([400, 500].includes(res.statusCode) && (/^(?:SenseNetSecurityException|AccessDeniedException)$/.test(exceptionType) || /AccessDenied|PermissionDenied|permission.*denied/i.test(backend))) status = 403;
-            if (res.statusCode === 400 && /NodeIsOutOfDate|ContentNameAlreadyExists|NodeAlreadyExists|NameAlreadyExists|already exists/i.test(backend)) status = 409;
-            const code = status === 401 ? 'backend_credential_rejected' : status === 403 ? 'backend_denied' : status === 404 ? 'target_unavailable' : status === 409 ? 'revision_conflict' : 'backend_failure';
-            reject(new DomainError(code, 'The repository rejected the request.', status,
-              repositoryRejection(res.statusCode, method.toUpperCase(), exceptionType))); return;
-          }
-          resolve({ value: json?.d ?? json, bytes, contentType: res.headers['content-type'], headers: res.headers, status: res.statusCode });
+    const dispatch = () => {
+      if (this.config.signal?.aborted) fail('function_deadline', 'The app invocation deadline expired before dispatch.', 409);
+      return new Promise((resolve, reject) => {
+        const req = https.request(target, { method, headers, signal: this.config.signal, ...(this.config.ca ? { ca: this.config.ca } : {}) }, res => {
+          const parts = []; let length = 0;
+          res.on('data', part => { length += part.length; if (length > maxBytes) req.destroy(new DomainError('repository_limit', 'Repository response exceeds the byte limit.', 502)); else parts.push(part); });
+          res.on('error', () => reject(new DomainError('repository_transport', 'Repository response was interrupted.', 502)));
+          res.on('end', () => {
+            const bytes = Buffer.concat(parts); let json; try { json = JSON.parse(bytes.toString('utf8')); } catch { json = null; }
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              const exceptionType = String(json?.error?.exceptiontype ?? json?.error?.exceptionType ?? '');
+              const backendMessage = String(json?.error?.message?.value ?? json?.error?.message ?? '');
+              const backend = String(json?.error?.code ?? '') + ' ' + exceptionType + ' ' + backendMessage;
+              let status = res.statusCode === 412 ? 409 : [401, 403, 404, 409].includes(res.statusCode) ? res.statusCode : 502;
+              // Request parsing can wrap an M0 Open denial as RequestError400
+              // with an explicit SenseNetSecurityException exceptiontype.
+              if ([400, 500].includes(res.statusCode) && (/^(?:SenseNetSecurityException|AccessDeniedException)$/.test(exceptionType) || /AccessDenied|PermissionDenied|permission.*denied/i.test(backend))) status = 403;
+              if (res.statusCode === 400 && /NodeIsOutOfDate|ContentNameAlreadyExists|NodeAlreadyExists|NameAlreadyExists|already exists/i.test(backend)) status = 409;
+              const code = status === 401 ? 'backend_credential_rejected' : status === 403 ? 'backend_denied' : status === 404 ? 'target_unavailable' : status === 409 ? 'revision_conflict' : 'backend_failure';
+              reject(new DomainError(code, 'The repository rejected the request.', status,
+                repositoryRejection(res.statusCode, method.toUpperCase(), exceptionType))); return;
+            }
+            resolve({ value: json?.d ?? json, bytes, contentType: res.headers['content-type'], headers: res.headers, status: res.statusCode });
+          });
         });
+        req.setTimeout(30000, () => req.destroy(new DomainError('repository_timeout', 'Repository request timed out.', 502)));
+        req.on('error', error => reject(error instanceof DomainError ? error : new DomainError('repository_transport', 'Repository transport failed.', 502)));
+        if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(method.toUpperCase())) { this.mutationDispatched = true; onDispatch?.(); }
+        req.end(body);
       });
-      req.setTimeout(30000, () => req.destroy(new DomainError('repository_timeout', 'Repository request timed out.', 502)));
-      req.on('error', error => reject(error instanceof DomainError ? error : new DomainError('repository_transport', 'Repository transport failed.', 502)));
-      if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(method.toUpperCase())) { this.mutationDispatched = true; onDispatch?.(); }
-      req.end(body);
-    });
+    };
+    // Mutations retain their existing immediate beforeWrite/dispatch boundary.
+    // Queuing a write after its guard could make that authorization stale, and
+    // reserving its slot before the guard could deadlock the guard's identity GET.
+    return ['GET', 'HEAD'].includes(method.toUpperCase()) ? this.limitRequest(dispatch) : dispatch();
   }
 
   async schemaFor(type) {
@@ -108,6 +135,44 @@ export class StockRepository extends Repository {
     // instead of a separate type/header round trip. Project only our allowlist;
     // writes still require the real schema with the same caller credential.
     const data = await this.api(target, null, { query: { '$expand': 'AllowedChildTypes,MediaItem', metadata: 'no' } });
+    return this.snapshot(target, data, options);
+  }
+  async readMany(ids, options = {}) {
+    if (!Array.isArray(ids) || ids.length > 100) fail('invalid_input', 'Snapshot batch accepts at most 100 content IDs.', 400);
+    ids = ids.map(assertId);
+    const unique = [...new Set(ids)], loaded = new Map();
+    if (unique.length > 1) {
+      const query = { query: '+InTree:' + JSON.stringify(this.paths.root) + ' +(' + unique.map(id => 'Id:' + id).join(' ') + ') .AUTOFILTERS:OFF .LIFESPAN:OFF', '$expand': 'AllowedChildTypes,MediaItem', metadata: 'no', '$top': unique.length };
+      // Stock OData loads each query hit using Content.Load(id), with the same
+      // caller and accessible version as an exact GET. The index only finds
+      // candidates: omissions, denied parent queries and unsupported/bounded
+      // query responses fall back to exact reads, never to an absence claim.
+      const urlLength = this.config.repositoryUrl.length + '/OData.svc'.length + this.paths.root.split('/').map(encodeURIComponent).join('/').length + 1 + new URLSearchParams(query).toString().length;
+      if (urlLength <= 16000) {
+        try {
+          const page = await this.collection(this.paths.root, query);
+          if (!Array.isArray(page?.results) || page.results.some(row => !Number.isSafeInteger(row?.Id) || !unique.includes(row.Id)) || new Set(page.results.map(row => row.Id)).size !== page.results.length) fail('backend_contract', 'Invalid repository snapshot collection.', 502);
+          for (const row of page.results) loaded.set(row.Id, row);
+        } catch (error) {
+          if (this.config.signal?.aborted || error?.code === 'function_deadline') throw error;
+          loaded.clear();
+        }
+      }
+    }
+    const values = new Array(ids.length); let next = 0, failed;
+    const worker = async () => {
+      while (!failed && next < ids.length) {
+        const index = next++, id = ids[index];
+        try {
+          values[index] = loaded.has(id) ? await this.snapshot(id, structuredClone(loaded.get(id)), options) : await this.read(id, options);
+        } catch (error) { if (!failed || index < failed.index) failed = { index, error }; }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(SNAPSHOT_READ_CONCURRENCY, ids.length) }, worker));
+    if (failed) throw failed.error;
+    return values;
+  }
+  async snapshot(target, data, options = {}) {
     if (!Number.isSafeInteger(data?.Id) || data.Id < 1) fail('invalid_target', 'The repository did not return a readable target.', 403);
     this.scope(data, options);
     if (typeof target === 'number' && data.Id !== target) fail('revision_conflict', 'The repository returned a different target during the snapshot.');
@@ -162,7 +227,7 @@ export class StockRepository extends Repository {
     return { Id: data.Id, Type: data.Type, Path: data.Path, ModificationDate: data.ModificationDate, Version: data.Version, CoverImageUrl: data.CoverImageUrl ?? null, CoverImageBin: binary ? { ContentType: binary.content_type ?? null, ETag: binary.media_etag ?? null, SnapshotToken: binary.media_src ?? null } : null };
   }
   async anonymousRead(id, { binary = false } = {}) {
-    const visitor = new StockRepository(this.config, null);
+    const visitor = new StockRepository(this.config, null, { limitRequest: this.limitRequest });
     const row = await visitor.api(assertId(id), null, { query: { '$select': 'Id,Description', metadata: 'no' } });
     if (row?.Id !== id) fail('permission_denied', 'Anonymous native Open is unavailable.', 403);
     if (binary) await visitor.request(visitor.binaryUrl(id), { method: 'HEAD', maxBytes: 0 });
@@ -211,7 +276,7 @@ export class StockRepository extends Repository {
 
   inventory() {
     if (!this.inventoryCredential) fail('inventory_unavailable', 'Complete project inventory is not configured.', 503);
-    return new StockRepository(this.config, this.inventoryCredential);
+    return new StockRepository(this.config, this.inventoryCredential, { limitRequest: this.limitRequest });
   }
   async verifyInventory() {
     if (!this.inventoryVerification) this.inventoryVerification = this.checkInventory().catch(error => { this.inventoryVerification = null; throw error; });

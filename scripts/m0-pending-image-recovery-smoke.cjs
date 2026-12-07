@@ -15,6 +15,7 @@ const executablePath = process.env.M0_CHROMIUM_EXECUTABLE_PATH || path.join(proc
 const FRONTEND = 'https://localhost:8080', ROOT = '/Root/Content/timelines', CONTAINER = 'timeline-local-app-1';
 const transientReads = process.argv.includes('--transient-image-reads');
 const foreignDraftIsolation = process.argv.includes('--foreign-draft-isolation');
+const transientJobReads = process.argv.includes('--transient-job-reads');
 const accountBoundRecovery = process.argv.includes('--account-bound-recovery') || foreignDraftIsolation;
 const heldConflictingWriter = process.argv.includes('--held-conflicting-writer');
 if (accountBoundRecovery && transientReads) throw new Error('Run account-bound recovery and transient-read scenarios separately.');
@@ -22,7 +23,7 @@ const docker = (args, input) => execFileSync('docker', args, { input, encoding: 
 const uuid = crypto.randomUUID(), prefix = 'q-pending-image-' + uuid;
 const directory = path.join(local.ROOT, 'pending-image-recovery', uuid);
 fs.mkdirSync(directory, { recursive: true });
-const report = { version: 2, startedAt: new Date().toISOString(), passed: false, prefix, accountBoundRecovery, foreignDraftIsolation, heldConflictingWriter,
+const report = { version: 2, startedAt: new Date().toISOString(), passed: false, prefix, accountBoundRecovery, foreignDraftIsolation, heldConflictingWriter, transientJobReads, injectedJobReads: [], jobOutcomes: [],
   limitations: heldConflictingWriter
     ? 'A synthetic stopped old-session invocation with its scoped writer deliberately retained, not a real interrupted cloud write. Synchronous seed-process exit proves the fixture invocation stopped; no timer is used. Real Docker gateway, OIDC, current SenseNet ACL, recovery and publication.'
     : 'A synthetic stopped old-session journal fixture with its writer released, not a real interrupted cloud write. Real Docker gateway, OIDC, current SenseNet ACL, recovery and publication.', checks: [] };
@@ -80,7 +81,26 @@ async function recoveryApi(route, body, key) {
 }
 async function signIn(account, observeRequest) {
   const context = await browser.newContext({ ignoreHTTPSErrors: false, viewport: { width: 1440, height: 1100 } });
+  if (transientJobReads) {
+    const attempts = new Map();
+    await context.route(FRONTEND + '/api/v1/jobs/*', async route => {
+      const request = route.request(), id = new URL(request.url()).pathname.split('/').at(-1);
+      if (request.method() !== 'GET') return route.continue();
+      assert.equal(request.headers().accept, 'application/vnd.timeline.job-result.v1+json');
+      const attempt = (attempts.get(id) || 0) + 1; attempts.set(id, attempt);
+      if (attempt > 2) return route.continue();
+      report.injectedJobReads.push({ jobId: id, attempt, status: 502 }); save();
+      return route.fulfill({ status: 502, contentType: 'text/html', headers: { server: 'cloudflare' }, body: '<html><head><title>502 Bad Gateway</title></head><body>Bad Gateway</body></html>' });
+    });
+  }
   page = await context.newPage(); if (observeRequest) page.on('request', observeRequest);
+  page.on('response', async response => {
+    if (new URL(response.url()).origin !== FRONTEND || !/\/api\/v1\/jobs\/[0-9a-f-]{36}$/.test(new URL(response.url()).pathname) || !response.headers()['content-type']?.startsWith('application/vnd.timeline.job-result.v1+json')) return;
+    const value = await response.json().catch(() => null);
+    let errorCode;
+    if (value?.status >= 400) { try { errorCode = JSON.parse(Buffer.from(value.bodyBase64, 'base64').toString('utf8')).error?.code; } catch { /* The protocol assertions below reject an invalid outcome. */ } }
+    if (value) report.jobOutcomes.push({ protocol: value.protocol, jobId: value.jobId, status: value.status, transportStatus: response.status(), ...(errorCode ? { errorCode } : {}) });
+  });
   await page.goto(FRONTEND + '/timelines'); await page.getByRole('button', { name: /Login with/ }).click();
   await page.waitForURL(url => url.origin === local.AUTHORITY);
   await page.locator('input[name="Username"],input[type="email"]').first().fill(account.loginUsername || account.username);
@@ -401,6 +421,14 @@ console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrit
     const result = await local.request(local.REPOSITORY + '/binaryhandler.ashx?' + new URLSearchParams({ nodeid: String(media.Id), propertyname: 'CoverImageBin' }), { account: accounts.admin });
     assert.equal(sha256(result.bytes), sha256(original));
     assert.equal(hasPermissionRequests, 0); report.hasPermissionRequests = hasPermissionRequests;
+    if (transientJobReads) {
+      assert.ok(report.injectedJobReads.length >= 2);
+      assert.ok(report.jobOutcomes.length > 0);
+      assert.ok(report.jobOutcomes.every(value => value.protocol === 'timeline-job-outcome-v1' && value.transportStatus === 200 && value.status >= 200 && value.status <= 599));
+      assert.ok(report.jobOutcomes.some(value => value.status === 201), 'The actual draft creation must complete.');
+      assert.ok(report.jobOutcomes.some(value => value.status === 409 && ['pending_recovery_required', 'coordinator_busy'].includes(value.errorCode)), 'The intentionally overlapping original-account write must retain its terminal native409.');
+      report.checks.push('Opaque gateway502 job reads retry the same GET; real publication completes through the checked saved-outcome transport');
+    }
     report.checks.push('Fresh real publication succeeds on the previously conflicting timeline after recovery; both three-variant native sets exist and original bytes remain unchanged');
     await panel.screenshot({ path: path.join(directory, 'published.png') });
     report.passed = true;

@@ -206,11 +206,11 @@ test('canonical storage takes precedence; only its 404 permits read-only legacy 
   assert.deepEqual(requests.map(request => request.path), ['/OData.svc' + owner.Path + "('(images)')", '/OData.svc' + owner.Path + "('_images')"]);
   assert(requests.every(request => request.method === 'GET'), 'legacy lookup never renames or migrates existing storage');
   contents.set(canonical.Id, canonical); requests.length = 0; repo.images.invalidate(owner.Id);
-  assert.equal((await repo.images.storage(owner)).Id, canonical.Id); assert.equal(requests.length, 1);
+  assert.equal((await repo.images.storage(owner)).Id, canonical.Id); assert.equal(requests.length, 2);
   host.deniedIds.add(canonical.Id); requests.length = 0; repo.images.invalidate(owner.Id);
-  await assert.rejects(repo.images.storage(owner), error => error.status === 403); assert.equal(requests.length, 1, 'denied canonical root cannot fall back to an accessible legacy root');
+  await assert.rejects(repo.images.storage(owner), error => error.status === 403); assert.equal(requests.length, 2, 'denied canonical root cannot be replaced by the speculative accessible legacy result');
   host.deniedIds.clear(); canonical.Description = 'foreign content'; requests.length = 0; repo.images.invalidate(owner.Id);
-  await assert.rejects(repo.images.storage(owner), error => error.code === 'image_storage_collision'); assert.equal(requests.length, 1, 'foreign canonical content cannot be masked by a legacy root');
+  await assert.rejects(repo.images.storage(owner), error => error.code === 'image_storage_collision'); assert.equal(requests.length, 2, 'foreign canonical content cannot be masked by a legacy root');
   canonical.Description = legacy.Description; canonical.Type = 'Folder'; repo.images.invalidate(owner.Id);
   await assert.rejects(repo.images.storage(owner), error => error.code === 'image_storage_collision');
   canonical.Type = 'SystemFolder'; canonical.IsSystemContent = false; repo.images.invalidate(owner.Id);
@@ -225,7 +225,7 @@ test('a restricted owner snapshot discovers denied storage and does not mask it 
   assert.equal(snapshot.ImageStorageEnabled, true);
   assert.deepEqual(snapshot.image, { state: 'blocked' });
   const rootReads = requests.filter(request => request.path.includes("('(images)')") || request.path.includes("('_images')"));
-  assert.equal(rootReads.length, 1, 'a denied canonical root cannot trigger a legacy lookup or a second descriptor read');
+  assert.equal(rootReads.length, 2, 'both speculative paths are drained once; denied canonical storage prevents another descriptor read');
   assert(rootReads[0].path.endsWith("('(images)')"));
   assert(requests.every(request => request.method === 'GET'));
 });

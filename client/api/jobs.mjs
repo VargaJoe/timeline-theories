@@ -7,6 +7,9 @@ import { imageJobAction, imageJobInput, authorizeImageJobResult } from './image-
 
 const MAX_INPUT = 4 * 1024 * 1024;
 const MAX_RESPONSE = 4 * 1024 * 1024;
+export const JOB_RESULT_TYPE = 'application/vnd.timeline.job-result.v1+json';
+const MAX_ENVELOPE = 5_750_000;
+const resultHeaders = ['content-type', 'content-disposition', 'cache-control', 'retry-after', 'x-skipped-images', 'x-timeline-skipped-images', 'x-timeline-skipped-covers'];
 const BACKGROUND_PATH = '/.netlify/functions/native-api-background';
 const forwardedHeaders = ['authorization', 'x-timeline-backend-auth', 'x-timeline-client-origin', 'x-timeline-repository', 'x-timeline-authority', 'x-timeline-project'];
 const inputHeaders = ['content-type', 'idempotency-key'];
@@ -156,7 +159,7 @@ export class JobService {
     }
     return this.descriptor(id, context);
   }
-  async status(id, context) {
+  async status(id, context, { envelope = false } = {}) {
     const saved = await this.owned(id, context);
     const result = await this.read(id, 'result');
     if (!result) return this.descriptor(id, context);
@@ -164,6 +167,19 @@ export class JobService {
     await authorizeImageJobResult(context, saved.image);
     if (final.readTargets?.length) await context.repo.assert(final.readTargets.map(target => ({ target, action: 'read' })));
     await context.check();
+    if (envelope) {
+      const body = Buffer.from(final.body, 'base64'), headers = { 'cache-control': 'no-store' };
+      if (!Number.isInteger(final.status) || final.status < 200 || final.status > 599 || body.length > MAX_RESPONSE || body.toString('base64') !== final.body) throw new DomainError('job_response_invalid', 'The saved job result is invalid.', 500);
+      for (const [name, value] of Object.entries(final.headers ?? {})) {
+        if (!resultHeaders.includes(name.toLowerCase()) || name.toLowerCase() === 'cache-control') continue;
+        if (typeof value !== 'string' || value.length > 2048 || Array.from(value).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) throw new DomainError('job_response_invalid', 'The saved job result headers are invalid.', 500);
+        headers[name.toLowerCase()] = value;
+      }
+      if (Buffer.byteLength(JSON.stringify(headers)) > 8192) throw new DomainError('job_response_invalid', 'The saved job result headers exceed the wire limit.', 500);
+      const wire = JSON.stringify({ protocol: 'timeline-job-outcome-v1', jobId: id, status: final.status, headers, bodyBase64: final.body });
+      if (Buffer.byteLength(wire) > MAX_ENVELOPE) throw new DomainError('job_response_limit', 'The saved job result exceeds the envelope wire limit.', 413);
+      return new Response(wire, { status: 200, headers: { 'Content-Type': JOB_RESULT_TYPE, 'Cache-Control': 'no-store' } });
+    }
     return new Response([204, 205, 304].includes(final.status) ? null : Buffer.from(final.body, 'base64'), { status: final.status, headers: { ...final.headers, 'cache-control': 'no-store' } });
   }
   async completeImageRecovery(context, value, attempt = 0) {

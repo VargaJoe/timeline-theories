@@ -36,7 +36,10 @@ async function waitForImageCompletion(page, predicate, timeout = 15 * 60 * 1000)
     if (acknowledgement.status() !== 202) return acknowledgement;
     const value = await acknowledgement.json(); assert.equal(value.pending, true);
     assert.match(value.job?.id || '', /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i); jobId = value.job.id;
-    return completed.get(jobId) || await new Promise((resolve, reject) => { resolveFinal = resolve; rejectFinal = reject; timer = setTimeout(() => reject(Error('The owned image job did not reach a terminal response.')), timeout); if (page.isClosed()) onClose(); });
+    const terminal = completed.get(jobId) || await new Promise((resolve, reject) => { resolveFinal = resolve; rejectFinal = reject; timer = setTimeout(() => reject(Error('The owned image job did not reach a terminal response.')), timeout); if (page.isClosed()) onClose(); });
+    const { unwrapNativeJobResult } = await import('./m1-client.mjs');
+    const decoded = await unwrapNativeJobResult(new Response(await terminal.body(), { status: terminal.status(), headers: terminal.headers() }), jobId);
+    return { status: () => decoded.status, json: () => decoded.json() };
   } finally { clearTimeout(timer); page.off('response', onResponse); page.off('close', onClose); }
 }
 
