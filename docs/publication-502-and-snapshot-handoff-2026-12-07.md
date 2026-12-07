@@ -1,5 +1,10 @@
 # Publication root race, saved job outcomes and snapshot reads — 2026-12-07
 
+Follow-up after PR76: the later native POST500 is now reproduced with the
+production ECM naming expression. See the [space-path compatibility handoff](sensenet-space-path-publication-2026-12-07.md)
+for the exact exception, bounded configuration correction and real SnAuth proof.
+This document records the earlier root-race/job-transport/snapshot change's scope.
+
 This change fixes a reproduced concurrent image-root creation failure,
 job-result transport and snapshot read amplification.
 It does **not** establish or fix the native production POST500 cause. Do not use

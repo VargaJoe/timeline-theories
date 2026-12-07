@@ -1,8 +1,20 @@
 # Timeline Theories — implementation status and next work
 
-Updated 2026-10-14 against develop `f53774acbc586f382d999e339bdb1b00d7f1d951`.
+Feature-audit baseline: 2026-10-14, develop `f53774acbc586f382d999e339bdb1b00d7f1d951`.
+Publication follow-up: 2026-12-07, develop `be5dc352`.
 
 The [feature audit](feature-status-audit-2026-10-14.md) is the current status register for Stories 01–32. Story acceptance criteria describe intended behavior; old checkboxes are not proof that every criterion works. The former Planned/Completed checklist mixed duplicate stories, obsolete architecture and unverified completion claims; this register replaces that classification.
+
+## Current publication follow-up
+
+The native production POST500 is traced to the ECM naming expression rejecting
+ASCII spaces in existing parent paths. The isolated SnAuth Docker before/after
+test reproduces the failure and verifies a one-setting correction, exact stopped
+recovery and full publication by two users. The reviewable ECM override,
+regression coverage, global naming effect and Joe's manual rollout steps are in
+[the compatibility handoff](sensenet-space-path-publication-2026-12-07.md).
+Joe retains production configuration rollout, merge and deployment. Snapshot
+latency remains open; the handoff records measured native image-check costs.
 
 ## Delivered foundations
 
