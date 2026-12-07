@@ -35,6 +35,36 @@ function invocation(saved, id) {
 }
 async function enqueue(jobs, req = request(), ctx = context()) { const response = await jobs.enqueue(req, ctx); assert.equal(response.status, 202); return (await response.json()).job.id; }
 
+test('opt-in terminal outcome transport preserves legacy bytes and immutable storage after current authorization', async () => {
+  for (const status of [200, 201, 207, 403, 409, 502]) {
+    const { jobs, invocations } = setup(), ctx = context(), id = await enqueue(jobs);
+    const bytes = Buffer.from('{ "error": {"code":"backend_failure", "details":{"uncertain":true}}, "exact": "é" }\n');
+    await jobs.run(invocation(invocations[0], id), ctx, async () => ({ status, headers: { 'Content-Type': 'application/json', 'X-Private': 'must-not-forward', 'Content-Disposition': 'attachment; filename="result.json"' }, body: bytes, readTargets: [10] }));
+    const before = await jobs.read(id, 'result');
+    const legacy = await jobs.status(id, ctx); assert.equal(legacy.status, status); assert.deepEqual(Buffer.from(await legacy.arrayBuffer()), bytes);
+    const transport = await jobs.status(id, ctx, { envelope: true });
+    assert.equal(transport.status, 200); assert.equal(transport.headers.get('content-type'), 'application/vnd.timeline.job-result.v1+json'); assert.equal(transport.headers.get('cache-control'), 'no-store');
+    const value = await transport.json();
+    assert.equal(value.protocol, 'timeline-job-outcome-v1'); assert.equal(value.jobId, id); assert.equal(value.status, status); assert.deepEqual(Buffer.from(value.bodyBase64, 'base64'), bytes);
+    assert.equal(value.headers['content-type'], 'application/json'); assert.equal(value.headers['x-private'], undefined);
+    assert.deepEqual(await jobs.read(id, 'result'), before, 'A transport read never rewrites the stored immutable result');
+    await rejectsCode(jobs.status(id, context({ principal: 'other' }), { envelope: true }), 'job_unavailable');
+    await rejectsCode(jobs.status(id, context({ repo: { assert: async () => { throw new DomainError('permission_denied', 'Open revoked.', 403); } } }), { envelope: true }), 'permission_denied');
+    await rejectsCode(jobs.status(id, context({ check: async () => { throw new DomainError('credential_revoked', 'Grant revoked.', 401); } }), { envelope: true }), 'credential_revoked');
+    let revoked = false;
+    await rejectsCode(jobs.status(id, context({ check: async () => { if (revoked) throw new DomainError('credential_revoked', 'Grant revoked during ACL read.', 401); }, repo: { assert: async () => { revoked = true; } } }), { envelope: true }), 'credential_revoked');
+  }
+});
+
+test('opt-in pending jobs stay 202 and the maximum stored body fits below the hosting response ceiling', async () => {
+  const { jobs, invocations } = setup(), ctx = context(), id = await enqueue(jobs);
+  assert.equal((await jobs.status(id, ctx, { envelope: true })).status, 202);
+  const bytes = Buffer.alloc(4 * 1024 * 1024, 97);
+  await jobs.run(invocation(invocations[0], id), ctx, async () => ({ status: 200, headers: { 'content-type': 'application/zip' }, body: bytes }));
+  const wire = Buffer.from(await (await jobs.status(id, ctx, { envelope: true })).arrayBuffer());
+  assert.ok(wire.length < 5_750_000); assert.deepEqual(Buffer.from(JSON.parse(wire).bodyBase64, 'base64'), bytes);
+});
+
 test('private input omits credentials and forwards only fixed-origin HTTPS headers', async () => {
   const { jobs, store, invocations } = setup(), id = await enqueue(jobs);
   const sent = invocations[0];

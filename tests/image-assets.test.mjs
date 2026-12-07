@@ -58,7 +58,7 @@ test('new storage creates a SystemFolder without modifying a restricted owner or
   assert.equal(requests.some(request => /\/HasPermission$/i.test(request.path)), false);
 });
 
-for (const exceptionType of ['ContentNameAlreadyExistsException', 'NodeAlreadyExistsException']) test(`a delayed root POST reuses the concurrent canonical winner after ${exceptionType} without clearing its active selection`, async () => {
+for (const status of [400, 403]) for (const exceptionType of ['ContentNameAlreadyExistsException', 'NodeAlreadyExistsException']) test(`a delayed root POST reuses the concurrent canonical winner after ${status}/${exceptionType} without clearing its active selection`, async () => {
   const owner = { ...imageOwner(), AllowedChildTypes: { results: [{ Name: 'TimelineEntry' }] } }, before = structuredClone(owner);
   const { repo, contents, requests, state, host } = imageRepositoryFixture(owner), api = repo.api.bind(repo), first = new ImageAssets(repo), second = new ImageAssets(repo);
   host.duplicateNameException = exceptionType;
@@ -68,7 +68,14 @@ for (const exceptionType of ['ContentNameAlreadyExistsException', 'NodeAlreadyEx
   repo.api = async (target, operation, options) => {
     const rootCreate = options?.method === 'POST' && target === owner.Id && options.body.Name === '(images)';
     if (rootCreate && !delayed) { delayed = true; reached(); await held; }
-    try { return await api(target, operation, options); } catch (error) { if (rootCreate) collision = error; throw error; }
+    try { return await api(target, operation, options); } catch (error) {
+      if (rootCreate) {
+        // Model the alternate status observed in real SenseNet for the same
+        // acknowledged native duplicate response; retain the exact exception.
+        error.status = status; error.details = repositoryRejection(status, 'POST', exceptionType); collision = error;
+      }
+      throw error;
+    }
   };
   const pending = first.ensureStorage(snapshot);
   await Promise.race([started, pending.then(() => { throw new Error('Expected delayed root create.'); })]);
@@ -78,7 +85,7 @@ for (const exceptionType of ['ContentNameAlreadyExistsException', 'NodeAlreadyEx
   release();
   const recovered = await pending;
   assert.equal(recovered.Id, winner.Id); assert.deepEqual(recovered.value, selected);
-  assert.deepEqual(collision.details, { repository: { status: 400, method: 'POST', error: exceptionType } });
+  assert.deepEqual(collision.details, { repository: { status, method: 'POST', error: exceptionType } });
   assert.equal(contents.get(winner.Id).Description, activeDescription, 'the delayed null-pointer POST never overwrites the active selection');
   assert.equal([...contents.values()].filter(row => row.Path === winner.Path).length, 1, 'the fixture enforces the stock unique child path');
   assert.equal(requests.filter(request => request.method === 'POST').length, 2, 'the rejected create is never retried');
@@ -98,8 +105,8 @@ test('storage creation refreshes cached absence and preserves a newly visible ac
   assert.equal([...contents.values()].some(row => row.Name === '(images)'), false);
 });
 
-test('a definite root name collision still requires the exact authorized canonical binding', async () => {
-  for (const change of ['denied', 'foreign', 'wrong-type', 'wrong-system-flag', 'wrong-id', 'wrong-name', 'wrong-parent', 'malformed-description', 'legacy-only', 'absent']) {
+for (const status of [400, 403]) test(`a ${status} root name collision still requires the exact authorized canonical binding`, async () => {
+  for (const change of ['denied', 'foreign', 'foreign-protocol', 'foreign-project', 'wrong-type', 'wrong-system-flag', 'wrong-id', 'wrong-name', 'wrong-parent', 'malformed-description', 'legacy-only', 'absent']) {
     const owner = imageOwner(), { repo, contents, requests, host } = imageRepositoryFixture(owner), api = repo.api.bind(repo);
     const snapshot = await repo.read(owner.Id, { image: false });
     let collisionReads = 0;
@@ -107,6 +114,8 @@ test('a definite root name collision still requires the exact authorized canonic
       if (options?.method === 'POST') {
         const winner = imageRoot(owner, { legacy: change === 'legacy-only' });
         if (change === 'foreign') winner.Description = JSON.stringify({ ...JSON.parse(winner.Description), ownerId: 21 });
+        if (change === 'foreign-protocol') winner.Description = JSON.stringify({ ...JSON.parse(winner.Description), protocol: 'foreign-protocol' });
+        if (change === 'foreign-project') winner.Description = JSON.stringify({ ...JSON.parse(winner.Description), projectPath: '/Root/Content/Other' });
         if (change === 'wrong-type') winner.Type = 'Folder';
         if (change === 'wrong-system-flag') winner.IsSystemContent = false;
         if (change === 'wrong-id') winner.Id = 0;
@@ -116,7 +125,7 @@ test('a definite root name collision still requires the exact authorized canonic
         if (change !== 'absent') contents.set(winner.Id, winner);
         if (change === 'denied') host.deniedIds.add(winner.Id);
         collisionReads = requests.length;
-        const error = new Error('Rejected'); error.status = 409; error.details = repositoryRejection(400, 'POST', 'ContentNameAlreadyExistsException'); throw error;
+        const error = new Error('Rejected'); error.status = status; error.details = repositoryRejection(status, 'POST', 'NodeAlreadyExistsException'); throw error;
       }
       return api(target, operation, options);
     };
@@ -131,6 +140,9 @@ test('a definite root name collision still requires the exact authorized canonic
 test('root setup never converts denial, unrelated conflicts or transport uncertainty into a concurrent winner', async () => {
   for (const rejection of [
     { status: 403, diagnostic: repositoryRejection(403, 'POST', 'AccessDeniedException') },
+    { status: 403, diagnostic: repositoryRejection(403, 'POST', 'SenseNetSecurityException') },
+    { status: 403, diagnostic: repositoryRejection(403, 'POST', 'unclassified') },
+    { status: 401, diagnostic: repositoryRejection(401, 'POST', 'NodeAlreadyExistsException') },
     { status: 409, diagnostic: repositoryRejection(400, 'POST', 'NodeIsOutOfDateException') },
     { status: 409 },
     { status: 409, diagnostic: repositoryRejection(409, 'POST', 'unclassified') },
@@ -140,6 +152,8 @@ test('root setup never converts denial, unrelated conflicts or transport uncerta
     { status: 502, code: 'repository_timeout' },
     { status: 502, code: 'repository_timeout', diagnostic: repositoryRejection(400, 'POST', 'ContentNameAlreadyExistsException') },
     { status: 502, code: 'repository_transport' },
+    { status: 500, code: 'backend_failure', diagnostic: repositoryRejection(500, 'POST', 'unclassified') },
+    { status: 403, code: 'repository_transport', diagnostic: repositoryRejection(403, 'POST', 'NodeAlreadyExistsException') },
     { status: 403, diagnostic: repositoryRejection(400, 'POST', 'ContentNameAlreadyExistsException') },
   ]) {
     const owner = imageOwner(), { repo, contents, requests } = imageRepositoryFixture(owner), api = repo.api.bind(repo), rejected = Object.assign(new Error('Rejected'), { status: rejection.status, code: rejection.code, details: rejection.diagnostic, repository: rejection.topLevelDiagnostic });
@@ -152,6 +166,45 @@ test('root setup never converts denial, unrelated conflicts or transport uncerta
     await assert.rejects(repo.images.ensureStorage(snapshot), error => error === rejected);
     assert.equal(writes, 1); assert.equal(requests.length, atFailure, 'an unrelated failure cannot trigger a readback or retry');
   }
+});
+
+for (const change of ['none', 'owner-save-denied', 'root-add-denied', 'unreadable', 'foreign', 'missing']) test(`a draft after an acknowledged 403 duplicate rechecks canonical access and current write rights: ${change}`, async () => {
+  const owner = imageOwner(), before = structuredClone(owner), { repo, contents, requests, host, state } = imageRepositoryFixture(owner), api = repo.api.bind(repo);
+  const snapshot = await repo.read(owner.Id, { image: false }), value = manifest(), root = imageRoot(owner, { id: 29 });
+  const selected = { ...JSON.parse(root.Description), activeSetId: 70, generationId: randomUUID() }, original = Buffer.from(state.original);
+  root.Description = JSON.stringify(selected); root.AllowedChildTypes = { results: [{ Name: 'Folder' }, { Name: 'File' }] };
+  // Source validation has separate integrity/ACL coverage. Keep the real stock
+  // owner Save and generation-parent Add descriptors in this race regression.
+  repo.images.assertSources = async () => {}; repo.images.isPublic = async () => false;
+  let rootPosts = 0;
+  repo.api = async (target, operation, options) => {
+    if (options?.method === 'POST' && target === owner.Id && options.body.Name === '(images)') {
+      rootPosts++; options.onDispatch?.();
+      if (change !== 'missing') contents.set(root.Id, root);
+      if (change === 'unreadable') host.deniedIds.add(root.Id);
+      if (change === 'foreign') root.Description = JSON.stringify({ ...selected, ownerId: owner.Id + 1 });
+      if (change === 'owner-save-denied') host.allowSave = false;
+      if (change === 'root-add-denied') host.allowAddNew = false;
+      const error = new Error('Rejected'); error.code = 'backend_denied'; error.status = 403;
+      error.details = repositoryRejection(403, 'POST', 'NodeAlreadyExistsException'); throw error;
+    }
+    return api(target, operation, options);
+  };
+  const result = await repo.images.write({ action: 'image-draft', targetId: owner.Id, expectedRevision: snapshot.revision, generationId: value.generationId, manifest: value });
+  const generationPosts = requests.filter(request => request.method === 'POST' && request.body.__ContentType === 'Folder');
+  assert.equal(rootPosts, 1, 'the acknowledged duplicate root POST is never retried');
+  if (change === 'none') {
+    assert.equal(result.ok, true, JSON.stringify(result)); assert.equal(result.result.generationId, value.generationId); assert.equal(generationPosts.length, 1);
+    assert.equal(contents.get(result.result.setId).ParentId, root.Id);
+  } else {
+    assert.equal(result.ok, false); assert.equal(result.uncertain, true); assert.equal(generationPosts.length, 0, 'unreadable, foreign or unauthorized storage never receives a generation');
+    if (change === 'foreign') assert.equal(result.code, 'image_storage_collision');
+    else if (['owner-save-denied', 'root-add-denied'].includes(change)) assert.equal(result.code, 'permission_denied');
+    else assert.equal(result.status, change === 'unreadable' ? 403 : 404);
+  }
+  if (['none', 'owner-save-denied', 'root-add-denied'].includes(change)) assert.equal(root.Description, JSON.stringify(selected), 'root reuse never clears the winning active selection');
+  assert.equal(requests.some(request => request.method === 'PATCH'), false); assert.equal(requests.some(request => /\/HasPermission$/i.test(request.path)), false);
+  assert.deepEqual(owner, before); assert.deepEqual(state.original, original);
 });
 
 test('a timed-out dispatched root create remains uncertain even if its root becomes readable', async () => {
@@ -206,11 +259,11 @@ test('canonical storage takes precedence; only its 404 permits read-only legacy 
   assert.deepEqual(requests.map(request => request.path), ['/OData.svc' + owner.Path + "('(images)')", '/OData.svc' + owner.Path + "('_images')"]);
   assert(requests.every(request => request.method === 'GET'), 'legacy lookup never renames or migrates existing storage');
   contents.set(canonical.Id, canonical); requests.length = 0; repo.images.invalidate(owner.Id);
-  assert.equal((await repo.images.storage(owner)).Id, canonical.Id); assert.equal(requests.length, 1);
+  assert.equal((await repo.images.storage(owner)).Id, canonical.Id); assert.equal(requests.length, 2);
   host.deniedIds.add(canonical.Id); requests.length = 0; repo.images.invalidate(owner.Id);
-  await assert.rejects(repo.images.storage(owner), error => error.status === 403); assert.equal(requests.length, 1, 'denied canonical root cannot fall back to an accessible legacy root');
+  await assert.rejects(repo.images.storage(owner), error => error.status === 403); assert.equal(requests.length, 2, 'denied canonical root cannot be replaced by the speculative accessible legacy result');
   host.deniedIds.clear(); canonical.Description = 'foreign content'; requests.length = 0; repo.images.invalidate(owner.Id);
-  await assert.rejects(repo.images.storage(owner), error => error.code === 'image_storage_collision'); assert.equal(requests.length, 1, 'foreign canonical content cannot be masked by a legacy root');
+  await assert.rejects(repo.images.storage(owner), error => error.code === 'image_storage_collision'); assert.equal(requests.length, 2, 'foreign canonical content cannot be masked by a legacy root');
   canonical.Description = legacy.Description; canonical.Type = 'Folder'; repo.images.invalidate(owner.Id);
   await assert.rejects(repo.images.storage(owner), error => error.code === 'image_storage_collision');
   canonical.Type = 'SystemFolder'; canonical.IsSystemContent = false; repo.images.invalidate(owner.Id);
@@ -225,7 +278,7 @@ test('a restricted owner snapshot discovers denied storage and does not mask it 
   assert.equal(snapshot.ImageStorageEnabled, true);
   assert.deepEqual(snapshot.image, { state: 'blocked' });
   const rootReads = requests.filter(request => request.path.includes("('(images)')") || request.path.includes("('_images')"));
-  assert.equal(rootReads.length, 1, 'a denied canonical root cannot trigger a legacy lookup or a second descriptor read');
+  assert.equal(rootReads.length, 2, 'both speculative paths are drained once; denied canonical storage prevents another descriptor read');
   assert(rootReads[0].path.endsWith("('(images)')"));
   assert(requests.every(request => request.method === 'GET'));
 });

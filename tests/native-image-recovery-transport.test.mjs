@@ -118,7 +118,7 @@ test('an image metadata job retains its exact recovery reference on a real poll 
       assert.equal(error.jobId, jobId); assert.equal(error.recoverable, true);
       assert.deepEqual(error.details, { operationId, stoppedRequestId, uncertain: true }); return true;
     });
-    assert.deepEqual(f.calls.map(call => call.path), ['/api/v1' + path, '/api/v1/jobs/' + jobId]);
+    assert.deepEqual(f.calls.map(call => call.path), ['/api/v1' + path, ...Array(5).fill('/api/v1/jobs/' + jobId)]);
   }
 });
 
@@ -139,7 +139,7 @@ test('an image job deadline preserves recovery while unrelated routes and malfor
     try {
       await assert.rejects(f.native.nativeResponse(value.path, { method: 'POST', body: '{}' }), error => {
         assert.equal(error.code, 'native_job_pending'); assert.equal(error.jobId, jobId); assert.equal(error.recoverable, true);
-        assert.deepEqual(error.details, value.expected ? { operationId, stoppedRequestId, uncertain: true } : undefined); return true;
+        assert.deepEqual(error.details, value.expected ? { operationId, stoppedRequestId, uncertain: true } : { uncertain: true }); return true;
       });
       assert.equal(f.calls.length, 1, 'An expired poll budget never dispatches another HTTP request');
     } finally { clock.mock.restore(); }

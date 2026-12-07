@@ -106,6 +106,27 @@ async function setup(t, extra = {}) {
   return { app, config, state, content, contents, request, enqueue, background, runNext, finish, invocations, preview };
 }
 
+test('owned job GET negotiates an outcome envelope without bypassing current target ACL or changing saved results', async t => {
+  const f = await setup(t), id = await f.enqueue('plans', { commands: [] });
+  const bytes = Buffer.from(' {"error":{"code":"backend_failure","message":"Repository rejected the request.","details":{"uncertain":true}}}\n');
+  const run = f.app.jobs.run;
+  f.app.jobs.run = function (request, context) { return run.call(this, request, context, async () => ({ status: 502, headers: { 'content-type': 'application/json' }, body: bytes, readTargets: [10] })); };
+  try { await f.runNext(); } finally { f.app.jobs.run = run; }
+  const before = await f.app.jobs.read(id, 'result');
+  const legacy = await f.app.handleRequest(f.request(`jobs/${id}`));
+  assert.equal(legacy.status, 502); assert.deepEqual(Buffer.from(await legacy.arrayBuffer()), bytes);
+  const headers = { Accept: 'application/vnd.timeline.job-result.v1+json' };
+  const response = await f.app.handleRequest(f.request(`jobs/${id}`, { headers }));
+  assert.equal(response.status, 200); assert.equal(response.headers.get('content-type'), headers.Accept);
+  const value = await response.json(); assert.equal(value.jobId, id); assert.equal(value.status, 502); assert.deepEqual(Buffer.from(value.bodyBase64, 'base64'), bytes);
+  assert.deepEqual(await f.app.jobs.read(id, 'result'), before);
+  const foreign = await f.app.handleRequest(f.request(`jobs/${id}`, { token: 'other-user', headers })); assert.equal(foreign.status, 404);
+  f.state.allowRead = false;
+  const revoked = await f.app.handleRequest(f.request(`jobs/${id}`, { headers }));
+  assert.equal(revoked.status, 403); assert.notEqual(revoked.headers.get('content-type'), headers.Accept); assert.equal((await revoked.json()).protocol, undefined);
+  assert.deepEqual(await f.app.jobs.read(id, 'result'), before);
+});
+
 test('stored generic cover reads preserve bytes and metadata while retaining MIME and caller-access checks', async t => {
   const { app, request, state, content } = await setup(t);
   state.images.enabled = true;

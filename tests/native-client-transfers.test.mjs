@@ -110,7 +110,7 @@ test('browser large ZIP preview replaces wire bytes with an owned upload ID', as
   assert.equal(new Headers(final.headers).get('content-type'), 'application/json'); assert.ok(JSON.parse(final.body).uploadId);
 });
 
-test('browser follows asynchronous apply to final receipt and retry retains the original plan and key', async () => {
+test('browser follows asynchronous apply through a transient job-read failure without another apply', async () => {
   browser.configureNativeAuth(() => 'apply-token');
   const planId = randomUUID(), jobId = randomUUID(), applyKeys = [], commands = [{ action: 'update', targetId: 10, expectedRevision: revision, fields: { Title: 'Reviewed' } }];
   let previews = 0, polls = 0, failPoll = true;
@@ -123,9 +123,8 @@ test('browser follows asynchronous apply to final receipt and retry retains the 
     if (failPoll) { failPoll = false; throw new Error('lost poll'); }
     return web({ ok: true, completed: [{ index: 0, result: { id: 10, revision } }] });
   };
-  await assert.rejects(browser.applyNativeCommands(commands), error => error.transportFailure === true && error.recoverable === true && error.jobId === jobId);
   const result = await browser.applyNativeCommands(commands);
-  assert.equal(result.ok, true); assert.equal(previews, 1); assert.equal(polls, 2); assert.equal(applyKeys.length, 2); assert.equal(applyKeys[0], applyKeys[1]);
+  assert.equal(result.ok, true); assert.equal(previews, 1); assert.equal(polls, 2); assert.equal(applyKeys.length, 1);
   browser.acknowledgeNativeCommands(commands);
 });
 

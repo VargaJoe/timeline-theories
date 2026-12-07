@@ -52,6 +52,12 @@ async function readInControlledWaves(serialControl) {
     repo.api = async (...args) => { if (typeof args[0] === 'number') await step('header'); return api(...args); };
     const selection = repo.images.selection.bind(repo.images);
     repo.images.selection = async owner => { await headFinished.promise; return selection(owner); };
+    const node = repo.images.node.bind(repo.images), canonicalFinished = deferred();
+    repo.images.node = async target => {
+      if (target.endsWith('/_images')) await canonicalFinished.promise;
+      try { return await node(target); }
+      finally { if (target.endsWith('/(images)')) canonicalFinished.resolve(); }
+    };
   }
   let complete = false;
   const read = repo.read(10).finally(() => { complete = true; });
@@ -65,10 +71,10 @@ async function readInControlledWaves(serialControl) {
   return { snapshot: await read, waves };
 }
 
-test('one exact GET and overlapping HEAD reduce five controlled round trips to three with identical snapshots', async () => {
+test('one exact GET and parallel image discovery reduce five controlled round trips to two with identical snapshots', async () => {
   const before = await readInControlledWaves(true), after = await readInControlledWaves(false);
   assert.deepEqual(before.waves, [['header'], ['full'], ['head'], ['canonical'], ['legacy']]);
-  assert.deepEqual(after.waves, [['full'], ['head', 'canonical'], ['legacy']]);
+  assert.deepEqual(after.waves, [['full'], ['head', 'canonical', 'legacy']]);
   assert.deepEqual(after.snapshot, before.snapshot);
   assert.equal(after.snapshot.CoverImageBin.Size, 64); assert.deepEqual(after.snapshot.image, { state: 'legacy' });
 });
@@ -79,18 +85,18 @@ for (const firstFailure of ['head', 'canonical']) test(`snapshot ${firstFailure}
   const f = stockFixture(label => label === 'head' ? head.promise : label === 'canonical' ? canonical.promise : undefined);
   let complete = false;
   const outcome = f.repo.read(10).then(value => ({ value }), error => ({ error })).finally(() => { complete = true; });
-  await tick(); assert.deepEqual(f.calls, ['full', 'head', 'canonical']);
+  await tick(); assert.deepEqual(f.calls, ['full', 'head', 'canonical', 'legacy']);
   if (firstFailure === 'head') head.reject(headError); else canonical.reject(storageError);
   await tick(); assert.equal(complete, false, 'a failed branch cannot abandon dispatched reads');
   if (firstFailure === 'head') canonical.reject(storageError); else head.reject(headError);
-  assert.equal((await outcome).error, headError); assert.equal(f.calls.includes('legacy'), false);
+  assert.equal((await outcome).error, headError); assert.equal(f.calls.includes('legacy'), true);
 });
 
-test('denied canonical storage remains blocked and never probes accessible legacy storage', async () => {
+test('denied canonical storage remains blocked despite the speculative legacy probe', async () => {
   const f = stockFixture(label => { if (label === 'canonical') throw new DomainError('backend_denied', 'Storage denied.', 403); });
   const snapshot = await f.repo.read(10);
   assert.deepEqual(snapshot.image, { state: 'blocked' }); assert.equal(snapshot.ImageStorageEnabled, true);
-  assert.equal(f.calls.includes('legacy'), false); assert.equal(snapshot.CoverImageBin.Size, 64);
+  assert.equal(f.calls.includes('legacy'), true); assert.equal(snapshot.CoverImageBin.Size, 64);
   const internal = await f.repo.read(10, { image: false }); assert.equal(internal.revision, snapshot.revision); assert.equal(Object.hasOwn(internal, 'image'), false);
 });
 

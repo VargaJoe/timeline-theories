@@ -7,8 +7,10 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 const CHUNK_BYTES = 2 * 1024 * 1024, INLINE_BYTES = 3 * 1024 * 1024, JSON_BYTES = 4 * 1024 * 1024, MAX_BYTES = 64 * 1024 * 1024;
+const JOB_RESULT_TYPE = 'application/vnd.timeline.job-result.v1+json', MAX_JOB_ENVELOPE = 5_750_000;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const isGeneratedId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+const jobReadTransportFailure = error => error instanceof TypeError || error instanceof DOMException && ['TimeoutError', 'NetworkError'].includes(error.name) || ['native_transport_failed', 'native_transport_timeout'].includes(error?.code);
 function failure(message, code, status = 502, result) { const error = new Error(message); Object.assign(error, { code, status, ...(result === undefined ? {} : { result }) }); return error; }
 function valueOf(bytes) { try { return JSON.parse(bytes.toString()); } catch { return null; } }
 function requireSuccess(response) {
@@ -22,28 +24,124 @@ async function descriptor(response) {
   return { status: response.status, headers: Object.fromEntries(new Headers(response.headers)), body: response.body || response.bytes };
 }
 
+/** Decode only a negotiated owned job read, retaining original result bytes. */
+export async function unwrapNativeJobResult(input, jobId) {
+  const response = await descriptor(input);
+  const invalid = () => Object.assign(failure('The gateway returned an invalid saved job result.', 'native_job_result_invalid'), { jobId, recoverable: true, details: { uncertain: true } });
+  if (new Headers(response.headers).get('content-type')?.split(';')[0].trim().toLowerCase() !== JOB_RESULT_TYPE) {
+    const value = valueOf(response.body);
+    if (response.status === 200 && (/^(?:text\/html|text\/plain)(?:\s*;|$)/i.test(new Headers(response.headers).get('content-type') || '') || value === null && /^application\/(?:json|problem\+json)(?:\s*;|$)/i.test(new Headers(response.headers).get('content-type') || '') || value?.cloudflare_error === true || value?.protocol !== undefined || value?.bodyBase64 !== undefined)) throw invalid();
+    return response;
+  }
+  const value = valueOf(response.body), keys = ['protocol', 'jobId', 'status', 'headers', 'bodyBase64'];
+  if (!isGeneratedId(jobId) || response.status !== 200 || response.body.length > MAX_JOB_ENVELOPE || !value || Array.isArray(value) ||
+    Object.keys(value).length !== keys.length || Object.keys(value).some(key => !keys.includes(key)) || value.protocol !== 'timeline-job-outcome-v1' || value.jobId !== jobId ||
+    !Number.isInteger(value.status) || value.status < 200 || value.status > 599 || !value.headers || typeof value.headers !== 'object' || Array.isArray(value.headers) ||
+    Buffer.byteLength(JSON.stringify(value.headers)) > 8192 || typeof value.bodyBase64 !== 'string' || value.bodyBase64.length > 5592408 ||
+    value.bodyBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value.bodyBase64)) throw invalid();
+  const allowed = ['content-type', 'content-disposition', 'cache-control', 'retry-after', 'x-skipped-images', 'x-timeline-skipped-images', 'x-timeline-skipped-covers'];
+  for (const [name, content] of Object.entries(value.headers)) if (!allowed.includes(name) || typeof content !== 'string' || content.length > 2048 || Array.from(content).some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) throw invalid();
+  const body = Buffer.from(value.bodyBase64, 'base64');
+  if (body.length > JSON_BYTES || body.toString('base64') !== value.bodyBase64 || [204, 205, 304].includes(value.status) && body.length) throw invalid();
+  try { return { status: value.status, headers: Object.fromEntries(new Headers({ ...value.headers, 'cache-control': 'no-store' })), body }; }
+  catch { throw invalid(); }
+}
+
+// Kept in parity with the browser job follower. Never classify native JSON
+// errors/apply receipts as retryable just because their HTTP status is 5xx.
+function transientJobRead(response, value) {
+  const { status, headers, body } = response;
+  if (![500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527].includes(status)) return false;
+  if (value && typeof value === 'object') {
+    const error = value.error && typeof value.error === 'object' ? value.error : value;
+    if (value.code !== undefined || error.code !== undefined || value.ok !== undefined || value.completed !== undefined) return false;
+    return value.cloudflare_error === true && value.status === status && value.error_code === status &&
+      typeof value.type === 'string' && /^https:\/\/developers\.cloudflare\.com\/support\/troubleshooting\/http-status-codes\/cloudflare-5xx-errors\//.test(value.type) ||
+      ['TimeoutError', 'LambdaTimeoutError'].includes(String(error.errorType)) && typeof error.errorMessage === 'string';
+  }
+  if (value !== null || /^application\/(?:json|problem\+json)(?:\s*;|$)/i.test(new Headers(headers).get('content-type') || '')) return false;
+  const text = body.toString().trim(), provider = /^(?:cloudflare|Netlify)$/i.test(new Headers(headers).get('server') || '') || new Headers(headers).has('cf-ray');
+  return provider && (!text || /^(?:bad gateway|service unavailable|gateway (?:time-?out|timeout)|internal server error)\s*$/i.test(text)) ||
+    /^(?:<!doctype\s+html\b|<html\b|<head\b|<title>)/i.test(text) &&
+    /<title>\s*(?:(?:500|502|503|504|52[0-7])\s*[:-]?\s*)?(?:bad gateway|service unavailable|gateway (?:time-?out|timeout)|internal server error)(?:\s*\|\s*[^<]+)?\s*<\/title>/i.test(text);
+}
+
 /** Follow jobs and owned chunk downloads without replacing an approved plan/key.
  * sendRawRoute retains the original token/binding and returns {status,headers,body:Buffer}.
- * HTTP errors are returned unchanged so raw smoke clients retain their own assertions. */
+ * Terminal native HTTP errors are returned unchanged for raw smoke assertions. */
 export async function followNativeResponse(initial, sendRawRoute, options = {}) {
-  let response = await descriptor(initial), jobId;
+  let response, jobId = options.jobId;
+  let recovery, readRetries = 0;
   const deadline = Date.now() + Math.min(options.timeoutMs ?? 15 * 60 * 1000, 15 * 60 * 1000);
   const check = () => { options.checkContext?.(); if (options.signal?.aborted) throw failure('Native response following was canceled.', 'native_follow_canceled', 409); };
+  const retain = error => Object.assign(error, { jobId, recoverable: true, details: { ...(error.details && typeof error.details === 'object' ? error.details : {}), ...recovery, uncertain: true } });
+  const pendingFailure = () => retain(failure('Job remains pending. Read the saved job or recover using the same saved plan and apply key.', 'native_job_pending', 504));
+  const retryDelay = error => {
+    check();
+    if (Date.now() >= deadline) throw pendingFailure();
+    if (readRetries >= 4) throw retain(error);
+    const delay = 250 * 2 ** readRetries++;
+    return options.pollIntervalMs ?? delay;
+  };
+  const poll = async initialDelay => {
+    let delay = initialDelay;
+    for (;;) {
+      check();
+      if (Date.now() >= deadline) throw pendingFailure();
+      await new Promise((resolve, reject) => {
+        const aborted = () => { clearTimeout(timer); options.signal?.removeEventListener('abort', aborted); reject(failure('Native response following was canceled.', 'native_follow_canceled', 409)); };
+        const timer = setTimeout(() => { options.signal?.removeEventListener('abort', aborted); resolve(); }, Math.max(0, Math.min(delay, deadline - Date.now())));
+        options.signal?.addEventListener('abort', aborted, { once: true });
+        if (options.signal?.aborted) aborted();
+      });
+      check();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw pendingFailure();
+      try {
+        const timeout = AbortSignal.timeout(Math.min(120000, remaining));
+        return await descriptor(await sendRawRoute(`/jobs/${jobId}`, { method: 'GET', headers: { Accept: JOB_RESULT_TYPE }, signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout }));
+      }
+      catch (error) {
+        check();
+        if (Date.now() >= deadline) throw pendingFailure();
+        if (!jobReadTransportFailure(error)) throw retain(error);
+        const transport = typeof error?.code === 'string' && error.code.startsWith('native_') ? error : failure('The job response connection failed before its outcome could be read.', 'native_transport_failed', 503);
+        transport.transportFailure = true;
+        delay = retryDelay(transport);
+      }
+    }
+  };
+  if (initial === undefined) {
+    if (!isGeneratedId(jobId)) throw failure('A saved job ID is required before following a job read.', 'native_job_invalid');
+    response = await poll(0);
+  } else response = await descriptor(initial);
   for (;;) {
     check();
+    const enveloped = new Headers(response.headers).get('content-type')?.split(';')[0].trim().toLowerCase() === JOB_RESULT_TYPE;
+    if (enveloped) {
+      try { response = await unwrapNativeJobResult(response, jobId); } catch (error) { check(); throw retain(error); }
+      check();
+    }
     const value = valueOf(response.body), job = value?.job;
-    if (response.status === 202 && value?.pending === true) {
-      if (!job || !isGeneratedId(job.id) || jobId !== undefined && job.id !== jobId) throw failure('Pending job response is invalid.', 'native_job_invalid');
-      jobId = job.id; options.onJob?.(jobId);
-      if (Date.now() >= deadline) {
-        const error = failure('Job remains pending. Recover it using the same saved plan and apply key.', 'native_job_pending', 504, value);
-        Object.assign(error, { jobId, recoverable: true }); throw error;
+    if (jobId && !enveloped && response.status === 200 && (/^(?:text\/html|text\/plain)(?:\s*;|$)/i.test(new Headers(response.headers).get('content-type') || '') || value === null && /^application\/(?:json|problem\+json)(?:\s*;|$)/i.test(new Headers(response.headers).get('content-type') || '') || value?.cloudflare_error === true || value?.protocol !== undefined || value?.bodyBase64 !== undefined)) throw retain(failure('The gateway returned an invalid saved job result.', 'native_job_result_invalid'));
+    if (jobId && !enveloped && transientJobRead(response, value)) {
+      const error = failure('The job could not be read from the gateway. Its publication outcome is still unconfirmed.', 'native_job_read_unavailable', response.status);
+      error.transportFailure = true;
+      response = await poll(retryDelay(error)); continue;
+    }
+    if (response.status === 202) {
+      if (value?.pending !== true || !job || !isGeneratedId(job.id) || jobId !== undefined && job.id !== jobId) throw failure('Pending job response is invalid.', 'native_job_invalid');
+      const next = value.recovery;
+      if (next?.requiresStoppedConfirmation === true && isGeneratedId(next.operationId) && isGeneratedId(next.stoppedRequestId)) {
+        if (recovery && (recovery.operationId !== next.operationId || recovery.stoppedRequestId !== next.stoppedRequestId)) throw failure('Pending job recovery reference changed.', 'native_job_invalid');
+        recovery = { operationId: next.operationId, stoppedRequestId: next.stoppedRequestId };
       }
+      jobId = job.id; options.onJob?.(jobId);
+      if (options.followPending === false) return { ...response, bytes: response.body, value };
+      if (Date.now() >= deadline) throw pendingFailure();
       const retryAfter = Number(new Headers(response.headers).get('retry-after') || 1);
       const delay = options.pollIntervalMs ?? Math.min(5000, Math.max(250, Number.isFinite(retryAfter) ? retryAfter * 1000 : 1000));
-      await new Promise(resolve => setTimeout(resolve, Math.max(0, delay))); check();
-      try { response = await descriptor(await sendRawRoute(`/jobs/${jobId}`, { method: 'GET' })); }
-      catch (error) { Object.assign(error, { jobId, recoverable: true }); throw error; }
+      response = await poll(delay);
       continue;
     }
     if (jobId) options.onJobComplete?.(jobId);
@@ -106,30 +204,32 @@ export function createClient(config) {
   if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash || !base.pathname.endsWith('/api/v1')) throw new Error('Configure an HTTPS /api/v1 base URL.');
   const ca = config.caFile ? fs.readFileSync(config.caFile) : undefined;
   const headers = Object.freeze({'X-Timeline-Repository':config.repository,'X-Timeline-Authority':config.authority,'X-Timeline-Project':config.project});
-  const rawRequest = (route,{method='GET',body,token,backendAuth,contentType,idempotencyKey}={}) => new Promise((resolve,reject)=> {
+  const rawRequest = (route,{method='GET',body,token,backendAuth,contentType,idempotencyKey,signal}={}) => new Promise((resolve,reject)=> {
     if (typeof route !== 'string' || !/^\/[A-Za-z0-9/_-]+(?:\?[^#\r\n]*)?$/.test(route) || route.includes('..')) return reject(failure('Invalid API route.', 'invalid_native_path', 400));
     const target = new URL(base.href + route);
     if (target.origin !== base.origin || !target.pathname.startsWith(base.pathname + '/') || target.username || target.password || target.hash) return reject(failure('Invalid API route.', 'invalid_native_path', 400));
     const payload = body === undefined ? undefined : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
     if (payload?.length > JSON_BYTES) return reject(failure('API request exceeds the buffered wire limit.', 'native_payload_limit', 413));
     const auth = token ? {'Authorization':'Bearer '+token} : {};
-    const req=https.request(target,{method,ca,headers:{...headers,...auth,...(backendAuth?{'X-Timeline-Backend-Auth':backendAuth}:{}),...(payload?{'Content-Type':contentType||'application/json','Content-Length':payload.length}:{}),...(idempotencyKey?{'Idempotency-Key':idempotencyKey}:{})}},res=> {
+    const jobRead = method === 'GET' && /^\/jobs\/[0-9a-f-]{36}$/i.test(route);
+    const req=https.request(target,{method,ca,signal,headers:{...headers,...auth,...(jobRead?{Accept:JOB_RESULT_TYPE}:{}),...(backendAuth?{'X-Timeline-Backend-Auth':backendAuth}:{}),...(payload?{'Content-Type':contentType||'application/json','Content-Length':payload.length}:{}),...(idempotencyKey?{'Idempotency-Key':idempotencyKey}:{})}},res=> {
       const chunks=[];let size=0;
-      res.on('data',chunk=>{size+=chunk.length;if(size>JSON_BYTES)req.destroy(failure('API response exceeds the buffered wire limit.', 'native_response_limit'));else chunks.push(chunk);});
+      res.on('data',chunk=>{size+=chunk.length;if(size>(jobRead?MAX_JOB_ENVELOPE:JSON_BYTES))req.destroy(failure('API response exceeds the buffered wire limit.', 'native_response_limit'));else chunks.push(chunk);});
       res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks)}));
       res.on('error',()=>reject(failure('HTTPS API response transport failed.', 'native_transport_failed', 503)));
     });
     req.setTimeout(120000,()=>req.destroy(failure('API request timed out; recover an apply with the saved plan/key.', 'native_transport_timeout', 504)));
     const deadline = setTimeout(() => req.destroy(failure('API request timed out; recover an apply with the saved plan/key.', 'native_transport_timeout', 504)), 120000);
     req.once('close', () => clearTimeout(deadline));
-    req.on('error',error=>reject(error.code?.startsWith('native_')?error:failure('HTTPS API transport failed.', 'native_transport_failed', 503)));req.end(payload);
+    req.on('error',error=>reject(typeof error.code==='string'&&error.code.startsWith('native_')?error:failure('HTTPS API transport failed.', 'native_transport_failed', 503)));req.end(payload);
   });
   const request = async (route, options = {}) => {
     // Capture this request's original credential/binding for every poll and chunk.
     const auth = { token: options.token, backendAuth: options.backendAuth };
     const send = (nextRoute, nextOptions = {}) => rawRequest(nextRoute, { ...nextOptions, ...auth });
     const staged = await stageInput(route, options, send);
-    const response = await followNativeResponse(await rawRequest(route, staged), send, { timeoutMs: options.jobTimeoutMs, pollIntervalMs: options.pollIntervalMs, checkContext: options.checkContext, signal: options.signal });
+    const jobId = (options.method || 'GET').toUpperCase() === 'GET' ? route.match(/^\/jobs\/([0-9a-f-]{36})$/i)?.[1] : undefined;
+    const response = await followNativeResponse(jobId ? undefined : await rawRequest(route, staged), send, { timeoutMs: options.jobTimeoutMs, pollIntervalMs: options.pollIntervalMs, checkContext: options.checkContext, signal: options.signal, jobId });
     const value = requireSuccess(response);
     return options.binary ? response.body : value;
   };
@@ -170,9 +270,9 @@ async function main() {
     result=await client.request('/plans/'+generatedId(flags.plan,'--plan')+'/apply',{method:'POST',token,body:{},idempotencyKey:flags.key});
   }
   else if(command==='job') {
-    const response=await client.rawRequest('/jobs/'+generatedId(flags.id,'--id'),{token});
+    const id=generatedId(flags.id,'--id'),response=await followNativeResponse(undefined,(route,options)=>client.rawRequest(route,{...options,token}),{jobId:id,followPending:false});
     const body=Buffer.from(response.body ?? response.bytes ?? []);
-    if(response.headers['content-type']?.includes('application/json'))result={status:response.status,...JSON.parse(body.toString())};
+    if(response.headers['content-type']?.includes('application/json'))result={...JSON.parse(body.toString()),status:response.status};
     else result={status:response.status,contentType:response.headers['content-type'],bytes:body.length};
     if(response.status>=400)process.exitCode=1;
   }
