@@ -291,7 +291,9 @@ export class ImageAssets {
       // An acknowledged name collision means another caller created this
       // fixed-name root. Never retry a timeout, patch the winner's selection,
       // or infer a collision from an arbitrary status or native message.
-      if ([401, 403].includes(error.status) || ['repository_timeout', 'repository_transport', 'repository_limit', 'backend_contract'].includes(error.code)
+      // SenseNet can return 403 for this exact duplicate exception. It permits
+      // only a same-caller readback, not a bypass of the current write rights.
+      if (error.status === 401 || (error.status === 403 && rejection?.status !== 403) || ['repository_timeout', 'repository_transport', 'repository_limit', 'backend_contract'].includes(error.code)
         || rejection?.method !== 'POST' || !['ContentNameAlreadyExistsException', 'NodeAlreadyExistsException'].includes(rejection.error)) throw error;
     }
     this.invalidate(owner.Id);
