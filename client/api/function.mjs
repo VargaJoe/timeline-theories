@@ -6,7 +6,7 @@ import { Coordinator } from './coordinator.mjs';
 import { MutationJournal } from './journal.mjs';
 import { loadConfig } from './config.mjs';
 import { authenticate, issueGrant, SCOPES } from './auth.mjs';
-import { preview, apply, requireScope, receiptTargets, publicPlan } from './plans.mjs';
+import { preview, apply, requireScope, receiptTargets } from './plans.mjs';
 import { DomainError, assertId, assertObject, TYPES, FIELDS } from '../domain/content.mjs';
 import { createProviderService } from './providers.mjs';
 import { decodeArchive, encodeArchive } from './exchange.mjs';
@@ -23,7 +23,7 @@ import { observeHeldImage, recoverImage } from './image-recovery.mjs';
 import { imageJobAction } from './image-jobs.mjs';
 import { discoverPendingImageDrafts } from './image-recovery-discovery.mjs';
 
-const routes = ['capabilities','openapi.json','schemas/{type}','lookup','snapshots','content/{id}','content/{id}/cover','content/{id}/image-presentation','content/{id}/image-presentation/editor','content/{id}/image-sets','images/capabilities','images/preview-sources','images/recovery','images/recovery/pending','images/drafts','images/drafts/{setId}/variants/{name}','images/drafts/{setId}/seal','images/drafts/{setId}/delete','images/{ownerId}/{generationId}/{name}','timelines','media','books','entries','plans','plans/{id}','plans/{id}/apply','recovery','providers/books/search','providers/books/details','providers/media/lookup','providers/trakt/list','exchange/{timelineId}/export','exchange/{timelineId}/preview','grants','grants/{id}/revoke','jobs/{id}','jobs/{id}/cancel','uploads','uploads/{id}/chunks/{index}','uploads/{id}/complete','downloads/{id}/chunks/{index}'];
+const routes = ['capabilities','openapi.json','schemas/{type}','lookup','snapshots','content/{id}','content/{id}/cover','content/{id}/image-presentation','content/{id}/image-presentation/editor','content/{id}/image-sets','images/capabilities','images/preview-sources','images/recovery','images/recovery/pending','images/drafts','images/drafts/{setId}/variants/{name}','images/drafts/{setId}/seal','images/drafts/{setId}/delete','images/{ownerId}/{generationId}/{name}','timelines','media','books','entries','plans','plans/{id}/apply','recovery','providers/books/search','providers/books/details','providers/media/lookup','providers/trakt/list','exchange/{timelineId}/export','exchange/{timelineId}/preview','grants','grants/{id}/revoke','jobs/{id}','jobs/{id}/cancel','uploads','uploads/{id}/chunks/{index}','uploads/{id}/complete','downloads/{id}/chunks/{index}'];
 const longRoute = (method, route) => method === 'POST' && (imageJobAction(route) || route === 'plans' || /^plans\/[0-9a-f-]{36}\/apply$/.test(route) || route.startsWith('providers/') || /^exchange\/\d+\/preview$/.test(route)) || method === 'GET' && /^exchange\/\d+\/export$/.test(route);
 const descriptor = (status, value, readTargets = []) => ({ status, headers: {'Content-Type':'application/json; charset=utf-8'}, body: Buffer.from(JSON.stringify(value)), readTargets });
 function failure(error, requestId) {
@@ -98,6 +98,8 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       if (held.owner?.planId !== plan.id) throw new DomainError('coordinator_owner_conflict','The stopped invocation belongs to another plan.',409);
       await context.check(); await coordinator.releaseAbandoned(input.stoppedRequestId,context.identity.Id);
     }
+    // Prepared rows retain the actual parent/name footprint. Reconstructing it
+    // without before-state would unnecessarily fence unrelated named writes.
     const journal=new MutationJournal(store,plan.principal,context.repo),recoveryScopes=[];
     for(const step of plan.steps){const row=await journal.row(step.payload);if(row)recoveryScopes.push(pendingMutationScope(row));}
     return coordinator.run(async()=>{
@@ -206,13 +208,6 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       });
     }
     if (route==='plans' && method==='POST') { const input=await bodyJson(request); const plan=await preview(context,{...input,commands:await transfers.hydrateCommands(context,input.commands)},store); return descriptor(200,plan,plan.targets); }
-    const readPlan=route.match(/^plans\/([0-9a-f-]{36})$/);
-    if(readPlan&&method==='GET'){
-      requireScope(context,'content:read');
-      const plan=await store.plan(readPlan[1],context.principal);
-      await context.repo.assert(plan.targets.map(target=>({target,action:'read'})));await context.check();
-      return descriptor(200,publicPlan(plan),plan.targets);
-    }
     const applyRoute=route.match(/^plans\/([0-9a-f-]{36})\/apply$/);
     if (applyRoute && method==='POST') {
       if (Object.keys(await bodyJson(request)).length) throw new DomainError('invalid_input','Apply accepts only the saved plan and Idempotency-Key.');
@@ -234,14 +229,7 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       return descriptor(200,{data:{type,fields,binaryCover:['Timeline','MediaItem','BookMediaItem'].includes(type),policy:'Only supported writable fields may appear in a plan.'}});
     }
     const content=route.match(/^content\/(\d+)$/),cover=route.match(/^content\/(\d+)\/cover$/);
-    if (content && method==='GET') {
-      requireScope(context,'content:read');
-      const purpose=url.searchParams.get('purpose');
-      if([...url.searchParams.keys()].some(key=>key!=='purpose')||purpose!==null&&purpose!=='rename')throw new DomainError('invalid_query','Unsupported content read purpose.');
-      const data=purpose==='rename'?await context.repo.readRenameTarget(assertId(Number(content[1]))):await context.repo.read(assertId(Number(content[1])));
-      if(purpose==='rename')requireScope(context,data.Type==='Timeline'?'timelines:write':data.Type==='TimelineEntry'?'entries:write':'media:write');
-      return descriptor(200,{data},[data.Id]);
-    }
+    if (content && method==='GET') { requireScope(context,'content:read'); const data=await context.repo.read(assertId(Number(content[1])));return descriptor(200,{data},[data.Id]); }
     if (cover && method==='GET') { requireScope(context,'content:read');const media=await context.repo.imageSourceSnapshot(assertId(Number(cover[1]))),binary=await readCover(context,media);if(!binary)throw new DomainError('cover_unavailable','Binary cover is unavailable.',404);return {status:200,headers:{'Content-Type':binary.contentType},body:binary.data,readTargets:[media.Id]}; }
     if (route==='lookup' && method==='POST') { requireScope(context,'content:read');const input=await bodyJson(request);if(Object.keys(input).some(k=>!['target','parent'].includes(k)))throw new DomainError('invalid_input','Lookup accepts target and optional parent.');const data=await context.repo.read(input.target,{parent:input.parent===true});return descriptor(200,{data},[data.Id]); }
     if (route==='snapshots' && method==='POST') { requireScope(context,'content:read');const input=await bodyJson(request);if(!Array.isArray(input.ids)||input.ids.length>100||Object.keys(input).some(k=>k!=='ids'))throw new DomainError('invalid_input','Snapshot batch accepts at most 100 content IDs.');const ids=input.ids.map(id=>assertId(id)),data=await context.repo.readMany(ids);return descriptor(200,{data},data.map(row=>row.Id)); }

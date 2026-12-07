@@ -36,7 +36,7 @@ export function safeName(value) {
 }
 // Legacy names remain readable through safeName. New writes must not retain
 // whitespace (including .NET's NEL, which JavaScript's \s does not include).
-export function writeName(value) {
+function writeName(value) {
   safeName(value);
   if (/[\s\u0085]/u.test(value)) throw new DomainError('invalid_name', 'Written Name must not contain whitespace.');
   return value;

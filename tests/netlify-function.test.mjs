@@ -8,13 +8,13 @@ import forge from '../client/node_modules/node-forge/lib/index.js';
 import { startBlobFixture } from './helpers/netlify-blobs-fixture.mjs';
 import { createFunctionApp, invocationTimeoutMs, handleRequest as handleFunctionRequest } from '../client/api/function.mjs';
 import { FIELDS } from '../client/domain/content.mjs';
-import { hash } from '../client/api/store.mjs';
+import { hash, pendingMutationScope } from '../client/api/store.mjs';
 import { loadConfig } from '../client/api/config.mjs';
 import { invokeBackground } from '../client/api/jobs.mjs';
 import { imageProtocolFixture } from './helpers/image-assets-protocol-fixture.mjs';
 import { StockRepository } from '../client/api/stock-repository.mjs';
 import { MutationJournal } from '../client/api/journal.mjs';
-import { currentMutationScope } from '../client/api/mutation-scopes.mjs';
+import { currentMutationScope, scopesConflict } from '../client/api/mutation-scopes.mjs';
 import { imageOperationId } from '../client/api/image-assets.mjs';
 import rasterFixture from '../scripts/helpers/image-variant-fixture.cjs';
 
@@ -37,7 +37,7 @@ after(async () => { await fixture?.close(); });
 async function setup(t, extra = {}) {
   const projectRoot = '/Root/Content/FunctionFixture-' + randomUUID();
   const state = { requests: [], patches: 0, allowSave: true, allowRead: true, allowRootRead: true, schemaAvailable: true, onSave: null, onRead: null, deniedIds: new Set(), interruptNextReadback: false };
-  const content = { Id: 10, NodeGuidText: randomUUID(), ParentId: 2, Name: 'media', DisplayName: 'Fixture media', Path: projectRoot + '/MediaLibrary/media', Type: 'MediaItem', Title: 'Before', CreationDate: '2026-10-01T00:00:00Z', CreatedById: 42, ModificationDate: '2026-10-01T00:00:00Z', ModifiedById: 42, Version: 'V1.0', VersionId: 1 };
+  const content = { Id: 10, ParentId: 2, Name: 'media', DisplayName: 'Fixture media', Path: projectRoot + '/MediaLibrary/media', Type: 'MediaItem', Title: 'Before', CreationDate: '2026-10-01T00:00:00Z', CreatedById: 42, ModificationDate: '2026-10-01T00:00:00Z', ModifiedById: 42, Version: 'V1.0', VersionId: 1 };
   const contents = new Map([[content.Id, content]]);
   const send = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ d: value })); };
   const imageFixture = imageProtocolFixture(projectRoot, contents, send, state); state.images = imageFixture.state;
@@ -378,15 +378,6 @@ test('grant routes await durable issuance and self/owner revoke ownership and id
   assert.equal(badBody.status, 400); assert.equal((await badBody.json()).error.code, 'invalid_json');
 });
 
-test('owned saved previews are readable only by their principal with current target Open',async t=>{
-  const {app,request,preview,state}=await setup(t),plan=await preview();
-  const read=await app.handleRequest(request('plans/'+plan.id));
-  assert.equal(read.status,200);assert.deepEqual(await read.json(),plan);assert.equal(state.patches,0);
-  assert.equal((await app.handleRequest(request('plans/'+plan.id,{token:'different-user'}))).status,404);
-  state.allowRead=false;
-  assert.equal((await app.handleRequest(request('plans/'+plan.id))).status,403);
-});
-
 test('background preview uses durable ownership and awaits saved plans without mutation', async t => {
   const { app, request, preview, state } = await setup(t);
   const plan = await preview();
@@ -487,22 +478,17 @@ test('explicit same-plan/key retry reconciles a lost HTTPS readback without repe
   assert.equal((await app.store.reserve(stored.principal, key, stored)).ok, true);
 });
 
-test('uncertain rename recovery uses its saved footprint while an unrelated identity keeps its writer', async t => {
+test('uncertain update recovery uses its saved parent/name footprint while an unrelated identity keeps its writer', async t => {
   const f = await setup(t), principal = 'session:42:' + hash('owner-user');
-  // Inventory and sibling-collision discovery are controlled here. Authentication,
-  // current caller reads, routing, durable intent and coordinator CAS are real
-  // fixture boundaries; no native rename is sent by this recovery test.
-  const descendants = StockRepository.prototype.renameDescendants;
-  StockRepository.prototype.renameDescendants = async () => [];
+  // Exercise an existing Name field update, using real controlled HTTPS reads,
+  // function routing, durable intents and coordinator CAS. Recovery sends no
+  // native write and must not broaden its saved namespace footprint.
   let independent;
   try {
-    f.content.NodeGuid = randomUUID();
     const repo = new StockRepository(f.config, { mode: 'Bearer', value: 'owner-user' });
-    repo.assertNameAvailable = async () => {};
-    const snapshot = await repo.readRenameTarget(f.content.Id), parent = await repo.renameParent(snapshot);
-    const payload = { operationId: randomUUID(), action: 'rename', type: snapshot.Type, targetId: snapshot.Id,
-      expectedRevision: snapshot.revision, parentId: parent.Id, parentRevision: parent.revision,
-      path: snapshot.Path, name: 'renamed-media', descendants: [] };
+    const snapshot = await repo.read(f.content.Id), parentPath = snapshot.Path.slice(0, snapshot.Path.lastIndexOf('/'));
+    const payload = { operationId: randomUUID(), action: 'update', type: snapshot.Type, targetId: snapshot.Id,
+      expectedRevision: snapshot.revision, fields: { Name: 'updated-media' } };
     payload.requestHash = hash(payload);
     const journal = new MutationJournal(f.app.store, principal, repo), before = await journal.before(payload);
     await f.app.store.prepareMutation(principal, payload, before);
@@ -512,13 +498,14 @@ test('uncertain rename recovery uses its saved footprint while an unrelated iden
     await f.app.store.savePlan(plan);
     // Model a native Name-only save whose acknowledgement never reached the
     // original invocation. The old immutable before-state remains untouched.
-    Object.assign(f.content, { Name: payload.name, Path: parent.Path + '/' + payload.name,
+    Object.assign(f.content, { Name: payload.fields.Name, Path: parentPath + '/' + payload.fields.Name,
       Version: 'V2.0', VersionId: 2, ModificationDate: '2026-12-07T01:00:00Z' });
-    const sibling = { ...f.content, Id: 14, NodeGuid: randomUUID(), Name: 'independent',
-      Path: parent.Path + '/independent' };
+    const sibling = { ...f.content, Id: 14, Name: 'independent', Path: parentPath + '/independent' };
     f.contents.set(sibling.Id, sibling);
     const siblingScope = currentMutationScope({ action: 'update', type: sibling.Type, targetId: sibling.Id,
-      fields: { Title: 'Independent edit' } }, { snapshot: await repo.read(sibling.Id) });
+      fields: { Name: 'independent-updated' } }, { snapshot: await repo.read(sibling.Id) });
+    assert.equal(scopesConflict(currentMutationScope(payload, {}, { legacy: true }), siblingScope), true, 'Missing before-state broadens the historical namespace lock.');
+    assert.equal(scopesConflict(pendingMutationScope(await journal.row(payload)), siblingScope), false, 'The saved row proves independent names and targets.');
     independent = await f.app.coordinator.acquire({ requestId: randomUUID(), identity: 99,
       principal: 'session:99:' + hash('other-user'), scope: siblingScope });
     const originalHeld = (await f.app.coordinator.record()).data.owners[independent.requestId];
@@ -529,8 +516,8 @@ test('uncertain rename recovery uses its saved footprint while an unrelated iden
       const result = await response.json();
       assert.equal(result.repositoryWrites, 0); assert.equal(result.pending, false);
       assert.equal(result.operations.length, 1); assert.equal(result.operations[0].operationId, payload.operationId);
-      assert.equal(result.operations[0].confirmed, true); assert.equal(result.operations[0].result.renamed, true);
-      assert.equal(result.operations[0].result.path, f.content.Path);
+      assert.equal(result.operations[0].confirmed, true); assert.equal(result.operations[0].result.reconciled, true);
+      assert.equal(result.operations[0].result.id, f.content.Id);
       await f.app.coordinator.assertHeld(independent);
       assert.deepEqual((await f.app.coordinator.record()).data.owners[independent.requestId], originalHeld);
       assert.equal((await f.app.store.pendingMutations()).length, 0);
@@ -538,7 +525,6 @@ test('uncertain rename recovery uses its saved footprint while an unrelated iden
     assert.equal(f.state.requests.slice(beforeRequests).every(request => request.method === 'GET'), true);
     assert.equal(f.state.patches, 0); assert.equal(f.invocations.length, 0);
   } finally {
-    StockRepository.prototype.renameDescendants = descendants;
     if (independent) await f.app.coordinator.releaseOwned(independent);
   }
 });

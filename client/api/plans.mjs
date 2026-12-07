@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { DomainError, assertObject, assertId, TYPES, writeName, validateFields, fieldDiff, metadataDiff } from '../domain/content.mjs';
+import { DomainError, assertObject, assertId, TYPES, validateFields, fieldDiff, metadataDiff } from '../domain/content.mjs';
 import { hash } from './store.mjs';
 
 const scopes = { Timeline: 'timelines:write', MediaItem: 'media:write', BookMediaItem: 'media:write', TimelineEntry: 'entries:write' };
@@ -40,7 +40,7 @@ export async function preview(context, input, store) {
   const commands = input.commands;
   if (!Array.isArray(commands) || !commands.length || commands.length > 5000) throw new DomainError('invalid_commands', 'Supply 1..5000 application commands.');
   const repo = context.repo, steps = [], targets = [], diffs = [], effects = [], allOperations = [];
-  const mutableIds = new Set(), reservedNames = new Set(), touchedPaths = [], renamePaths = [];
+  const mutableIds = new Set(), reservedNames = new Set();
   const addStep = (payload, operations, preconditions, destination) => {
     if (destination) {
       const name=destination.toLowerCase();
@@ -58,8 +58,8 @@ export async function preview(context, input, store) {
   };
   for (const [index, command] of commands.entries()) {
     assertObject(command);
-    if (!['create','update','rename','delete','order','metadata','cover','cover-presentation'].includes(command.action)) throw new DomainError('invalid_operation', 'Unsupported application command.');
-    const keys = { create: ['action','type','parentId','fields'], update: ['action','targetId','expectedRevision','fields'], rename: ['action','targetId','expectedRevision','name'], delete: ['action','targetId','expectedRevision'], order: ['action','timelineId','entries'], metadata: ['action','targetId','expectedRevision','proposal','overwrite','cover'], cover: ['action','targetId','expectedRevision','bytesBase64','mimeType','fileName'], 'cover-presentation': ['action','targetId','expectedRevision','setId'] }[command.action];
+    if (!['create','update','delete','order','metadata','cover','cover-presentation'].includes(command.action)) throw new DomainError('invalid_operation', 'Unsupported application command.');
+    const keys = { create: ['action','type','parentId','fields'], update: ['action','targetId','expectedRevision','fields'], delete: ['action','targetId','expectedRevision'], order: ['action','timelineId','entries'], metadata: ['action','targetId','expectedRevision','proposal','overwrite','cover'], cover: ['action','targetId','expectedRevision','bytesBase64','mimeType','fileName'], 'cover-presentation': ['action','targetId','expectedRevision','setId'] }[command.action];
     if (Object.keys(command).some(k => !keys.includes(k))) throw new DomainError('invalid_input', 'Unknown command property.');
     const operationId = randomUUID();
     if (command.action === 'create') {
@@ -71,7 +71,6 @@ export async function preview(context, input, store) {
       const fields = validateFields(command.type, { ...command.fields, Name: command.fields.Name || 'm1-' + operationId }, { create: true });
       await repo.writableFields(command.type,fields,true);
       await repo.assertNameAvailable(parent.Path+'/'+fields.Name);
-      touchedPaths.push({ index, path: parent.Path + '/' + fields.Name });
       const ops = [{ target: parent.Id, action: 'create', type: command.type }];
       if (command.type === 'TimelineEntry') { await repo.read(assertId(fields.MediaItem), { expectedType: 'MediaItem' }); ops.push({ target: fields.MediaItem, action: 'read' }); }
       addStep({ operationId, action: 'create', type: command.type, parentId: parent.Id, expectedRevision: revision(parent), fields }, ops, [{ id: parent.Id, revision: revision(parent), parent: true }], parent.Path+'/'+fields.Name);
@@ -80,7 +79,6 @@ export async function preview(context, input, store) {
     if (command.action === 'order') {
       requireScope(context, 'entries:write');
       const timeline = await repo.read(assertId(command.timelineId), { expectedType: 'Timeline' });
-      touchedPaths.push({ index, path: timeline.Path });
       if (!Array.isArray(command.entries) || !command.entries.length || command.entries.length > 5000) throw new DomainError('invalid_order', 'Supply the complete ordered occurrence list.');
       const current = await repo.children(timeline.Id,'order');
       const ids = command.entries.map(e => { assertObject(e); if (Object.keys(e).some(k => !['id','revision'].includes(k))) throw new DomainError('invalid_order', 'Each order member contains id and revision.'); return assertId(e.id); });
@@ -96,22 +94,7 @@ export async function preview(context, input, store) {
       addStep({ operationId, action: 'order', type: 'Timeline', targetId: timeline.Id, expectedRevision: revision(timeline), entries }, ops, current.map(e => ({ id: e.Id, revision: revision(e) })));
       continue;
     }
-    if (command.action === 'rename') {
-      const name = writeName(command.name), before = await repo.readRenameTarget(assertId(command.targetId));
-      requireScope(context, before.Type === 'Folder' ? 'media:write' : scopes[before.Type]);
-      if (command.expectedRevision !== revision(before)) throw new DomainError('revision_conflict', 'Target changed; reload and preview again.', 409);
-      if (name === before.Name) throw new DomainError('empty_change', 'This Name is already selected.');
-      const parent = await repo.renameParent(before), destination = parent.Path + '/' + name;
-      await repo.writableName(before.Type, name); await repo.assertNameAvailable(destination, before.Id);
-      const descendants = await repo.renameDescendants(before);
-      addStep({ operationId, action: 'rename', type: before.Type, targetId: before.Id, expectedRevision: revision(before), parentId: parent.Id, parentRevision: revision(parent), path: before.Path, name, descendants },
-        [{ target: before.Id, action: 'update' }], [{ id: before.Id, revision: revision(before), rename: true }, { id: parent.Id, revision: revision(parent), parent: true }], destination);
-      targets.push(before.Id); touchedPaths.push({ index, path: before.Path }); renamePaths.push({ index, path: before.Path });
-      diffs.push({ command: index, action: 'rename', targetId: before.Id, revision: revision(before), fields: fieldDiff(before, { Name: name, Path: destination }) });
-      continue;
-    }
     const before = await repo.read(assertId(command.targetId));
-    touchedPaths.push({ index, path: before.Path });
     await repo.assertWritableTarget(before);
     requireScope(context, scopes[before.Type]);
     if (command.expectedRevision !== revision(before)) throw new DomainError('revision_conflict', 'Target changed; reload and preview again.', 409);
@@ -170,9 +153,6 @@ export async function preview(context, input, store) {
     }
     addStep(payload, ops, guards, destination);
   }
-  // An ancestor rename changes the paths/revisions approved for descendants.
-  // Keep depth batches explicit rather than weakening a later precondition.
-  if (renamePaths.some(rename => touchedPaths.some(other => other.index !== rename.index && (other.path.startsWith(rename.path + '/') || rename.path.startsWith(other.path + '/'))))) throw new DomainError('intra_plan_conflict', 'An ancestor rename and descendant command require separate reviewed plans.', 409);
   await context.check(); await repo.assert(allOperations); await context.check();
   const plan = { id: randomUUID(), principal: context.principal, requestHash: hash(input), expires: Date.now() + 15 * 60 * 1000, steps, targets: [...new Set(targets)], diff: diffs, effects };
   await store.savePlan(plan);
@@ -187,7 +167,7 @@ export function decodeCover(input) {
   if (!matches || input.fileName !== undefined && (typeof input.fileName!=='string'||!input.fileName.trim()||input.fileName.length>100||/[\\/"\r\n\x00]/.test(input.fileName))) throw new DomainError('invalid_cover', 'Cover signature or file name is invalid.');
   return bytes;
 }
-export function publicPlan(plan) {
+function publicPlan(plan) {
   return { id: plan.id, requestHash: plan.requestHash, expiresAt: new Date(plan.expires).toISOString(), targets: plan.targets, diff: plan.diff, effects: plan.effects, counts: { commands: plan.steps.length, targets: plan.targets.length, changedFields: plan.diff.reduce((n,d) => n + d.fields.length, 0) }, repositoryWrites: 0 };
 }
 export async function apply(context, id, key, store) {
@@ -209,8 +189,7 @@ export async function apply(context, id, key, store) {
     if(receipts.has(index))continue;
     await context.repo.assert(step.operations);
     if(step.payload.action==='delete')await context.repo.read(receiptFolder(context.repo,step.payload.type),{parent:true});
-    if(step.payload.action==='rename')await context.repo.preflightRename(step.payload);
-    else if(step.payload.targetId&&step.payload.action!=='order')await context.repo.assertWritableTarget(await context.repo.read(step.payload.targetId));
+    if(step.payload.targetId&&step.payload.action!=='order')await context.repo.assertWritableTarget(await context.repo.read(step.payload.targetId));
     if(step.payload.action==='create') {
       const parent=await context.repo.read(step.payload.parentId,{parent:true});
       await context.repo.writableFields(step.payload.type,step.payload.fields,true);
@@ -239,7 +218,7 @@ export async function apply(context, id, key, store) {
       if(members.length!==planned.length||members.some(e=>!planned.includes(e.Id)))throw new DomainError('membership_conflict','Timeline membership changed since preview; no writes applied.',409);
     }
     for (const guard of step.preconditions) {
-      const current = guard.rename ? await context.repo.readRenameTarget(guard.id) : await context.repo.read(guard.id, { parent: guard.parent });
+      const current = await context.repo.read(guard.id, { parent: guard.parent });
       if (revision(current) !== guard.revision) throw new DomainError('revision_conflict', 'A target changed since preview; no writes applied.', 409, { targetId: guard.id });
     }
   }

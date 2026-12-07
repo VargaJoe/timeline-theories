@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { migrationManifest, validateManifest, verifyMigration, seoCandidates } from '../scripts/lib/content-name-migration.mjs';
-import { executeMigration } from '../scripts/migrate-content-names.mjs';
-import { hash } from '../client/api/store.mjs';
+import { migrationManifest, validateManifest, verifyMigration, seoCandidates, digest } from '../scripts/lib/content-name-migration.mjs';
+import { prepareNativeMigration, applyNativeMigration, cmsMigrationScope } from '../scripts/lib/native-cms-name-migration.mjs';
+import { scopesConflict } from '../client/api/mutation-scopes.mjs';
+import { readNativeCredential, runMigrationCli } from '../scripts/migrate-content-names.mjs';
+import { spawnSync } from 'node:child_process';
 
 const binding = { baseUrl: 'https://app.test/api/v1', repository: 'https://repo.test', authority: 'https://auth.test', project: '/Root/Content/project' };
 const row = (Id, ParentId, Name, parent, Type = 'Folder') => ({ Id, ParentId, Name, Path: parent + '/' + Name, Type, ModificationDate: '2026-01-01T00:00:00Z' });
@@ -35,110 +37,172 @@ test('migration fails closed for collisions, incomplete trees, system targets an
   const plan = migrationManifest(inventory(), binding); plan.changes[0].newName = 'injected';
   assert.throws(() => validateManifest(plan), /hash/);
 });
-test('lost apply response stops migration; resume retains exact plan and key without a new preview', async t => {
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'timeline-rename-')); t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
-  const source = inventory(); source.rows = source.rows.filter(row => [1, 6, 7].includes(row.Id)); source.total = 3;
-  const manifest = migrationManifest(source, binding), before = { ...source.rows[2], revision: 'sha256:before', DisplayName: 'Keep my title' }, after = { ...before, Name: 'old-timeline', Path: binding.project + '/Timelines/old-timeline', revision: 'sha256:after' };
-  let previews = 0, applied = false, first = true, savedPreview; const keys = [];
-  const planId='12345678-1234-4234-8234-123456789abc';
-  const outcome = { ok: true, planId, completed: [{ index: 0, operationId: '32345678-1234-4234-8234-123456789abc', result: { id: 7, name: after.Name, path: after.Path, renamed: true, revision: after.revision } }] };
-  const client = { verify: async () => ({ ...binding }), request: async (route, options) => {
-    if(route.startsWith('/content/'))return { data: applied ? after : before };
-    if(route === '/plans'){ previews++; savedPreview={id:planId,requestHash:hash(options.body),targets:[7],repositoryWrites:0,diff:[{command:0,action:'rename',targetId:7,revision:before.revision,fields:[{field:'Name',before:before.Name,after:after.Name},{field:'Path',before:before.Path,after:after.Path}]}]};return savedPreview; }
-    if(route==='/plans/'+planId)return savedPreview;
-    assert.equal(route, '/plans/'+planId+'/apply'); keys.push(options.idempotencyKey); applied = true;
-    if(first){first=false;throw Object.assign(new Error('lost'), {code:'native_transport_failed'});}return outcome;
-  } };
-  const options = { manifest, client, token: 'tta_secret-never-written', auditDir: path.join(parent, 'audit'), approveSha256: manifest.sha256 };
-  await assert.rejects(executeMigration(options), /Migration stopped/);
-  assert.equal(previews, 1); assert.equal(keys.length, 1);
-  const previewFile=path.join(options.auditDir,'7','preview.json'),originalPreview=fs.readFileSync(previewFile,'utf8');
-  fs.writeFileSync(previewFile,JSON.stringify({...JSON.parse(originalPreview),requestHash:'a'.repeat(64)}));
-  await assert.rejects(executeMigration({...options,resume:true}),/preview binding/);
-  assert.equal(keys.length,1,'Mismatched cached preview must not dispatch apply');
-  fs.writeFileSync(previewFile,originalPreview);
-  assert.equal((await executeMigration({ ...options, resume: true })).completed, 1);
-  assert.equal(previews, 1); assert.deepEqual(keys, [keys[0], keys[0]]);
-  const files = fs.readdirSync(path.join(options.auditDir, '7'));
-  for(const name of files)assert.doesNotMatch(fs.readFileSync(path.join(options.auditDir, '7', name), 'utf8'), /tta_secret/);
-  const failure=JSON.parse(fs.readFileSync(path.join(options.auditDir,'7',files.find(name=>name.startsWith('failure-'))),'utf8'));
-  assert.equal(failure.clientStopped,true);assert.equal(failure.serverInvocationStoppedConfirmed,false);
+
+test('expanded entry references survive migration and changed/ambiguous targets fail closed',()=>{
+ const source=inventory();source.rows.push({...row(8,7,'entry',source.rows.find(r=>r.Id===7).Path,'TimelineEntry'),MediaItem:[{Id:70}]});source.total++;
+ const manifest=migrationManifest(source,binding),map=new Map(manifest.pathMap.map(row=>[row.id,row]));const after={...source,rows:source.rows.map(row=>map.has(row.Id)?{...row,Name:map.get(row.Id).newName,Path:map.get(row.Id).newPath}:structuredClone(row))};
+ assert.equal(verifyMigration(manifest,after).verified,true);after.rows.find(row=>row.Id===8).MediaItem={results:[{Id:71}]};assert.throws(()=>verifyMigration(manifest,after),/reference fields/);
+ source.rows.find(row=>row.Id===8).MediaItem=[{Id:70},{Id:71}];assert.throws(()=>migrationManifest(source,binding),/Ambiguous/);
 });
 
-function timelineExecution(t, { wrongBeforeGuid = false, wrongAfterGuid = false, loseFirst = false } = {}) {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'timeline-rename-review-'));
+test('verification reports legitimate unrelated edits/creates/deletes while rejecting new affected descendants',()=>{
+ const source=inventory(),manifest=migrationManifest(source,binding,{targetIds:[7]}),change=manifest.pathMap[0],after=structuredClone(source);Object.assign(after.rows.find(row=>row.Id===7),{Name:change.newName,Path:change.newPath});after.rows.find(row=>row.Id===4).Description='Independent edit';after.rows=after.rows.filter(row=>row.Id!==5);after.rows.push(row(9,2,'new-sibling',source.rows.find(row=>row.Id===2).Path,'MediaItem'));const result=verifyMigration(manifest,after);assert.equal(result.verified,true);assert.deepEqual(result.unrelatedDrift,{createdIds:[9],deletedIds:[5],changedIds:[4]});
+ after.rows.push(row(10,7,'new-entry',change.newPath,'TimelineEntry'));after.total++;assert.throws(()=>verifyMigration(manifest,after),/outside the approved/);
+});
+
+const guid = '11111111-1111-4111-8111-111111111111';
+const otherGuid = '22222222-2222-4222-8222-222222222222';
+const clone = value => structuredClone(value);
+function nativeRun(t, { patchMode = 'normal', afterMutation } = {}) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'timeline-native-name-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const source = inventory(); source.rows = source.rows.filter(row => [1, 6, 7].includes(row.Id)); source.total = 3;
-  const guid = '11111111-1111-4111-8111-111111111111', otherGuid = '22222222-2222-4222-8222-222222222222';
-  source.rows[2].NodeGuidText = guid;
-  const manifest = migrationManifest(source, binding);
-  const before = { ...source.rows[2], revision: 'sha256:' + 'a'.repeat(64), NodeGuidText: wrongBeforeGuid ? otherGuid : guid };
-  const after = { ...before, Name: 'old-timeline', Path: binding.project + '/Timelines/old-timeline', revision: 'sha256:' + 'b'.repeat(64), NodeGuidText: wrongAfterGuid ? otherGuid : guid };
-  const planId = '12345678-1234-4234-8234-123456789abc', alternativeId = '22345678-1234-4234-8234-123456789abc';
-  const body = { commands: [{ action: 'rename', targetId: 7, expectedRevision: before.revision, name: after.Name }] };
-  const preview = { id: planId, requestHash: hash(body), expiresAt: '2099-01-01T00:00:00.000Z', targets: [7], repositoryWrites: 0, effects: [], counts: { commands: 1, targets: 1, changedFields: 2 }, diff: [{ command: 0, action: 'rename', targetId: 7, revision: before.revision, fields: [{ field: 'Name', before: before.Name, after: after.Name }, { field: 'Path', before: before.Path, after: after.Path }] }] };
-  const plans = new Map([[planId, preview], [alternativeId, { ...structuredClone(preview), id: alternativeId }]]), applies = [];
-  let applied = false, previews = 0;
-  const client = { verify: async () => ({ ...binding }), request: async (route, options = {}) => {
-    if (route.startsWith('/content/')) return { data: applied ? after : before };
-    if (route === '/plans') { previews++; assert.deepEqual(options.body, body); return structuredClone(preview); }
-    const read = route.match(/^\/plans\/([0-9a-f-]{36})$/);
-    if (read) { assert.ok(plans.has(read[1])); return structuredClone(plans.get(read[1])); }
-    const apply = route.match(/^\/plans\/([0-9a-f-]{36})\/apply$/); assert.ok(apply, route);
-    applies.push({ planId: apply[1], key: options.idempotencyKey });
-    if (loseFirst && applies.length === 1) throw Object.assign(new Error('simulated lost apply response'), { code: 'native_transport_failed' });
-    applied = true;
-    return { ok: true, planId: apply[1], completed: [{ index: 0, operationId: '32345678-1234-4234-8234-123456789abc', result: { id: 7, name: after.Name, path: after.Path, revision: after.revision, renamed: true } }] };
+  source.rows.find(row => row.Id === 7).NodeGuidText = guid;
+  const manifest = migrationManifest(source, binding), target = source.rows.find(row => row.Id === 7);
+  const before = { data: { ...target, NodeGuidText: guid, Version: '1.0', CreationDate: '2025-01-01T00:00:00Z', CreatedById: 1 },
+    content: { DisplayName: 'Keep my readable title', Description: 'Keep these notes', MediaItem: 42 },
+    binary: { state: 'present', sha256: 'a'.repeat(64), byteLength: 900, contentType: 'image/png' },
+    acl: { id: 7, path: target.Path, entries: [{ identity: { id: 77 }, inherited: true, permissions: { Open: { value: 'allow' } } }] } };
+  let current = clone(before), actorId = 100;
+  const patches = [], leases = [], blocked = [];
+  const commit = () => {
+    current = clone(before); current.data.Name = manifest.changes[0].newName;
+    current.data.Path = target.Path.slice(0, -target.Name.length) + current.data.Name;
+    current.data.Version = '2.0'; current.data.ModificationDate = '2026-01-02T00:00:00Z';
+    current.acl.path = current.data.Path; afterMutation?.(current);
+  };
+  const cms = { repository: binding.repository, project: binding.project,
+    identity: async () => ({ id: actorId, type: 'User' }),
+    snapshot: async (id, type) => { assert.equal(id, 7); assert.equal(type, 'Timeline'); return clone(current); },
+    patchName: async (id, name) => {
+      patches.push({ method: 'PATCH', id, body: { Name: name } }); assert.equal(id, 7); assert.equal(name, manifest.changes[0].newName);
+      if (patchMode !== 'lost-before') commit();
+      if (patchMode.startsWith('lost-')) throw new Error('Simulated native connection loss.');
+      return { status: 204 };
+    } };
+  const guard = { begin: async ({ scope, actor, runId }) => {
+    if (blocked.some(entry => scopesConflict(entry.scope, scope))) throw new Error('Conflicting shared writer held.');
+    let lease = leases.find(entry => entry.runId === runId && entry.active);
+    if (!lease) { lease = { runId, scope, actor: actor.id, active: true, assertions: 0, releases: 0 }; leases.push(lease); }
+    return { assert: async () => { assert.equal(lease.active, true); lease.assertions++; }, release: async () => { lease.active = false; lease.releases++; } };
   } };
-  const options = { manifest, client, token: 'tta_not-a-real-credential', auditDir: path.join(temp, 'audit'), approveSha256: manifest.sha256 };
-  return { options, applies, plans, planId, alternativeId, dir: path.join(options.auditDir, '7'), previews: () => previews };
+  const auditDir = path.join(temp, 'audit'), options = { manifest, cms, auditDir, guard, approveSha256: manifest.sha256 };
+  return { temp, manifest, cms, auditDir, options, before, patches, leases, blocked, commit,
+    mutate: action => action(current), actor: id => { actorId = id; }, step: name => path.join(auditDir, 'steps', '7', name + '.json') };
 }
+const prepare = run => prepareNativeMigration(run.options);
+const apply = run => applyNativeMigration(run.options);
+const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const overwrite = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
 
-test('migration checks the approved Node GUID before apply and after readback', async t => {
-  await t.test('before mismatch dispatches no plan or apply', async t => {
-    const run = timelineExecution(t, { wrongBeforeGuid: true });
-    await assert.rejects(executeMigration(run.options), /Node GUID differs/);
-    assert.equal(run.previews(), 0); assert.equal(run.applies.length, 0);
+test('native preparation is GET-only and acknowledged PATCH plus cached readback dispatch at most once', async t => {
+  const run = nativeRun(t);
+  assert.equal((await prepare(run)).repositoryWrites, 0); assert.equal(run.patches.length, 0); assert.equal(run.leases.length, 0);
+  assert.equal((await apply(run)).completed, 1); assert.equal(run.patches.length, 1);
+  assert.deepEqual(run.patches[0], { method: 'PATCH', id: 7, body: { Name: 'old-timeline' } });
+  assert.equal(read(run.step('verified')).acknowledged, true); assert.equal(run.leases[0].active, false);
+  assert.equal((await apply(run)).completed, 1); assert.equal(run.patches.length, 1, 'Cached verified intent must never PATCH twice');
+});
+
+test('lost PATCH ack keeps its original lease even when readback already shows the intended new Name', async t => {
+  const run = nativeRun(t, { patchMode: 'lost-committed' }); await prepare(run);
+  await assert.rejects(apply(run), /terminal|acknowledg|stop|uncertain/i);
+  assert.equal(run.patches.length, 1); assert.equal(run.leases[0].active, true);
+  assert.equal(fs.existsSync(run.step('verified')), false, 'A new Name alone is not original server completion proof');
+  assert.equal(read(run.step('dispatch-error')).serverStoppedConfirmed, false);
+  await assert.rejects(apply(run), /terminal|acknowledg|stop|uncertain/i);
+  assert.equal(run.patches.length, 1, 'Resume reads the original intent and never redispatches');
+  assert.equal(run.leases[0].active, true); assert.equal(fs.existsSync(run.step('verified')), false);
+});
+
+test('resume receipt hashes the retained after evidence even when fresh JSON key order differs',async t=>{
+ const run=nativeRun(t);await prepare(run);await apply(run);const saved=Object.fromEntries(Object.entries(read(run.step('after'))).reverse());overwrite(run.step('after'),saved);fs.unlinkSync(run.step('verified'));await apply(run);assert.equal(read(run.step('verified')).afterSha256,digest(saved));await apply(run);assert.equal(run.patches.length,1);
+});
+
+test('uncertain before-state retains its lease and never replays even after a later matching readback', async t => {
+  const run = nativeRun(t, { patchMode: 'lost-before' }); await prepare(run);
+  await assert.rejects(apply(run), /Name\/Path|terminal|acknowledg|stop|uncertain/i); assert.equal(run.patches.length, 1); assert.equal(run.leases[0].active, true);
+  assert.equal(read(run.step('dispatch-error')).serverStoppedConfirmed, false);
+  await assert.rejects(apply(run), /Name\/Path|terminal|acknowledg|stop|uncertain/i); assert.equal(run.patches.length, 1); assert.equal(run.leases[0].active, true);
+  run.commit(); // A matching state still supplies no explicit original terminal proof.
+  await assert.rejects(apply(run), /terminal|acknowledg|stop|uncertain/i);
+  assert.equal(run.patches.length, 1); assert.equal(run.leases[0].active, true); assert.equal(fs.existsSync(run.step('verified')), false);
+  const failures = fs.readdirSync(run.auditDir).filter(name => name.startsWith('failure-')).map(name => read(path.join(run.auditDir, name)));
+  assert.ok(failures.length >= 2); assert.ok(failures.every(row => row.uncertain && row.ownLeaseRetained && row.serverStoppedConfirmed === false));
+});
+
+test('manifest, cached preparation and cached native intent tamper stop without an extra dispatch', async t => {
+  await t.test('changed approved manifest', async t => {
+    const run = nativeRun(t); await prepare(run); const manifest = clone(run.manifest); manifest.changes[0].newName = 'unapproved';
+    await assert.rejects(applyNativeMigration({ ...run.options, manifest }), /hash|policy/); assert.equal(run.patches.length, 0);
   });
-  await t.test('after mismatch stops without a verified receipt', async t => {
-    const run = timelineExecution(t, { wrongAfterGuid: true });
-    await assert.rejects(executeMigration(run.options), /Node GUID changed/);
-    assert.equal(run.applies.length, 1);
-    assert.equal(fs.existsSync(path.join(run.dir, 'verified.json')), false);
+  await t.test('cached manifest contradiction', async t => {
+    const run = nativeRun(t); await prepare(run); const file = path.join(run.auditDir, 'manifest.json'), cached = read(file); cached.changes[0].newName = 'unapproved'; overwrite(file, cached);
+    await assert.rejects(apply(run), /preparation binding/); assert.equal(run.patches.length, 0); assert.equal(run.leases.length, 0);
+  });
+  await t.test('cached target identity changed', async t => {
+    const run = nativeRun(t); await prepare(run); const file = path.join(run.auditDir, 'before', '7.json'), before = read(file); before.data.NodeGuidText = otherGuid; overwrite(file, before);
+    await assert.rejects(apply(run), /approved identity/); assert.equal(run.patches.length, 0);
+  });
+  await t.test('uncertain intent body changed', async t => {
+    const run = nativeRun(t, { patchMode: 'lost-before' }); await prepare(run); await assert.rejects(apply(run), /Name\/Path/);
+    const intent = read(run.step('intent')); intent.body.Name = 'different'; overwrite(run.step('intent'), intent);
+    await assert.rejects(apply(run), /intent differs/); assert.equal(run.patches.length, 1); assert.equal(run.leases[0].active, true);
   });
 });
 
-test('resume rejects a different cached rename and a divergent server preview before apply', async t => {
-  for (const variant of ['cached-rename', 'server-preview']) await t.test(variant, async t => {
-    const run = timelineExecution(t, { loseFirst: true });
-    await assert.rejects(executeMigration(run.options), /Migration stopped/);
-    if (variant === 'cached-rename') {
-      const file = path.join(run.dir, 'preview.json'), preview = JSON.parse(fs.readFileSync(file, 'utf8'));
-      preview.id = run.alternativeId; preview.diff[0].fields[0].after = 'different-unapproved-name';
-      fs.writeFileSync(file, JSON.stringify(preview));
-      const applyFile = path.join(run.dir, 'apply-request.json'), apply = JSON.parse(fs.readFileSync(applyFile, 'utf8'));
-      apply.planId = run.alternativeId; fs.writeFileSync(applyFile, JSON.stringify(apply));
-    } else run.plans.get(run.planId).effects = ['different-server-effect'];
-    await assert.rejects(executeMigration({ ...run.options, resume: true }), /preview diff|preview no longer matches/);
-    assert.equal(run.applies.length, 1, 'No additional apply may follow a cache/server mismatch');
+test('GUID, original binary, content reference or ACL changes stop native migration and retain uncertain dispatch proof', async t => {
+  const variants = [
+    ['GUID', value => { value.data.NodeGuidText = otherGuid; }, /identity changed/],
+    ['binary', value => { value.binary.sha256 = 'b'.repeat(64); }, /binary changed/],
+    ['reference', value => { value.content.MediaItem = 99; }, /human fields or references/],
+    ['ACL', value => { value.acl.entries[0].permissions.Open.value = 'deny'; }, /ACL changed/],
+  ];
+  for (const [name, afterMutation, message] of variants) await t.test(name, async t => {
+    const run = nativeRun(t, { afterMutation }); await prepare(run); await assert.rejects(apply(run), message);
+    assert.equal(run.patches.length, 1); assert.equal(run.leases[0].active, true); assert.equal(fs.existsSync(run.step('verified')), false);
+    await assert.rejects(apply(run), message); assert.equal(run.patches.length, 1, 'Integrity failure must not replay PATCH');
   });
 });
 
-test('a saved failure binding mismatch cannot bless a different plan/key on the next resume', async t => {
-  const run = timelineExecution(t, { loseFirst: true });
-  await assert.rejects(executeMigration(run.options), /Migration stopped/);
-  const previewFile = path.join(run.dir, 'preview.json');
-  fs.writeFileSync(previewFile, JSON.stringify(run.plans.get(run.alternativeId)));
-  const applyFile = path.join(run.dir, 'apply-request.json'), apply = JSON.parse(fs.readFileSync(applyFile, 'utf8'));
-  apply.planId = run.alternativeId; apply.idempotencyKey = '42345678-1234-4234-8234-123456789abc';
-  fs.writeFileSync(applyFile, JSON.stringify(apply));
-  const failures = () => fs.readdirSync(run.dir).filter(name => /^failure-.*\.json$/.test(name));
-  const count = failures().length;
-  await new Promise(resolve => setTimeout(resolve, 5));
-  await assert.rejects(executeMigration({ ...run.options, resume: true }), /failure binding|Migration stopped/);
-  let secondFailure;
-  try { await executeMigration({ ...run.options, resume: true }); } catch (error) { secondFailure = error; }
-  assert.equal(run.applies.length, 1, 'Repeated resume must never dispatch the replacement plan/key');
-  assert.equal(failures().length, count, 'Invalid saved state must not create a replacement-context failure record');
-  assert.ok(secondFailure, 'Every resume must continue to reject the contradictory saved failure');
+test('pre-dispatch changes and native account changes fail before PATCH', async t => {
+  await t.test('native account changed after GET-only preparation', async t => {
+    const run = nativeRun(t); await prepare(run); run.actor(101); await assert.rejects(apply(run), /account changed/); assert.equal(run.patches.length, 0); assert.equal(run.leases.length, 0);
+  });
+  await t.test('current binary changed since preparation', async t => {
+    const run = nativeRun(t); await prepare(run); run.mutate(value => { value.binary.byteLength++; });
+    await assert.rejects(apply(run), /changed before dispatch/); assert.equal(run.patches.length, 0); assert.equal(run.leases[0].active, false);
+  });
+  await t.test('no external shared guard', async t => {
+    const run = nativeRun(t); await prepare(run); await assert.rejects(applyNativeMigration({ ...run.options, guard: undefined }), /shared-write guard/); assert.equal(run.patches.length, 0);
+  });
+});
+
+test('native scopes conflict by shared resources, independent of user, while unrelated sibling writes remain separate', async t => {
+  const run = nativeRun(t); await prepare(run);
+  const source = inventory(); source.rows = source.rows.filter(row => [1, 6, 7].includes(row.Id)); source.rows[2].NodeGuidText = guid;
+  source.rows.push({ ...source.rows[2], Id: 8, Name: 'Other Timeline', Path: binding.project + '/Timelines/Other Timeline', NodeGuidText: otherGuid }); source.total = 4;
+  const other = migrationManifest(source, binding, { targetIds: [8] }), ownScope = cmsMigrationScope(run.manifest), otherScope = cmsMigrationScope(other);
+  assert.equal(scopesConflict(ownScope, ownScope), true); assert.equal(scopesConflict(ownScope, otherScope), false);
+  run.blocked.push({ scope: ownScope, actor: 999, runId: 'foreign-user' });
+  await assert.rejects(apply(run), /Conflicting shared writer/); assert.equal(run.patches.length, 0);
+  run.blocked.splice(0, 1, { scope: otherScope, actor: 999, runId: 'foreign-unrelated' });
+  assert.equal((await apply(run)).completed, 1); assert.equal(run.patches.length, 1);
+  assert.equal(run.blocked.length, 1, 'Releasing our lease must preserve the unrelated user writer'); assert.equal(run.blocked[0].actor, 999);
+});
+
+test('thin CLI accepts only native credential files, needs no app endpoint, and logs no malformed credential content', async t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'timeline-native-cli-')); t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const credential = path.join(temp, 'credential.json'); overwrite(credential, { backendAuth: 'ApiKey', credential: 'native-test-secret' });
+  assert.deepEqual(readNativeCredential(credential), { backendAuth: 'ApiKey', credential: 'native-test-secret' });
+  overwrite(credential, { backendAuth: 'Bearer', credential: 'own-native-bearer' }); assert.equal(readNativeCredential(credential).backendAuth, 'Bearer');
+  overwrite(credential, { backendAuth: 'Bearer', credential: 'tta_old-app-key' }); assert.throws(() => readNativeCredential(credential), /native CMS credential/);
+  const config = path.join(temp, 'config.json'), input = path.join(temp, 'inventory.json'), out = path.join(temp, 'plan');
+  overwrite(config, { repository: binding.repository, project: binding.project }); overwrite(input, inventory());
+  const result = await runMigrationCli(['plan', '--inventory', input, '--config', config, '--out', out, '--ids', '7']);
+  assert.equal(result.repositoryWrites, 0); const manifest = read(path.join(out, 'manifest.json'));
+  assert.equal(manifest.binding.baseUrl, binding.repository); assert.equal(manifest.binding.authority, binding.repository); assert.deepEqual(manifest.changes.map(row => row.id), [7]);
+  fs.writeFileSync(credential, '{"credential":"never-print-this-private-value",');
+  const child = spawnSync(process.execPath, ['scripts/migrate-content-names.mjs', 'prepare', '--manifest', path.join(out, 'manifest.json'), '--config', config, '--credential-file', credential, '--audit-dir', path.join(temp, 'audit')], { cwd: path.resolve('.'), encoding: 'utf8' });
+  assert.equal(child.status, 1); assert.doesNotMatch(child.stdout + child.stderr, /never-print-this-private-value/); assert.match(child.stderr, /native_cms_migration_failed/);
 });

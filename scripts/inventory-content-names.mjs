@@ -3,7 +3,7 @@ import https from 'node:https';
 import { pathToFileURL } from 'node:url';
 import { NAME_INVENTORY_FIELDS, digest, migrationManifest } from './lib/content-name-migration.mjs';
 
-/** Native metadata GET only. Writes still go exclusively through the app journal. */
+/** Native metadata GET only. No application deployment or write is required. */
 export async function inventoryContentNames({config,credential,backendAuth='ApiKey',send}){
   const origin=new URL(config.repository);
   if(origin.protocol!=='https:'||origin.username||origin.password||origin.pathname!=='/'||origin.search||origin.hash||!['ApiKey','Bearer'].includes(backendAuth)||typeof credential!=='string'||!credential)throw new Error('Invalid native inventory binding.');
@@ -39,4 +39,4 @@ async function main(){
   fs.writeFileSync(flags.out,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
   console.log(JSON.stringify({total:value.total,readerId:value.readerId,inventorySha256:value.inventorySha256,repositoryWrites:0,output:flags.out}));
 }
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)main().catch(error=>{console.error(error.message);process.exitCode=1;});
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)main().catch(()=>{console.error('Native CMS inventory failed. Check the private configuration/credential file; no repository write was sent.');process.exitCode=1;});

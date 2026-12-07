@@ -239,44 +239,6 @@ const canonicalImageRoot = (root, owner) => object(root) && id(root.Id)
 const onlyKeys = (value, keys) => {
   if (!object(value) || Object.keys(value).some(key => !keys.includes(key))) invalid();
 };
-function renameScope(payload, before) {
-  const root = before.snapshot, parent = before.parent, descendants = before.descendants;
-  const targetId = requireId(payload.targetId), parentId = requireId(payload.parentId);
-  if (!object(root) || root.Id !== targetId || root.Type !== payload.type || !TYPES.has(root.Type) && root.Type !== 'Folder'
-    || root.ParentId !== parentId || root.Path !== payload.path || root.revision !== payload.expectedRevision || !revision(payload.expectedRevision)
-    || !object(parent) || parent.Id !== parentId || parent.revision !== payload.parentRevision || !revision(payload.parentRevision)
-    || typeof parent.Path !== 'string' || root.Path !== parent.Path + '/' + root.Name
-    || typeof payload.name !== 'string' || /[\s\u0085]/u.test(payload.name)
-    || !Array.isArray(descendants) || !Array.isArray(payload.descendants) || descendants.length > 10000
-    || JSON.stringify(descendants) !== JSON.stringify(payload.descendants)) invalid();
-  const resources = [
-    { key: `node:${targetId}`, mode: 'write' }, { key: `subtree:${targetId}`, mode: 'write' },
-    { key: `subtree:${parentId}`, mode: 'read' }, { key: 'namespace:project', mode: 'read' },
-    { key: `namespace:${parentId}`, mode: 'read' }, { key: `children:${parentId}`, mode: 'change' },
-    { key: `name:${parentId}:${nameKey(root.Name)}`, mode: 'write' },
-    { key: `name:${parentId}:${nameKey(payload.name)}`, mode: 'write' },
-  ];
-  const rows = new Map(); let previous = 0;
-  for (const row of descendants) {
-    onlyKeys(row, ['Id', 'ParentId', 'Type']); requireId(row.Id); requireId(row.ParentId);
-    if (row.Id <= previous || row.Id === targetId || typeof row.Type !== 'string' || !row.Type) invalid();
-    previous = row.Id; rows.set(row.Id, row);
-    resources.push({ key: `node:${row.Id}`, mode: 'write' }, { key: `subtree:${row.Id}`, mode: 'write' });
-  }
-  // Every existing descendant, including leaves, holds its own node/subtree.
-  // This fences deep updates and creates without serializing unrelated trees.
-  const connected = new Set([targetId]);
-  for (const row of descendants) {
-    const chain = new Set(); let current = row;
-    while (!connected.has(current.Id)) {
-      if (chain.has(current.Id)) invalid(); chain.add(current.Id);
-      if (connected.has(current.ParentId)) break;
-      current = rows.get(current.ParentId); if (!current) invalid();
-    }
-    for (const id of chain) connected.add(id);
-  }
-  return validateScope({ version: 2, resources });
-}
 function checkedVariant(variant, { withId = true } = {}) {
   onlyKeys(variant, ['id', 'name', 'width', 'height', 'mimeType', 'byteLength', 'sha256']);
   if (withId) requireId(variant.id); else if (own(variant, 'id')) invalid();
@@ -325,8 +287,6 @@ function checkedManifest(manifest, ownerId) {
 export function currentMutationScope(payload, before = {}, options = {}) {
   try {
     if (!object(payload) || !object(before) || !object(options)) invalid();
-    // New rename intents are v2 only; the historical v1 derivation stays frozen.
-    if (payload.action === 'rename') return renameScope(payload, before);
     const historical = mutationScope(payload, before, options);
     if (historical.resources[0]?.key === 'project') return failClosed(2);
     const ownerId = payload.targetId;

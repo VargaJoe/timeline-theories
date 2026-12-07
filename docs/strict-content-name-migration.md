@@ -1,149 +1,98 @@
-# Strict legacy content name migration
+# Native CMS legacy name normalization
 
-Keep the production no-whitespace naming policy. Rename only existing invalid
-internal `Name` values with the same native normalizer. Preserve human titles,
-IDs, references, ACLs and original images. The global naming exception from
-PR77 is withdrawn and removed. Old URLs need not keep working; no runtime alias
-or redirect lookup is added.
+Keep the strict ECM no-whitespace naming rule. Normalize legacy internal Names
+directly through the stock CMS API, preserving human titles, IDs, GUIDs,
+references, original binaries and permissions. No application deployment,
+dedicated rename endpoint, client UI or runtime alias lookup is required.
+The PR77 global space exception is withdrawn. Old URLs need not remain usable;
+private SEO redirect candidates are generated but never installed automatically.
 
-## Auditable workflow
+## Native operator workflow
 
-`scripts/migrate-content-names.mjs` uses the existing scoped application API,
-plans, exact apply keys and mutation journal. It does not write directly to
-SenseNet. `rename` is a bounded Name-only command, including Folder targets
-strictly below MediaLibrary. Collection roots and system storage are excluded.
-Caller Open/Save permissions and type-specific grant scopes remain required.
-Complete configured inventory is used for conflict fencing, never to grant
-the caller access or expose hidden descendants.
+`scripts/inventory-content-names.mjs` acquires a bounded GET-only inventory.
+`scripts/migrate-content-names.mjs plan` prepares an immutable version-2 native
+manifest and old-to-new TSV, including paths changed by ancestor renames.
+The normalizer matches the production .NET provider. Existing valid spelling
+and casing stay unchanged; collisions and unsupported targets stop planning.
 
-The saved migration manifest contains the input hash, exact target identities,
-old/new names, direct and implicit descendant paths, and child-first ordering.
-Already valid names keep their spelling and casing. Empty names, unsupported
-targets, incomplete trees, excessive paths and case-insensitive sibling
-collisions stop planning. No automatic suffix or silent collision resolution.
+`prepare` uses only native GETs to save current identity, GUID/version stamps,
+human/reference fields, original binary SHA256 and raw ACL for every affected
+node. `apply` sends only `{Name}` PATCHes by numeric CMS ID, child-first.
+Before each dispatch it saves the exact intent UUID/body/manifest binding and
+rechecks the snapshot and shared lease. A terminal native ACK and matching
+readback are required before continuing. A lost response stops later writes:
+resume is read-only for that intent and never redispatches it. Keep the exact
+audit and held lease until the original request is conclusively resolved.
 
-Each target has saved before/after snapshots, preview, exact apply plan/key,
-operation receipt and timestamps. Every write is journaled before dispatch.
-A lost response stops later renames; resume uses the original plan/key or reads
-its saved job. There is no timer-based abandonment or new-key bypass. An
-unresolved overlapping publication must be recovered through its own supported
-account/key flow before the rename can run. Other branches remain editable.
+The one-off operator reuses the existing site-wide `Coordinator` through the
+official SDK. Its affected-node/subtree/name scopes exclude unrelated branches.
+It checks persisted pending scopes without decoding private mutation bodies;
+unsupported historical scopes fail closed for original-account recovery.
+It never edits foreign writer/pending/receipt records. A legitimate own site
+credential is required; browser credentials are not extracted. Native CMS
+operators outside the application do not share its lease protocol. Fresh subtree
+membership and pre/postconditions detect changes within the approved audit.
 
-Use ignored project directories: these files contain private content names.
-The public client configuration follows `scripts/m1-client.mjs`; a scoped
-credential goes in a separate private file, never an argument or checked-in file.
+The CMS configuration contains `repository`, `project`, `authority`, optional
+`caFile`. A separate private native credential JSON contains `backendAuth`
+(`ApiKey` or `Bearer`) and `credential`. The private shared-guard configuration
+uses the existing `repositoryUrl`, `authority`, `projectRoot`, `blobOptions`
+(`siteID`, `token`, and the actual region), optionally `blobStoreName`.
+Use ignored project directories; neither credentials nor private names enter Git.
 
 ```powershell
-node scripts/inventory-content-names.mjs --config deployment/.local/name-client.json --native-token-file deployment/.local/native-read-credential.json --backend-auth ApiKey --out deployment/.local/name-inventory.json
-node scripts/migrate-content-names.mjs plan --inventory deployment/.local/name-inventory.json --config deployment/.local/name-client.json --out deployment/.local/name-plan
-node scripts/migrate-content-names.mjs apply --manifest deployment/.local/name-plan/manifest.json --config deployment/.local/name-client.json --token-file deployment/.local/name-grant.json --audit-dir deployment/.local/name-audit --approve-sha256 <reviewed-manifest-sha256>
-# Only after inspecting a stopped/lost outcome; retains every original plan/key:
-node scripts/migrate-content-names.mjs apply --manifest deployment/.local/name-plan/manifest.json --config deployment/.local/name-client.json --token-file deployment/.local/name-grant.json --audit-dir deployment/.local/name-audit --approve-sha256 <same-sha256> --resume true
-node scripts/inventory-content-names.mjs --config deployment/.local/name-client.json --native-token-file deployment/.local/native-read-credential.json --backend-auth ApiKey --out deployment/.local/name-inventory-after.json
+node scripts/migrate-content-names.mjs plan --inventory deployment/.local/name-inventory.json --config deployment/.local/name-cms.json --out deployment/.local/name-plan
+node scripts/migrate-content-names.mjs prepare --manifest deployment/.local/name-plan/manifest.json --config deployment/.local/name-cms.json --credential-file deployment/.local/name-native-credential.json --audit-dir deployment/.local/name-audit
+node scripts/migrate-content-names.mjs apply --manifest deployment/.local/name-plan/manifest.json --config deployment/.local/name-cms.json --credential-file deployment/.local/name-native-credential.json --audit-dir deployment/.local/name-audit --guard-config deployment/.local/name-shared-guard.json --approve-sha256 <reviewed-sha256>
 node scripts/migrate-content-names.mjs verify --manifest deployment/.local/name-plan/manifest.json --inventory deployment/.local/name-inventory-after.json
 ```
 
-Input inventory format: `{scope,total,rows}`; rows include
-`Id,ParentId,Name,Path,Type,ModificationDate` and, where available, `NodeGuidText`.
-It must cover the entire project tree with stable counts and unique IDs. GET-only
-inventory acquisition is separate from application write authorization.
-The gateway must have the new rename API deployed before applying a plan.
-The native read credential file uses `{ "token": "..." }` or plain text and
-never enters the audit. Inventory is GET-only; `--backend-auth Bearer` is also
-supported. It records current actor ID and rejects changing/incomplete pages.
-Collected human fields and numeric references are compared after migration.
-Rename-only snapshots additionally prove the original CoverImageBin bytes with
-a bounded SHA256 read; ordinary page snapshots gain no extra binary download.
+The final verifier checks affected identities, fields and paths; legitimate
+unrelated edits/creates/deletes are reported separately. New affected descendants
+fail verification. Native versions/modification dates change on a Name save.
+Renaming back to an illegal Name is not a supported rollback. Preserve backups,
+original images and the immutable audit; do not promise an automatic reversal.
 
-`old-to-new.tsv` includes descendant paths changed implicitly by a folder rename.
-`seo-candidates.private.json` contains Timeline route candidates only and is
-**not installed**. Check public visibility before publishing any redirect list.
-Keep numeric IDs and the private audit even if SEO redirects are never deployed.
+## Evidence and actual state, 2026-12-07
 
-Native versions and modification dates change on a Name save. A PATCH back to
-an illegal old name is not a supported rollback under the strict rule. Preserve
-the database backup, original images and audit for recovery; do not promise an
-automatic reverse rename.
+Fresh production inventory: 3006 nodes, 2874 direct normalizations, 2948 affected
+paths, no collisions. All affected GUID/ACL/binary snapshots were prepared
+GET-only under `deployment/.local/direct-cms-rename-2026-12-07/plans/1a99f826-9248-4a20-9548-3b25ac5772b6/`.
+The old-to-new TSV is a **planned migration**, not a record of applied production
+changes. No production Name has been changed. Execution remains blocked on a
+legitimate site credential and original native stopped-proof/recovery for an
+overlapping account-1 operation. Account 1 is distinct from account 1154.
 
-## Evidence and rollout state
-
-Read-only production inventory: 3006 records, 2874 invalid legacy names,
-including 54 Timelines, 1387 MediaItems, 1385 TimelineEntries, 8 BookMediaItems
-and 40 nested media Folders. All 3006 native normalization results match the
-JavaScript helper; the 132 valid names remain unchanged. No sibling collision,
-empty candidate or excessive projected path was found. Maximum candidate length
-is 78; maximum projected path length is 133. The independent provider comparison
-uses the actual production image's .NET 8.0.34 assemblies, not just a JS regex.
-
-Production has only been read. No production rename, merge or deployment has
-been performed by the agent. Production application deployment is a separate
-Joe-owned step before running the audited migration.
-
-Automated Docker validation: 718 tests pass, M0 build and lint pass. The
-normalizer also matches all 3006 production names against the actual native
-provider. Review regressions cover a replaced cached plan, repeated resume
-after a contradictory failure, NodeGUID mismatch, binary replacement/removal,
-reconciliation while an unrelated writer remains held, and the actual HTTPS
-HTTP 200/empty/no-Content-Type response returned for an absent native cover. No unresolved
-blocking finding remains from these reviews.
-
-## Actual strict SnAuth Docker acceptance
-
-The six production naming leaves remain unchanged throughout the test. The
-actual restored Alien Timeline 1234, media Folder 1171 and MediaItem 1672 are
-renamed child-first through the application plans API and CLI. The 48 affected
-paths match the manifest, including valid child 1688 whose Name stays unchanged.
-All 3027 pre-publication project records retain human fields, numeric references,
-IDs, parent links and native GUIDs. All seven original binary hashes match.
-Whitespace-containing create/rename Names return 400 before dispatch; a read-only
-grant and the ordinary account's attempted Alien rename are denied with 403.
-
-The local M0 Timeline save hook canonicalizes ACL dependency denies. The raw
-Alien ACL is therefore not byte-identical: its fixed read-only subject gains
-six explicit denies, and some Visitor deny provenance becomes local. Source
-replay and raw before/after ACLs prove zero new allows, lost allows or removed
-denies; inheritance, propagation, identities and public state stay the same.
-Folder/media ACLs match after the approved path metadata rewrite. No ACL API
-mutation is performed by the rename implementation. This precise M0 exception
-does not apply to production; retain fresh production before/after ACL evidence.
+Fresh strict SnAuth Docker acceptance uses runtime `ff960d88-3f6e-4a64-88dc-9284eb325d37`
+and fixture `ab02694c-fd99-4611-8df1-1ba310e5c186`. Three actual native CMS PATCHes
+rename restored Alien1234, Folder1171 and MediaItem1672. All 48 paths, 3027 human
+field/reference records, GUIDs and seven original image hashes match. No app
+rename API is called. The fixed M0 Timeline save hook canonicalizes six existing
+read-policy dependency denies; the acceptance driver retains raw ACL proof and
+checks no new/lost allows or removed denies. This exception is local only:
+the production engine rejects any raw ACL change beyond approved path metadata.
 
 Two distinct Chromium processes complete natural SnAuth login, seven-source
-canvas generation, three uploads, seal and plan/apply. The ordinary editor
-publishes its own hyphen-named timeline; a separate non-builtin Administrator
-publishes the migrated Alien 1234. Both fresh active-presentation reads match
-all three generated variants byte-for-byte. HasPermission HTTP requests: 0;
-certificate validation remains enabled. No native browser write/upload bypass.
-An additional fresh natural login opens the renamed Alien route, retains its
-displayed title, enters edit mode without saving and renders the published
-seven-poster cover after scrolling it into view. The screenshot was inspected.
+preview, three variant uploads, seal and plan/apply. Both the ordinary editor's
+own timeline and the non-builtin Administrator's migrated Alien publish, and
+all six published variant hashes match their previews. A further fresh login
+renders the seven-poster cover on the new Alien URL with its original title.
+HasPermission HTTP requests: 0. The first attempt failed before publication on
+a missing test query-root read ACE; that local-only fixture prerequisite was
+recorded and corrected before the successful second attempt.
 
-Private evidence is under
-`deployment/.local/strict-name-acceptance-2026-12-07/runs/4848467e-8c93-4edc-8fb8-908057c93ef4/`.
-The migration has exact per-target plans/keys/receipts and raw ACL snapshots;
-`full-publication-strict-normalized-v1-report.json` records both successful users.
-No private production inventory, native credential or image bytes enter Git.
-
-Own fixture cleanup verifies 3037→3023: only the five generated Alien cover
-nodes remain beside the 3018 cloned baseline records. Temporary users, grants,
-sessions, ACEs and membership are removed; raw evidence stays private. The
-migrated clone is then stopped and retained. The original Docker environment
-is restored with its original images, sorted environment, mounts, profiles,
-protected files, Blobs hash and database counts. A separate fresh read verifies
-all 3250 original Id/Name/Path rows, all seven original binary hashes and 3018
-project contents; App/API, native repository and original Identity are HTTP 200.
-The final frozen controller reaches `restored`; independent read-only
-reconciliation also passes. An earlier broad Config-order false positive remains
-in its historical failed-run evidence; it did not alter original data.
+Private evidence: `deployment/.local/strict-name-acceptance-2026-12-07/runs/ab02694c-fd99-4611-8df1-1ba310e5c186/`.
+Own fixtures are cleaned (3037→3023); five Alien proof nodes remain only in the
+preserved clone. The original Docker environment is restored and restartable.
+Snapshot latency remains separate open work. No content polling, cover redesign,
+permission-probe endpoint, merge or production deployment is part of this change.
 
 ## Magyar kézi ellenőrzés
 
-1. A review-zott alkalmazásverzió merge/deployja után ellenőrizd a privát
-   átnevezési terv hashét és ütközéslistáját; a szigorú ECM névszabály maradjon.
-2. A mentett accountnak megfelelően rendezd az esetleges bizonytalan, ütköző
-   publikálást. Más account draftját ne vedd át és ne töröld kézzel a journalt.
-3. Az auditált átnevezés után az új Alien URL-en ellenőrizd a címet és
-   bejegyzéseket, készíts friss borítóelőnézetet és publikáld. Újranyitáskor is
-   az új borító jelenjen meg; az eredeti képek maradjanak meg.
-
-Snapshot latency is a separate open issue. This migration adds no content
-polling, refocus refresh, per-page alias lookup or HasPermission HTTP request.
+1. Az auditált CMS-átnevezéshez ellenőrizd a privát terv hashét és a régi → új
+   listát; nincs hozzá kliensdeploy-előfeltétel. Bizonytalan ütköző mentést csak
+   az eredeti account/terv/kulcs szabályos helyreállításával rendezz.
+2. A tényleges átnevezés után az új Alien URL-en ellenőrizd az eredeti címet,
+   bejegyzéseket és képeket, majd készíts friss borítóelőnézetet és publikáld.
+3. Nyisd újra az oldalt: a publikált borító maradjon meg, a forrásképek hash-e
+   egyezzen az audittal. Joe dönt a PR merge-ről és bármely deployról.

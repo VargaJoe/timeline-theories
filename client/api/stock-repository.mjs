@@ -1,7 +1,7 @@
 import https from 'node:https';
 import { createHash, randomBytes } from 'node:crypto';
 import { Repository } from './repository.mjs';
-import { DomainError, TYPES, FIELDS, assertId, assertMembership, safeName, writeName, validateFields } from '../domain/content.mjs';
+import { DomainError, TYPES, FIELDS, assertId, assertMembership, safeName, validateFields } from '../domain/content.mjs';
 import { ImageAssets, isImageMutation } from './image-assets.mjs';
 import { storedCoverMime } from './covers.mjs';
 import { repositoryRejection } from './repository-diagnostics.mjs';
@@ -9,15 +9,6 @@ import { repositoryRejection } from './repository-diagnostics.mjs';
 const HEADERS = ['Id', 'ParentId', 'Name', 'Path', 'Type'];
 const STAMPS = ['CreationDate', 'CreatedById', 'ModificationDate', 'ModifiedById', 'Version', 'VersionId'];
 const COVER_TYPES = new Set(['Timeline', 'MediaItem', 'BookMediaItem']);
-const RENAME_COVER_LIMIT = 10 * 1024 * 1024;
-const nodeGuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value) && value !== '00000000-0000-0000-0000-000000000000';
-const binaryMime = value => typeof value === 'string' && /^[a-z0-9][a-z0-9!#$&^_.+-]{0,62}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}$/.test(value);
-function renameCoverProof(value, type) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  if (['absent', 'not-applicable'].includes(value.state)) return Object.keys(value).length === 1 && (value.state !== 'not-applicable' || !COVER_TYPES.has(type));
-  return value.state === 'present' && Object.keys(value).length === 4 && /^[a-f0-9]{64}$/.test(value.sha256)
-    && Number.isSafeInteger(value.byteLength) && value.byteLength >= 0 && value.byteLength <= RENAME_COVER_LIMIT && binaryMime(value.contentType);
-}
 // The live cloud schema predates these optional local M0 additions. Reads
 // remain useful; writing an unsupported optional field still fails preflight.
 const OPTIONAL_FIELDS = new Set(['Year','SeriesName']);
@@ -123,7 +114,7 @@ export class StockRepository extends Repository {
       for (const setting of schema.FieldSettings) if (typeof setting.Name === 'string' && !fields.has(setting.Name)) fields.set(setting.Name, setting);
       current = schema.ParentTypeName;
     }
-    const required = [...HEADERS, ...STAMPS, ...(FIELDS[type] ?? []).filter(name=>!OPTIONAL_FIELDS.has(name)), ...(COVER_TYPES.has(type) ? ['CoverImageBin'] : [])];
+    const required = [...HEADERS, ...STAMPS, ...FIELDS[type].filter(name=>!OPTIONAL_FIELDS.has(name)), ...(COVER_TYPES.has(type) ? ['CoverImageBin'] : [])];
     if (required.some(name => !fields.has(name))) fail('backend_schema_mismatch', 'The repository schema does not support the complete application contract.', 503);
     return { ...root, FieldSettings: [...fields.values()] };
   }
@@ -145,108 +136,6 @@ export class StockRepository extends Repository {
     // writes still require the real schema with the same caller credential.
     const data = await this.api(target, null, { query: { '$expand': 'AllowedChildTypes,MediaItem', metadata: 'no' } });
     return this.snapshot(target, data, options);
-  }
-  async readRenameTarget(id) {
-    assertId(id);
-    const data = await this.api(id, null, { query: { '$expand': 'AllowedChildTypes,MediaItem', metadata: 'no' } });
-    if (!TYPES.includes(data?.Type) && data?.Type !== 'Folder') fail('invalid_type', 'This content type cannot be renamed.', 403);
-    if (data.IsSystemContent === true || typeof data.Path !== 'string' || /\/(?:\(structure\)|\(images\)|_images|ApiKeyStore)(?:\/|$)/i.test(data.Path)) fail('project_boundary', 'System storage cannot be renamed.', 403);
-    if (data.Type === 'Folder' && !data.Path.startsWith(this.paths.media + '/')) fail('project_boundary', 'Only nested media library folders can be renamed.', 403);
-    this.scope(data, data.Type === 'Folder' ? { parent: true, expectedType: 'Folder' } : {});
-    if (data.Id !== id) fail('revision_conflict', 'Rename snapshot returned a different node.');
-    if (!nodeGuid(data.NodeGuidText)) {
-      // Some schemas hide the GUID from default serialization. Select only
-      // universal fields, avoiding unsupported optional domain fields, and
-      // require the same exact node/version as the original caller snapshot.
-      const fields = [...HEADERS, ...STAMPS];
-      const identity = await this.api(id, null, { query: { '$select': [...fields, 'NodeGuidText'].join(','), metadata: 'no' } });
-      if (fields.some(field => snapshotRevision(identity?.[field] ?? null) !== snapshotRevision(data[field] ?? null))) fail('revision_conflict', 'Rename identity changed during the GUID read.');
-      data.NodeGuidText = identity.NodeGuidText;
-    }
-    if (!nodeGuid(data.NodeGuidText)) fail('backend_revision_unavailable', 'Rename requires the native non-zero node GUID.', 503);
-    return this.snapshot(id, data, { rename: true, ...(data.Type === 'Folder' ? { parent: true, expectedType: 'Folder' } : {}) });
-  }
-  async renameCoverIdentity(data) {
-    if (!COVER_TYPES.has(data.Type) && !Object.hasOwn(data, 'CoverImageBin')) return { state: 'not-applicable' };
-    // Native descriptors may represent an empty field as an untyped media
-    // resource. Bind the read to the exact node/property, never media_src.
-    let response;
-    try { response = await this.request(this.binaryUrl(data.Id), { maxBytes: RENAME_COVER_LIMIT }); }
-    catch (error) {
-      if (error.status === 404 && !data.CoverImageBin?.__mediaresource?.content_type) return { state: 'absent' };
-      throw error;
-    }
-    // Stock BinaryHandler can acknowledge an empty, untyped field with 200,
-    // zero bytes and no Content-Type. Only that exact contract proves absence.
-    const declaredType = data.CoverImageBin?.__mediaresource?.content_type;
-    if (Buffer.isBuffer(response.bytes) && response.bytes.length === 0 && response.contentType === undefined && (declaredType === undefined || declaredType === null || declaredType === '')) return { state: 'absent' };
-    const contentType = response.contentType?.split(';', 1)[0].trim().toLowerCase();
-    if (!Buffer.isBuffer(response.bytes) || response.bytes.length > RENAME_COVER_LIMIT || !binaryMime(contentType)) fail('backend_contract', 'Native cover identity is unavailable.', 502);
-    return { state: 'present', sha256: createHash('sha256').update(response.bytes).digest('hex'), byteLength: response.bytes.length, contentType };
-  }
-  async renameParent(target) {
-    await this.assertWritableTarget(target);
-    const parent = await this.read(assertId(target.ParentId), { parent: true });
-    const valid = target.Type === 'Timeline' ? parent.Path === this.paths.timelines
-      : target.Type === 'TimelineEntry' ? parent.Type === 'Timeline' && parent.Path.startsWith(this.paths.timelines + '/')
-      : parent.Type === 'Folder' && (parent.Path === this.paths.media || parent.Path.startsWith(this.paths.media + '/'));
-    if (!valid || target.Path !== parent.Path + '/' + target.Name) fail('invalid_parent', 'Rename requires the current application parent and path.', 403);
-    return parent;
-  }
-  async writableName(type, name) {
-    writeName(name);
-    if (type !== 'Folder') return this.writableFields(type, { Name: name });
-    // Folder is deliberately not added to schemaFor/validateFields or generic
-    // CRUD. Resolve its inherited Name setting for this one bounded command.
-    const key = 'rename:Folder';
-    if (!this.schemas.has(key)) this.schemas.set(key, this.loadSchema('Folder').catch(error => { this.schemas.delete(key); throw error; }));
-    const schema = await this.schemas.get(key);
-    if (schema.FieldSettings.find(field => field.Name === 'Name')?.ReadOnly !== false) fail('backend_schema_mismatch', 'Repository Name is not writable.', 503);
-    return { Name: name };
-  }
-  async renameDescendants(target) {
-    // The configured read-only inventory plans locks, never caller authority.
-    // Only IDs, parent links and types enter private intents, not public diffs.
-    const rows = await this.inventoryRows('+InTree:' + JSON.stringify(target.Path) + ' -Id:' + target.Id);
-    const byId = new Map(rows.map(row => [row.Id, row]));
-    if (byId.has(target.Id)) fail('inventory_unavailable', 'Rename inventory includes its root.', 503);
-    const connected = new Set([target.Id]);
-    for (const row of rows) {
-      const chain = new Set(); let current = row;
-      while (!connected.has(current.Id)) {
-        if (chain.has(current.Id)) fail('inventory_unavailable', 'Rename inventory has a parent cycle.', 503);
-        chain.add(current.Id);
-        if (connected.has(current.ParentId)) break;
-        current = byId.get(current.ParentId);
-        if (!current) fail('inventory_unavailable', 'Rename inventory is not a complete rooted subtree.', 503);
-      }
-      for (const id of chain) connected.add(id);
-    }
-    return rows.sort((a, b) => a.Id - b.Id);
-  }
-  async preflightRename(payload) {
-    const target = await this.readRenameTarget(assertId(payload.targetId));
-    if (target.Type !== payload.type) fail('invalid_type', 'Rename target has a different exact content type.');
-    this.revisionMatches(target, payload.expectedRevision);
-    const parent = await this.renameParent(target);
-    if (target.ParentId !== payload.parentId || target.Path !== payload.path) fail('revision_conflict', 'Rename parent or path changed since preview.');
-    this.revisionMatches(parent, payload.parentRevision);
-    await this.writableName(target.Type, payload.name);
-    await this.assertNameAvailable(parent.Path + '/' + payload.name, target.Id);
-    const descendants = await this.renameDescendants(target);
-    if (snapshotRevision(descendants) !== snapshotRevision(payload.descendants)) fail('membership_conflict', 'Rename subtree membership changed since preview.');
-    return { target, parent, descendants };
-  }
-  renamePostcondition(payload, before, current, parent) {
-    const snapshot = before.snapshot, originalParent = before.parent;
-    const fields = [...(FIELDS[snapshot.Type] ?? ['DisplayName', 'Description', 'AllowedChildTypes']), 'Id', 'Type', 'ParentId', 'CreationDate', 'CreatedById', 'ImageStorageEnabled', 'image', 'renameCoverImage'].filter(name => name !== 'Name');
-    return nodeGuid(snapshot.NodeGuidText) && nodeGuid(current.NodeGuidText) && current.NodeGuidText.toLowerCase() === snapshot.NodeGuidText.toLowerCase()
-      && renameCoverProof(snapshot.renameCoverImage, snapshot.Type) && renameCoverProof(current.renameCoverImage, current.Type)
-      && current.revision !== snapshot.revision && current.Name === payload.name
-      && current.Type === payload.type && current.ParentId === payload.parentId
-      && current.Path === originalParent.Path + '/' + payload.name
-      && parent.Id === originalParent.Id && parent.Type === originalParent.Type && parent.Path === originalParent.Path
-      && fields.every(name => snapshotRevision(current[name] ?? null) === snapshotRevision(snapshot[name] ?? null));
   }
   async readMany(ids, options = {}) {
     if (!Array.isArray(ids) || ids.length > 100) fail('invalid_input', 'Snapshot batch accepts at most 100 content IDs.', 400);
@@ -288,9 +177,8 @@ export class StockRepository extends Repository {
     this.scope(data, options);
     if (typeof target === 'number' && data.Id !== target) fail('revision_conflict', 'The repository returned a different target during the snapshot.');
     const domain = TYPES.includes(data.Type);
-    const select = [...HEADERS, ...STAMPS, ...(domain ? FIELDS[data.Type].filter(name => !OPTIONAL_FIELDS.has(name) || Object.hasOwn(data, name)) : options.rename ? ['DisplayName', 'Description'] : []), ...(COVER_TYPES.has(data.Type) ? ['CoverImageBin'] : []), ...(options.rename ? ['NodeGuidText'] : [])];
+    const select = [...HEADERS, ...STAMPS, ...(domain ? FIELDS[data.Type].filter(name => !OPTIONAL_FIELDS.has(name) || Object.hasOwn(data, name)) : []), ...(COVER_TYPES.has(data.Type) ? ['CoverImageBin'] : [])];
     const snapshot = Object.fromEntries([...new Set(select)].map(field => [field, data[field] ?? null]));
-    if (options.rename && data.Type === 'Folder') snapshot.AllowedChildTypes = (Array.isArray(data.AllowedChildTypes) ? data.AllowedChildTypes : data.AllowedChildTypes?.results || []).map(type => typeof type === 'string' ? type : type.Name).sort();
     if (data.Type === 'TimelineEntry') snapshot.MediaItem = referenceId(data.MediaItem);
     if (!data.ModificationDate || typeof data.Version !== 'string') fail('backend_revision_unavailable', 'Repository snapshot version metadata is unavailable.', 503);
     // Stock media_src is a download address, not a reliable image-change stamp.
@@ -326,10 +214,6 @@ export class StockRepository extends Repository {
     // Both branches retain the caller's ACL. Drain every dispatched read before
     // reporting a failure, preserving the original HEAD-first error precedence.
     for (const result of await Promise.allSettled(enrichments)) if (result.status === 'rejected') throw result.reason;
-    if (options.rename) {
-      snapshot.renameCoverImage = await this.renameCoverIdentity(data);
-      revisionBase.renameCoverImage = snapshot.renameCoverImage;
-    }
     snapshot.revision = snapshotRevision(revisionBase);
     return snapshot;
   }
@@ -508,7 +392,6 @@ export class StockRepository extends Repository {
   async write(payload, transient) {
     this.mutationDispatched = false;
     if (isImageMutation(payload)) return this.images.write(payload, transient);
-    if (payload?.action === 'rename') return this.writeRename(payload);
     if (!payload || !['create', 'update', 'delete', 'cover', 'order', 'cover-presentation'].includes(payload.action) || !TYPES.includes(payload.type)) fail('invalid_operation', 'Invalid application mutation.', 400);
     if (payload.action === 'order') return this.writeOrder(payload);
     if (payload.action === 'create') return this.writeCreate(payload);
@@ -565,20 +448,6 @@ export class StockRepository extends Repository {
       const after = await this.read(target.Id), result = { id: after.Id, revision: after.revision, fieldsApplied: Boolean(fields), coverApplied: Boolean(cover) };
       return { ok: true, result, completed: [result], atomic: !(fields && cover) };
     } catch (error) { return this.partial(error, completed, target.Id, awaitingReadback); }
-  }
-  async writeRename(payload) {
-    const { target, parent } = await this.preflightRename(payload);
-    await this.assert([{ target: target.Id, action: 'update' }]);
-    let acknowledged = false;
-    try {
-      await this.api(target.Id, null, { method: 'PATCH', body: { Name: payload.name } }); acknowledged = true;
-      const after = await this.readRenameTarget(target.Id);
-      const currentParent = await this.read(parent.Id, { parent: true });
-      if (!this.renamePostcondition(payload, { snapshot: target, parent }, after, currentParent)) fail('rename_conflict', 'Repository rename did not preserve the approved name, location and content.');
-      if (snapshotRevision(await this.renameDescendants(after)) !== snapshotRevision(payload.descendants)) fail('rename_conflict', 'Repository rename did not preserve the approved subtree membership.');
-      const result = { id: after.Id, revision: after.revision, name: after.Name, path: after.Path, renamed: true };
-      return { ok: true, result, completed: [result], atomic: true };
-    } catch (error) { return this.partial(error, [], target.Id, acknowledged); }
   }
   async writeCreate(payload) {
     const parent = await this.read(assertId(payload.parentId), { parent: true });

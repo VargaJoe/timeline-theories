@@ -8,12 +8,13 @@ const check = (condition, message) => { if (!condition) throw new Error(message)
 const below = (path, root) => path.startsWith(root + '/');
 const depth = path => path.split('/').length;
 export const NAME_INVENTORY_FIELDS=[...new Set(Object.values(FIELDS).flat())].filter(field=>field!=='Name');
-const guardFields=row=>Object.fromEntries(NAME_INVENTORY_FIELDS.filter(field=>Object.hasOwn(row,field)).map(field=>[field,field==='MediaItem'?(typeof row[field]==='number'?row[field]:row[field]?.Id??null):row[field]]));
+export function referenceId(value){if(value===null||value===undefined)return null;if(Array.isArray(value)){check(value.length<=1,'Ambiguous expanded content reference.');return value.length?referenceId(value[0]):null;}if(typeof value==='object'&&Object.hasOwn(value,'results'))return referenceId(value.results);const id=typeof value==='number'?value:value?.Id;check(Number.isSafeInteger(id)&&id>0,'Invalid expanded content reference.');return id;}
+const guardFields=row=>Object.fromEntries(NAME_INVENTORY_FIELDS.filter(field=>Object.hasOwn(row,field)).map(field=>[field,field==='MediaItem'?referenceId(row[field]):row[field]]));
 
 /** Offline, private metadata only. An inventory is evidence, never authority to write. */
 export function migrationManifest(inventory, binding, { targetIds } = {}) {
   check(binding?.project?.startsWith('/Root/Content/') && !binding.project.endsWith('/'), 'Invalid project binding.');
-  for (const key of ['baseUrl', 'repository', 'authority']) {
+  for (const key of ['repository', ...['baseUrl','authority'].filter(key=>binding[key]!==undefined)]) {
     const url = new URL(binding[key]);
     check(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash, 'Invalid HTTPS binding.');
   }
@@ -58,13 +59,13 @@ export function migrationManifest(inventory, binding, { targetIds } = {}) {
   for (const row of changes) row.finalPath = finalPaths.get(row.id);
   const pathMap = rows.filter(row => row.Path !== finalPaths.get(row.Id)).map(row => ({ id: row.Id, type: row.Type, oldName: row.Name, newName: finalNames.get(row.Id) ?? row.Name, oldPath: row.Path, newPath: finalPaths.get(row.Id), directRename: finalNames.has(row.Id) }));
   const baseline = rows.map(row => ({ id: row.Id, parentId: row.ParentId, type: row.Type, name: row.Name, path: row.Path, nodeGuid: row.NodeGuidText ?? null,contentGuard:guardFields(row) }));
-  const manifest = { version: 1, kind: 'strict-content-name-migration', policy: STRICT_CONTENT_NAME_POLICY.version, selectedIds: targetIds ? [...targetIds].sort((a,b)=>a-b) : null, binding: Object.fromEntries(['baseUrl', 'repository', 'authority', 'project'].map(key => [key, binding[key]])), inventorySha256: digest(rows), inventoryCount: rows.length, baseline, changes, pathMap };
+  const manifest = { version: 2, kind: 'native-cms-name-migration', policy: STRICT_CONTENT_NAME_POLICY.version, selectedIds: targetIds ? [...targetIds].sort((a,b)=>a-b) : null, binding: Object.fromEntries(['repository','project',...['authority','baseUrl'].filter(key=>binding[key]!==undefined)].map(key => [key, binding[key]])), inventorySha256: digest(rows), inventoryCount: rows.length, baseline, changes, pathMap };
   return { ...manifest, sha256: digest(manifest) };
 }
 
 export function validateManifest(manifest) {
   const { sha256, ...unsigned } = manifest;
-  check(manifest.version === 1 && manifest.kind === 'strict-content-name-migration' && sha256 === digest(unsigned), 'Migration manifest hash mismatch.');
+  check(manifest.version === 2 && manifest.kind === 'native-cms-name-migration' && sha256 === digest(unsigned), 'Migration manifest hash mismatch or non-native migration format.');
   check(manifest.policy===STRICT_CONTENT_NAME_POLICY.version&&Array.isArray(manifest.changes)&&Array.isArray(manifest.pathMap)&&Array.isArray(manifest.baseline),'Invalid migration manifest.');
   const changes=new Map(manifest.changes.map(row=>[row.id,row]));
   check(changes.size===manifest.changes.length,'Duplicate migration target.');
@@ -83,18 +84,21 @@ export function seoCandidates(manifest) {
 
 export function verifyMigration(manifest, inventory) {
   validateManifest(manifest);
-  check(inventory.scope === manifest.binding.project && inventory.rows?.length === manifest.inventoryCount && inventory.total === manifest.inventoryCount, 'Post-migration inventory count/scope changed.');
+  check(inventory.scope === manifest.binding.project && Array.isArray(inventory.rows) && inventory.rows.length===inventory.total && inventory.total>0 && inventory.total<=10000, 'Post-migration inventory is incomplete or differently scoped.');
   const rows = new Map(inventory.rows.map(row => [row.Id, row]));
-  check(rows.size === manifest.inventoryCount, 'Post-migration inventory IDs are duplicated.');
+  check(rows.size === inventory.total, 'Post-migration inventory IDs are duplicated.');
   const paths = new Map(manifest.pathMap.map(row => [row.id, row]));
+  const baselineIds=new Set(manifest.baseline.map(row=>row.id)),unrelatedDrift={createdIds:[],deletedIds:[],changedIds:[]};
   for (const before of manifest.baseline) {
     const row = rows.get(before.id), renamed = paths.get(before.id);
+    if(!renamed&&before.path!==manifest.binding.project){if(!row)unrelatedDrift.deletedIds.push(before.id);else if(row.ParentId!==before.parentId||row.Type!==before.type||row.Name!==before.name||row.Path!==before.path||(row.NodeGuidText??null)!==before.nodeGuid||digest(guardFields(row))!==digest(before.contentGuard))unrelatedDrift.changedIds.push(before.id);continue;}
     check(row && row.ParentId === before.parentId && row.Type === before.type && row.Name === (renamed?.newName ?? before.name) && row.Path === (renamed?.newPath ?? before.path) && (row.NodeGuidText ?? null) === before.nodeGuid, 'Post-migration identity/tree mismatch: ' + before.id);
     check(digest(guardFields(row))===digest(before.contentGuard),'Post-migration human/reference fields changed: '+before.id);
   }
+  for(const row of inventory.rows){if(!baselineIds.has(row.Id))unrelatedDrift.createdIds.push(row.Id);let ancestor=row;const seen=new Set();while(ancestor&&!seen.has(ancestor.Id)){seen.add(ancestor.Id);if(paths.has(ancestor.Id)){check(paths.has(row.Id),'New descendant is outside the approved CMS audit: '+row.Id);break;}ancestor=rows.get(ancestor.ParentId);}}
   for (const item of manifest.pathMap) {
     const row = rows.get(item.id);
     check(row && row.Name === item.newName && row.Path === item.newPath && row.Type === item.type, 'Post-migration path mismatch: ' + item.id);
   }
-  return { verified: true, directRenames: manifest.changes.length, affectedPaths: manifest.pathMap.length, inventoryCount: inventory.total };
+  return { verified: true, directRenames: manifest.changes.length, affectedPaths: manifest.pathMap.length, inventoryCount: inventory.total, unrelatedDrift };
 }
