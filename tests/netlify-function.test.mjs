@@ -8,11 +8,13 @@ import forge from '../client/node_modules/node-forge/lib/index.js';
 import { startBlobFixture } from './helpers/netlify-blobs-fixture.mjs';
 import { createFunctionApp, invocationTimeoutMs, handleRequest as handleFunctionRequest } from '../client/api/function.mjs';
 import { FIELDS } from '../client/domain/content.mjs';
-import { hash } from '../client/api/store.mjs';
+import { hash, pendingMutationScope } from '../client/api/store.mjs';
 import { loadConfig } from '../client/api/config.mjs';
 import { invokeBackground } from '../client/api/jobs.mjs';
 import { imageProtocolFixture } from './helpers/image-assets-protocol-fixture.mjs';
 import { StockRepository } from '../client/api/stock-repository.mjs';
+import { MutationJournal } from '../client/api/journal.mjs';
+import { currentMutationScope, scopesConflict } from '../client/api/mutation-scopes.mjs';
 import { imageOperationId } from '../client/api/image-assets.mjs';
 import rasterFixture from '../scripts/helpers/image-variant-fixture.cjs';
 
@@ -474,6 +476,57 @@ test('explicit same-plan/key retry reconciles a lost HTTPS readback without repe
   assert.equal(state.patches, 1); assert.deepEqual(await app.store.pendingMutations(), []);
   const stored = await app.store.plan(plan.id, 'session:42:' + hash('owner-user'));
   assert.equal((await app.store.reserve(stored.principal, key, stored)).ok, true);
+});
+
+test('uncertain update recovery uses its saved parent/name footprint while an unrelated identity keeps its writer', async t => {
+  const f = await setup(t), principal = 'session:42:' + hash('owner-user');
+  // Exercise an existing Name field update, using real controlled HTTPS reads,
+  // function routing, durable intents and coordinator CAS. Recovery sends no
+  // native write and must not broaden its saved namespace footprint.
+  let independent;
+  try {
+    const repo = new StockRepository(f.config, { mode: 'Bearer', value: 'owner-user' });
+    const snapshot = await repo.read(f.content.Id), parentPath = snapshot.Path.slice(0, snapshot.Path.lastIndexOf('/'));
+    const payload = { operationId: randomUUID(), action: 'update', type: snapshot.Type, targetId: snapshot.Id,
+      expectedRevision: snapshot.revision, fields: { Name: 'updated-media' } };
+    payload.requestHash = hash(payload);
+    const journal = new MutationJournal(f.app.store, principal, repo), before = await journal.before(payload);
+    await f.app.store.prepareMutation(principal, payload, before);
+    const plan = { id: randomUUID(), principal, requestHash: hash({ command: payload.operationId }),
+      expires: Date.now() + 900000, targets: [snapshot.Id], diff: [], effects: [],
+      steps: [{ payload, operations: [{ target: snapshot.Id, action: 'update' }], preconditions: [] }] };
+    await f.app.store.savePlan(plan);
+    // Model a native Name-only save whose acknowledgement never reached the
+    // original invocation. The old immutable before-state remains untouched.
+    Object.assign(f.content, { Name: payload.fields.Name, Path: parentPath + '/' + payload.fields.Name,
+      Version: 'V2.0', VersionId: 2, ModificationDate: '2026-12-07T01:00:00Z' });
+    const sibling = { ...f.content, Id: 14, Name: 'independent', Path: parentPath + '/independent' };
+    f.contents.set(sibling.Id, sibling);
+    const siblingScope = currentMutationScope({ action: 'update', type: sibling.Type, targetId: sibling.Id,
+      fields: { Name: 'independent-updated' } }, { snapshot: await repo.read(sibling.Id) });
+    assert.equal(scopesConflict(currentMutationScope(payload, {}, { legacy: true }), siblingScope), true, 'Missing before-state broadens the historical namespace lock.');
+    assert.equal(scopesConflict(pendingMutationScope(await journal.row(payload)), siblingScope), false, 'The saved row proves independent names and targets.');
+    independent = await f.app.coordinator.acquire({ requestId: randomUUID(), identity: 99,
+      principal: 'session:99:' + hash('other-user'), scope: siblingScope });
+    const originalHeld = (await f.app.coordinator.record()).data.owners[independent.requestId];
+    const beforeRequests = f.state.requests.length;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await f.app.handleRequest(f.request('recovery', { method: 'POST', body: { planId: plan.id } }));
+      assert.equal(response.status, 200, await response.clone().text());
+      const result = await response.json();
+      assert.equal(result.repositoryWrites, 0); assert.equal(result.pending, false);
+      assert.equal(result.operations.length, 1); assert.equal(result.operations[0].operationId, payload.operationId);
+      assert.equal(result.operations[0].confirmed, true); assert.equal(result.operations[0].result.reconciled, true);
+      assert.equal(result.operations[0].result.id, f.content.Id);
+      await f.app.coordinator.assertHeld(independent);
+      assert.deepEqual((await f.app.coordinator.record()).data.owners[independent.requestId], originalHeld);
+      assert.equal((await f.app.store.pendingMutations()).length, 0);
+    }
+    assert.equal(f.state.requests.slice(beforeRequests).every(request => request.method === 'GET'), true);
+    assert.equal(f.state.patches, 0); assert.equal(f.invocations.length, 0);
+  } finally {
+    if (independent) await f.app.coordinator.releaseOwned(independent);
+  }
 });
 
 test('aborted app deadline fails before backend authentication or dispatch', async t => {

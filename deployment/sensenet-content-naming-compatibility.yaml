@@ -1,7 +1,0 @@
-# Merge this override with the existing ECM Compose configuration.
-# This file is not an application or Netlify deployment configuration.
-# Preserve the existing image, credentials, mounts, networking and other settings.
-services:
-  snrepo:
-    environment:
-      sensenet__contentNaming__InvalidNameCharsPattern: '(?!\x20)[\$&\+\\,/:;=?@"<>\#%{}|^~\[\u005D\x27’`\*\t\r\n\s]'

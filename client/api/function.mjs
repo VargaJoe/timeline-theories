@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { repositoryFailureDetails } from './repository-diagnostics.mjs';
 import { currentMutationScope as mutationScope, mergeScopes } from './mutation-scopes.mjs';
-import { Store, WRITER_REQUEST_DISCOVERY_LIMIT } from './store.mjs';
+import { Store, WRITER_REQUEST_DISCOVERY_LIMIT, pendingMutationScope } from './store.mjs';
 import { Coordinator } from './coordinator.mjs';
 import { MutationJournal } from './journal.mjs';
 import { loadConfig } from './config.mjs';
@@ -98,15 +98,19 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       if (held.owner?.planId !== plan.id) throw new DomainError('coordinator_owner_conflict','The stopped invocation belongs to another plan.',409);
       await context.check(); await coordinator.releaseAbandoned(input.stoppedRequestId,context.identity.Id);
     }
+    // Prepared rows retain the actual parent/name footprint. Reconstructing it
+    // without before-state would unnecessarily fence unrelated named writes.
+    const journal=new MutationJournal(store,plan.principal,context.repo),recoveryScopes=[];
+    for(const step of plan.steps){const row=await journal.row(step.payload);if(row)recoveryScopes.push(pendingMutationScope(row));}
     return coordinator.run(async()=>{
-      const journal=new MutationJournal(store,plan.principal,context.repo),operations=[],readTargets=new Set();
+      const operations=[],readTargets=new Set();
       for (const step of plan.steps) {
         await context.check(); if (!await journal.row(step.payload)) continue;
         try { const receipt=await journal.receipt(step.payload);if(receipt.found)for(const target of await receiptTargets(context,{steps:[step]},{completed:[{index:0,result:receipt.result||receipt.failure}]}))readTargets.add(target);operations.push({operationId:step.payload.operationId,confirmed:receipt.found,ok:receipt.ok!==false,result:receipt.result,failure:receipt.failure}); }
         catch(error) { if (!(error instanceof DomainError)) throw error; operations.push({operationId:step.payload.operationId,confirmed:false,error:{code:error.code,message:error.message,details:error.details}}); }
       }
       return descriptor(200,{planId:plan.id,repositoryWrites:0,operations,pending:operations.some(op=>!op.confirmed),policy:'Read-only reconciliation with current backend identity and ACL; no expired grant or plan redispatches a write.'},[...readTargets]);
-    },{requestId:randomUUID(),identity:context.identity.Id,principal:context.principal,planId:plan.id,scope:mergeScopes(plan.steps.map(step=>mutationScope(step.payload,{}, {legacy:true})))});
+    },{requestId:randomUUID(),identity:context.identity.Id,principal:context.principal,planId:plan.id,scope:mergeScopes(recoveryScopes)});
   }
   async function execute(request, context, job) {
     const url=new URL(request.url), route=url.pathname.slice('/api/v1/'.length), method=request.method;

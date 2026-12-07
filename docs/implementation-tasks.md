@@ -7,14 +7,15 @@ The [feature audit](feature-status-audit-2026-10-14.md) is the current status re
 
 ## Current publication follow-up
 
-The native production POST500 is traced to the ECM naming expression rejecting
-ASCII spaces in existing parent paths. The isolated SnAuth Docker before/after
-test reproduces the failure and verifies a one-setting correction, exact stopped
-recovery and full publication by two users. The reviewable ECM override,
-regression coverage, global naming effect and Joe's manual rollout steps are in
-[the compatibility handoff](sensenet-space-path-publication-2026-12-07.md).
-Joe retains production configuration rollout, merge and deployment. Snapshot
-latency remains open; the handoff records measured native image-check costs.
+The native production POST500 is traced to the unchanged strict ECM naming
+expression rejecting spaces in legacy parent paths. Joe rejected the PR77
+global space exception; it is withdrawn and removed. The current approach
+normalizes legacy internal names with an immutable old-to-new audit, preserving
+human titles, IDs, references and images. Old URL compatibility is optional;
+only private SEO redirect candidates are generated. See the
+[strict migration handoff](strict-content-name-migration.md) and
+[original diagnosis](sensenet-space-path-publication-2026-12-07.md).
+Joe retains merge/deployment. Snapshot latency remains open.
 
 ## Delivered foundations
 
