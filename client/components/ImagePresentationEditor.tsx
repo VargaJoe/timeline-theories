@@ -113,7 +113,7 @@ function ImagePresentationEditorSession({ ownerId, kind, candidates, originalSto
       const next = blockedBeforeWrite ? ' This publication step was blocked before writing. You can change the selection and prepare a new preview after resolving your saved attempt or the current content change.'
         : beforeDispatch ? ' No image changes were sent. You can retry or change the selection.'
         : confirmed ? ' Prepare a new preview with the current images.'
-        : ' Retry publication checks and continues this same image set. Selection stays locked until the saved outcome is resolved.';
+        : ' Check the saved outcome below. If the saved step is confirmed, retry publication to continue. Keep this selection until recovery confirms the outcome or you close the failed attempt.';
       const message = blockedBeforeWrite ? ownUnfinished ? 'An unfinished publication or a conflicting content change needs recovery. Check your saved attempts under “Recover an unfinished publication”.'
         : 'A content change is being published. Prepare a new preview when it finishes.'
         : caught instanceof Error ? caught.message : 'Publication could not finish.';
