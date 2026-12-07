@@ -1,9 +1,9 @@
 # SenseNet publication failure on existing space-containing paths
 
 The production image-root POST fails because the ECM's content-naming rule
-rejects ASCII spaces in an existing timeline's path. The correction belongs to
-the ECM configuration. Publishing a new Netlify application build does not
-change this setting.
+rejects ASCII spaces in an existing timeline's path. The accepted correction is to normalize legacy internal names while keeping the
+strict naming policy. The earlier global space exception is withdrawn. See the
+[name migration handoff](strict-content-name-migration.md).
 
 ## Direct production evidence
 
@@ -46,57 +46,24 @@ was removed afterward, while the parent fields/version and original image
 hashes remained unchanged. This explains why SnAuth-only parity did not
 reproduce the production failure.
 
-## Configuration correction and recovery
+## Owner decision: normalize legacy names
 
-The correction must permit U+0020 within existing paths while retaining the
-other original forbidden characters and whitespace. It must not rename the
-timeline, move image storage outside its owner, change ACLs, replace originals,
-or reset the application's mutation journal.
+Joe rejected relaxing the global naming rule. The Compose override previously
+shipped in PR77 is removed and must not be applied. Existing internal `Name`
+values will be normalized with the unchanged strict native rule; `DisplayName`
+and `Title`, content IDs, references and original images are preserved.
 
-This is a global ECM naming setting. It also preserves internal ASCII spaces
-in newly normalized names instead of replacing them with hyphens, so future
-generated names and URLs can differ. Existing names and URLs are not changed.
-The operator must account for this effect before applying the override. A fresh
-ECM process is required because the naming and derived path expressions are
-cached statically.
+The latest owner instruction explicitly permits old URLs to stop working.
+A private old-to-new path audit and optional SEO redirect candidate list replace
+the earlier compatibility rollout. No aliases or automatic redirect lookup is
+added. See [the executable migration workflow](strict-content-name-migration.md).
 
-The [Compose override](../deployment/sensenet-content-naming-compatibility.yaml)
-changes only that expression on the production service named `snrepo`. Keep it
-with the existing ECM deployment configuration. Retain the current image digest,
-credentials, mounts, networks and all other environment settings. The fragment
-is not a standalone stack and does not belong in Netlify environment settings.
+An uncertain saved publication still needs its original account, exact key and
+explicit stopped-request confirmation. Renaming does not authorize resetting
+its journal, replaying its native request, or bypassing a conflicting write.
+The editor's honest recovery wording from PR77 remains independently useful.
 
-After reviewing the global naming effect, Joe can merge the fragment into the
-ECM's existing Compose configuration or supply it as a second Compose file.
-From that server deployment directory, the latter form is:
-
-```sh
-docker compose -f docker-compose.yml -f sensenet-content-naming-compatibility.yaml config --services
-docker compose -f docker-compose.yml -f sensenet-content-naming-compatibility.yaml up -d --no-deps --no-build --pull never --force-recreate snrepo
-```
-
-Verify that `snrepo` is the intended existing service and its image matches the
-current container before running the second command. Do not render or share the
-complete Compose configuration, which can include credentials. `config
---services` lists service names only. `restart` alone does not apply changed
-environment variables. SnAuth, SQL and Netlify need no restart for this change.
-Keep the override in subsequent Compose invocations or persist the same value
-in the existing deployment source.
-
-To roll back the configuration, restore its previous expression in that source
-or omit this override and recreate only `snrepo` with the original Compose file.
-This changes no saved content, but restores the rejection of space-containing
-paths. The agent has not run any of these commands against production.
-
-An uncertain saved attempt still requires its original account, exact key and
-explicit stopped-request confirmation. Recovery inspects the saved result;
-it does not automatically redispatch an uncreated prepared draft. If that
-attempt cannot be confirmed, close it through the supported recovery flow only
-after verifying that exact invocation has stopped. A new preview may follow
-its terminal receipt. The editor now describes this distinction instead of
-promising that every retry continues an existing draft.
-
-## Local verification
+## Historical diagnosis tests — global exception is not the accepted fix
 
 - The exact production naming expression reproduces app HTTP 502/native POST500 on
   restored Alien owner 1234. Bounded native logs correlate the exact request time,
@@ -167,16 +134,11 @@ GETs. The search took13ms; slow HEAD/root requests reached about4378ms. Native
 timings include embedded SnAuth validation. The historical cold delay's exact
 cause and production latency remain unproved; this change claims no snapshot fix.
 
-## Rövid éles kézi ellenőrzés — Joe
+## Current handoff
 
-1. Az ECM meglévő `snrepo` szolgáltatásán alkalmazd a fenti névszabályjavítást,
-   a jelenlegi image és minden más beállítás megtartásával. Csak ezt a
-   szolgáltatást hozd újra létre; ehhez Netlify-deploy nem szükséges.
-2. A saját backend accountoddal ellenőrizd a korábbi elmentett publikálást.
-   Csak a kiválasztott pontos szerverkérés tényleges leállásának igazolása után
-   használd a **Close original failed attempt** műveletet. Egy timeout önmagában
-   nem igazol leállást. Új próbát csak a terminális lezárás után indíts.
-3. Az Alien timeline-on készíts friss preview-t és publikáld. Ellenőrizd az
-   aktív borítót az oldal újranyitásakor is, valamint az eredeti képek meglétét.
+Use the [strict name migration handoff](strict-content-name-migration.md).
+The historical global-setting experiment above proves the rejection mechanism;
+it does not approve changing production naming or prove the data migration.
+Joe retains merge and deployment. No production data was changed in this work.
 
 See also the earlier [root-race and snapshot handoff](publication-502-and-snapshot-handoff-2026-12-07.md).

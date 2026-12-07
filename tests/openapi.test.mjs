@@ -13,6 +13,16 @@ const validate = name => ajv.compile({ $ref: 'api#/components/schemas/' + name }
 const commandValid = validate('Command'), uploadValid = validate('UploadRequest'), downloadValid = validate('DownloadManifest');
 const revision = 'sha256:' + 'a'.repeat(64);
 
+test('rename command permits only a target revision and whitespace-free Name; Folder has no generic CRUD schema', () => {
+  const command = { action: 'rename', targetId: 10, expectedRevision: revision, name: 'new-name' };
+  assert.equal(commandValid(command), true);
+  for (const name of ['old name', 'a\u0085b', 'a\u00a0b', '.', '..', 'a.', 'a/b']) assert.equal(commandValid({ ...command, name }), false, name);
+  for (const extra of [{ fields: { Description: 'Forbidden' } }, { type: 'Folder' }, { descendants: [] }, { parentId: 2 }]) assert.equal(commandValid({ ...command, ...extra }), false);
+  assert.equal(commandValid({ action: 'create', type: 'Folder', fields: { Name: 'folder' } }), false);
+  assert.equal(commandValid({ action: 'update', targetId: 10, expectedRevision: revision, fields: { Name: 'old name' } }), false);
+  assert.deepEqual(spec.paths['/content/{id}'].get.parameters.find(parameter => parameter.name === 'purpose').schema, { const: 'rename' });
+});
+
 test('cover and metadata commands accept exactly one inline or owned staged byte source', () => {
   const target = { targetId: 10, expectedRevision: revision, mimeType: 'image/png', fileName: 'cover' };
   assert.equal(commandValid({ action: 'cover', ...target, bytesBase64: 'aGVsbG8=' }), true);

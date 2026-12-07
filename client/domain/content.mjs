@@ -34,13 +34,20 @@ export function safeName(value) {
   if (typeof value !== 'string' || !value.trim() || value.length > 100 || /[\\/<>:"|?*\x00-\x1f]/.test(value) || value === '.' || value === '..' || /[. ]$/.test(value)) throw new DomainError('invalid_name', 'Name must be a single safe repository path segment.');
   return value;
 }
+// Legacy names remain readable through safeName. New writes must not retain
+// whitespace (including .NET's NEL, which JavaScript's \s does not include).
+export function writeName(value) {
+  safeName(value);
+  if (/[\s\u0085]/u.test(value)) throw new DomainError('invalid_name', 'Written Name must not contain whitespace.');
+  return value;
+}
 export function validateFields(type, input, { create = false, choices = CHOICES } = {}) {
   if (!TYPES.includes(type)) throw new DomainError('invalid_type', 'Unsupported application content type.');
   assertObject(input); const result = {};
   for (const [field, value] of Object.entries(input)) {
     if (value === undefined) continue;
     if (!FIELDS[type].includes(field)) throw new DomainError('invalid_field', `Field ${field} is not writable on ${type}.`);
-    if (field === 'Name') { result[field] = safeName(value); continue; }
+    if (field === 'Name') { result[field] = writeName(value); continue; }
     if (integers[field]) {
       const [min, max] = integers[field];
       if (!Number.isInteger(value) || value < min || value > max) throw new DomainError('invalid_field', `${field} must be an integer between ${min} and ${max}.`);
@@ -64,7 +71,7 @@ export function validateFields(type, input, { create = false, choices = CHOICES 
     result[field] = value;
   }
   if (create) {
-    safeName(result.Name);
+    writeName(result.Name);
     if (!result.DisplayName?.trim()) throw new DomainError('invalid_field', 'DisplayName is required.');
     if (type === 'TimelineEntry') assertId(result.MediaItem);
     if (type === 'BookMediaItem' && (Array.isArray(result.MediaType)?result.MediaType[0]:result.MediaType) !== 'book') throw new DomainError('invalid_field', 'BookMediaItem requires MediaType book.');

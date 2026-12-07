@@ -87,6 +87,15 @@ export class MutationJournal {
       // resumed order never overwrites edits merely to make a retry look done.
       throw new DomainError('partial_order_conflict','The interrupted order has an uncertain outcome. Completed positions are reported; no member is overwritten during recovery.',409,{completed,uncertain:true});
     }
+    if(saved.action==='rename') {
+      const current = await this.repo.readRenameTarget(saved.targetId);
+      const parent = await this.repo.read(saved.parentId, { parent: true });
+      if (!this.repo.renamePostcondition(saved, before, current, parent)) throw new DomainError('uncertain_rename', 'The dispatched rename has no confirmed matching postcondition. It will not be sent again.', 409, { uncertain: true });
+      const descendants = await this.repo.renameDescendants(current);
+      if (hash(descendants) !== hash(saved.descendants)) throw new DomainError('uncertain_rename', 'The renamed subtree differs from the approved membership. No rename is sent again.', 409, { uncertain: true });
+      const result = { id: current.Id, revision: current.revision, name: current.Name, path: current.Path, renamed: true, replayed: true, reconciled: true };
+      await this.complete(payload, result); return { found: true, requestHash: row.request_hash, result };
+    }
     const current=await this.repo.read(saved.targetId);
     if(current.revision===before.snapshot.revision)throw new DomainError('uncertain_update','The dispatched update has no confirmed result yet. It will not be sent again.',409,{uncertain:true});
     const expected={...before.snapshot,...saved.fields};
@@ -109,6 +118,10 @@ export class MutationJournal {
       try{await this.repo.read(targetPath);throw new DomainError('duplicate_name','The requested Name already exists. Choose a new occurrence Name or operation.',409);}catch(error){if(error.status!==404)throw error;}
       before={path:targetPath,parent};
     } else if(payload.action==='order')before={members:await this.repo.children(payload.targetId,'order'),timeline:await this.repo.read(payload.targetId)};
+    else if(payload.action==='rename') {
+      const { target: snapshot, parent, descendants } = await this.repo.preflightRename(payload);
+      before = { snapshot, parent, descendants };
+    }
     else {
       const snapshot=await this.repo.read(payload.targetId);
       before={snapshot};
