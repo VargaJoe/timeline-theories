@@ -1,8 +1,8 @@
 # SenseNet publication failure on existing space-containing paths
 
-The production image-root POST fails because the ECM's content-naming rule
-rejects ASCII spaces in an existing timeline's path. The accepted correction is to normalize legacy internal names while keeping the
-strict naming policy. The earlier global space exception is withdrawn. See the
+The production image-root POST failed because the ECM's content-naming rule
+rejects ASCII spaces in an existing timeline's path. Keep the strict naming policy
+and normalize legacy internal names. The global space exception is withdrawn. See the
 [name migration handoff](strict-content-name-migration.md).
 
 ## Direct production evidence
@@ -46,24 +46,23 @@ was removed afterward, while the parent fields/version and original image
 hashes remained unchanged. This explains why SnAuth-only parity did not
 reproduce the production failure.
 
-## Owner decision: normalize legacy names
+## Preserve the naming policy
 
-Joe rejected relaxing the global naming rule. The Compose override previously
-shipped in PR77 is removed and must not be applied. Existing internal `Name`
-values will be normalized with the unchanged strict native rule; `DisplayName`
-and `Title`, content IDs, references and original images are preserved.
+Keep the ECM naming rule unchanged. The PR77 Compose override is withdrawn.
+Only the existing internal `Name` values need correction. Preserve `DisplayName`,
+`Title`, content IDs, references and original images.
 
-The latest owner instruction explicitly permits old URLs to stop working.
+Legacy URLs may stop working.
 A private old-to-new path audit and optional SEO redirect candidate list replace
 the earlier compatibility rollout. No aliases or automatic redirect lookup is
-added. See [the executable migration workflow](strict-content-name-migration.md).
+added. See [the audit and verification notes](strict-content-name-migration.md).
 
 An uncertain saved publication still needs its original account, exact key and
 explicit stopped-request confirmation. Renaming does not authorize resetting
 its journal, replaying its native request, or bypassing a conflicting write.
-The editor's honest recovery wording from PR77 remains independently useful.
+The editor retains the recovery guidance introduced in PR77.
 
-## Historical diagnosis tests — global exception is not the accepted fix
+## Historical diagnosis tests
 
 - The exact production naming expression reproduces app HTTP 502/native POST500 on
   restored Alien owner 1234. Bounded native logs correlate the exact request time,
@@ -105,7 +104,7 @@ A fresh read against that restored original runtime confirms all seven original
 image SHA256 values, 3018 contents and original Administrators membership
 `[1,1136]`. `npm run local:check` passes. All clone databases, volumes and evidence
 are retained separately, with the test containers stopped.
-No production mutation, merge or deployment was performed.
+The December 7 experiment made no production changes.
 
 The local GUID-capable core is built from pinned SenseNet revision
 `c56c0d6a8c62bcf3d39421387c74d92316b4bcdf`, with the existing M0 security
@@ -136,9 +135,7 @@ cause and production latency remain unproved; this change claims no snapshot fix
 
 ## Current handoff
 
-Use the [strict name migration handoff](strict-content-name-migration.md).
-The historical global-setting experiment above proves the rejection mechanism;
-it does not approve changing production naming or prove the data migration.
-Joe retains merge and deployment. No production data was changed in this work.
+See [the production rename audit and verification](strict-content-name-migration.md).
+The December 7 experiment above documents how the original rejection was reproduced.
 
 See also the earlier [root-race and snapshot handoff](publication-502-and-snapshot-handoff-2026-12-07.md).

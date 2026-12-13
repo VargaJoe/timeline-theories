@@ -7,15 +7,12 @@ The [feature audit](feature-status-audit-2026-10-14.md) is the current status re
 
 ## Current publication follow-up
 
-The native production POST500 is traced to the unchanged strict ECM naming
-expression rejecting spaces in legacy parent paths. Joe rejected the PR77
-global space exception; it is withdrawn and removed. The current approach
-normalizes legacy internal names with an immutable old-to-new audit, preserving
-human titles, IDs, references and images. Old URL compatibility is optional;
-only private SEO redirect candidates are generated. See the
-[strict migration handoff](strict-content-name-migration.md) and
+The ECM rejected image storage under legacy paths containing spaces. Keep its
+strict naming policy. The PR77 global exception is withdrawn. New internal
+names must be free of whitespace. Human titles can still contain spaces.
+See the [CMS audit and verification](strict-content-name-migration.md) and
 [original diagnosis](sensenet-space-path-publication-2026-12-07.md).
-Joe retains merge/deployment. Snapshot latency remains open.
+Snapshot latency remains open.
 
 ## Delivered foundations
 
