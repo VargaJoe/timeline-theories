@@ -41,6 +41,15 @@ test('recovery discovery and retry preserve original operation/key and never dis
   assert.equal(calls[1][1].body, calls[2][1].body);
 });
 
+test('a size key is accepted only for an image variant', async () => {
+  const item = { ...publication(), action: 'image-variant', idempotencyKey: crypto.randomUUID() + ':w400' };
+  globalThis.__pendingImage = { nativeResponse: async () => Response.json(discovery([item])) };
+  const signal = new AbortController().signal;
+  assert.deepEqual((await service.pendingImagePublications(signal)).data, [item]);
+  item.action = 'image-draft';
+  await assert.rejects(service.pendingImagePublications(signal));
+});
+
 test('malformed recovery discovery is rejected before it reaches panel rendering', async () => {
   for (const value of [{}, [null], discovery([null]), discovery([{ ...publication(), requestIds: null }]), discovery([{ ...publication(), idempotencyKey: 'different-key' }]),
     { ...discovery(), account: { id: 0, name: 'Invalid' } }, { ...discovery(), account: { id: 42, name: 'Current', Path: '/private/account' } },
@@ -89,6 +98,37 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const button = (tree, label) => nodes(tree, n => n.type === 'button' && n.props.children === label)[0];
 const textContent = tree => Array.isArray(tree) ? tree.map(textContent).join('') : tree && typeof tree === 'object' ? textContent(tree.props?.children) : typeof tree === 'string' || typeof tree === 'number' ? String(tree) : '';
 
+test('an observation of the current held writer replaces the historical UUID and resets stop confirmation', async () => {
+  const item = publication(), current = crypto.randomUUID();
+  globalThis.__pendingPanel = { discover: async () => discovery([item]), recover: async () => ({
+    operationId: item.operationId, pending: true, operatorMustConfirmStopped: true, stoppedRequestId: current, repositoryWrites: 0,
+  }) };
+  const ui = host(); let tree = ui.render();
+  button(tree, 'Check my unfinished publications').props.onClick(); await tick(); tree = ui.render();
+  nodes(tree, n => n.type === 'input' && n.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } });
+  tree = ui.render();
+  button(tree, 'Check original saved outcome').props.onClick(); await tick(); tree = ui.render();
+  assert.equal(nodes(tree, n => n.type === 'input' && n.props.type === 'text')[0].props.value, current);
+  assert.equal(button(tree, 'Recover stopped request').props.disabled, true);
+  assert.equal(button(tree, 'Close original failed attempt').props.disabled, true);
+});
+
+test('an explicitly verified stopped upload can be recovered without abandonment', async () => {
+  const item = { ...publication(), action: 'image-variant', idempotencyKey: crypto.randomUUID() + ':w400' }, calls = [];
+  globalThis.__pendingPanel = { discover: async () => discovery([item]), recover: async (...args) => {
+    calls.push(args);
+    return { operationId: item.operationId, pending: false, confirmed: true, repositoryWrites: 0 };
+  } };
+  const ui = host(); let tree = ui.render();
+  button(tree, 'Check my unfinished publications').props.onClick(); await tick(); tree = ui.render();
+  assert.equal(button(tree, 'Recover stopped request').props.disabled, true);
+  nodes(tree, n => n.type === 'input' && n.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } });
+  tree = ui.render();
+  button(tree, 'Recover stopped request').props.onClick(); await tick(); tree = ui.render();
+  assert.deepEqual(calls[0][2], { requestId: item.requestIds[0], confirmStopped: true, abandon: false });
+  assert.match(textContent(tree), /Resume the saved draft/);
+});
+
 test('panel makes no automatic request and requires exact-request stop confirmation for closure', async () => {
   const item = publication(), calls = []; let reads = 0;
   globalThis.__pendingPanel = { discover: async () => { reads++; return reads === 1 ? discovery([item]) : discovery([], 'unavailable'); }, recover: async (...args) => { calls.push(args);
@@ -113,7 +153,7 @@ test('panel makes no automatic request and requires exact-request stop confirmat
   assert.match(status, /failed attempt is closed/); assert.doesNotMatch(status, /saved step is confirmed/);
   assert.match(status, /Check unfinished publications again/);assert.doesNotMatch(textContent(tree), /No unfinished application writes|prepare a fresh preview/);
   button(tree, 'Check my unfinished publications').props.onClick(); await tick(); tree = ui.render();
-  assert.equal(reads, 2);assert.match(textContent(tree), /Your account has an unfinished operation that is unavailable here with current access/);
+  assert.equal(reads, 2);assert.match(textContent(tree), /Another step is unfinished. For an interrupted upload, use Resume/);
   assert.match(textContent(tree), /original plan or key/);assert.equal(button(tree, 'Close original failed attempt'), undefined);
 });
 
@@ -123,6 +163,6 @@ test('panel distinguishes an explicit empty shared check from unavailable recove
   const ui = host(); let tree = ui.render();
   assert.equal(reads, 0);assert.doesNotMatch(textContent(tree), /No unfinished application writes/);
   button(tree, 'Check my unfinished publications').props.onClick(); await tick(); tree = ui.render();
-  assert.equal(reads, 1);assert.match(textContent(tree), /No unfinished publications were found for your account/);
+  assert.equal(reads, 1);assert.match(textContent(tree), /No unconfirmed draft or image upload requests were found for your account/);
   assert.match(textContent(tree), /CurrentBackendAccount \(#42\)/);assert.equal(button(tree, 'Check original saved outcome'), undefined);
 });

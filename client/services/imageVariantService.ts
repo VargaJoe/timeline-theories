@@ -12,7 +12,29 @@ export const imageCapabilities = async (signal?: AbortSignal) =>
   nativeRequest<ImageCapabilities>('/images/capabilities', { signal });
 export const imagePresentation = async (id: number, signal?: AbortSignal, editor = false) =>
   nativeRequest<ImagePresentation>(`/content/${id}/image-presentation${editor ? '/editor' : ''}`, { signal });
-export interface ImageSetSummary { setId: number; generationId?: string; state: string; deletable: boolean; }
+export interface ImageSetSummary { setId: number; generationId?: string; state: string; deletable: boolean; ownDraft?: boolean; }
+type SavedVariant = Omit<GeneratedImageSet['variants'][number], 'blob'> & { id: number };
+interface SavedImageSet {
+  ownerId: number; setId: number; generationId: string; ownerRevision: string;
+  manifest: {
+    schemaVersion: number; ownerId: number; generationId: string; projectPath: string;
+    kind: 'timeline-composite' | 'media-sizes'; recipe: GeneratedImageSet['recipe'];
+    sourceIds: number[]; sourceStamps: { id: number; stamp: string }[]; variants: unknown[];
+  };
+  uploaded: SavedVariant[];
+}
+export async function resumeImageSet(ownerId: number, setId: number, generationId: string, signal: AbortSignal): Promise<SavedImageSet> {
+  const saved = await nativeRequest<SavedImageSet>('/images/resume', {
+    method: 'POST', body: JSON.stringify({ ownerId, setId, generationId }), signal, cache: 'no-store',
+  });
+  signal.throwIfAborted();
+  const manifest = saved?.manifest;
+  if (saved?.ownerId !== ownerId || saved.setId !== setId || saved.generationId !== generationId || !previewVersion(saved.ownerRevision) ||
+      manifest?.schemaVersion !== 1 || manifest.ownerId !== ownerId || manifest.generationId !== generationId || manifest.projectPath !== environment.projectRoot ||
+      !Array.isArray(manifest.sourceIds) || !Array.isArray(manifest.sourceStamps) || !manifest.recipe || !Array.isArray(manifest.variants) || manifest.variants.length ||
+      !Array.isArray(saved.uploaded) || saved.uploaded.length > 3) throw new Error('The saved publication could not be verified. No images were sent.');
+  return saved;
+}
 export const imageSets = (ownerId: number, signal?: AbortSignal) => nativeRequest<ImageSetSummary[]>(`/content/${ownerId}/image-sets`, { signal });
 export const deleteImageSet = (ownerId: number, setId: number, key: string) => post(`/images/drafts/${setId}/delete`, { ownerId }, key);
 
@@ -120,7 +142,8 @@ async function base64(blob: Blob): Promise<string> {
 
 /** Retain this instance on retry: each uncertain step uses the same exact request key. */
 export class ImagePublication {
-  readonly generationId = crypto.randomUUID();
+  readonly generationId: string;
+  readonly resumed: boolean;
   readonly ownerId: number;
   readonly generated: GeneratedImageSet;
   readonly kind: 'timeline-composite' | 'media-sizes';
@@ -136,8 +159,38 @@ export class ImagePublication {
   get blockedBeforeWrite(): boolean { return this.writeBlocked; }
   get recovery(): Readonly<{ operationId: string; stoppedRequestId: string }> | undefined { return this.recoveryStep && { operationId: this.recoveryStep.operationId, stoppedRequestId: this.recoveryStep.stoppedRequestId }; }
   private readonly checkContext = captureOperationContext();
-  constructor(ownerId: number, generated: GeneratedImageSet, kind: 'timeline-composite' | 'media-sizes', owner: NativeSnapshot) {
+  constructor(ownerId: number, generated: GeneratedImageSet, kind: 'timeline-composite' | 'media-sizes', owner: NativeSnapshot, saved?: SavedImageSet) {
     this.ownerId = ownerId; this.generated = generated; this.kind = kind; this.owner = owner;
+    this.generationId = saved?.generationId ?? crypto.randomUUID();
+    this.resumed = !!saved;
+    if (saved) {
+      this.setId = saved.setId;
+      this.restoreFiles(saved);
+      this.mutationStarted = true;
+    }
+  }
+
+  private restoreFiles(saved: SavedImageSet, live = false) {
+    const { manifest, uploaded } = saved, { recipe, sources, variants } = this.generated;
+    const ids = JSON.stringify(sources.map(source => source.id));
+    if (saved.ownerRevision !== this.owner?.revision || saved.ownerId !== this.ownerId || saved.setId !== this.setId || saved.generationId !== this.generationId ||
+        manifest.kind !== this.kind || manifest.recipe.template !== recipe.template || manifest.recipe.seed !== recipe.seed ||
+        JSON.stringify(manifest.sourceIds) !== ids || JSON.stringify(manifest.recipe.sourceIds) !== ids || manifest.sourceStamps.length !== sources.length ||
+        sources.some(({ id, stamp }, i) => id !== manifest.sourceStamps[i]?.id || stamp !== manifest.sourceStamps[i]?.stamp)) {
+      throw new Error('The item or its source images changed. The saved copies were kept. Prepare a new preview.');
+    }
+    // On another device the encoder may differ. The server verifies each
+    // stored binary against its original receipt. Keep that exact metadata.
+    if (uploaded.length > variants.length || new Set(uploaded.map(file => file.id)).size !== uploaded.length ||
+        uploaded.some((file, i) => {
+          const expected = variants[i];
+          return !Number.isSafeInteger(file.id) || file.id < 1 || file.name !== expected.name || file.width !== expected.width || file.height !== expected.height ||
+            !['image/webp', 'image/png'].includes(file.mimeType) || !Number.isSafeInteger(file.byteLength) || file.byteLength < 1 || !/^[a-f0-9]{64}$/.test(file.sha256) ||
+            (i < this.uploaded.length && (file.id !== this.uploaded[i].id || file.sha256 !== this.uploaded[i].sha256)) ||
+            (live && i >= this.uploaded.length && (file.sha256 !== expected.sha256 || file.byteLength !== expected.byteLength || file.mimeType !== expected.mimeType));
+        })) throw new Error('The saved sizes do not match this preview. No images were sent.');
+    this.uploaded = uploaded.map(file => ({ ...file }));
+    this.recoveryStep = undefined;
   }
 
   private async write<T>(path: string, body: unknown, key: string, signal: AbortSignal): Promise<T> {
@@ -192,10 +245,31 @@ export class ImagePublication {
       check();
       const { blob, ...variant } = this.generated.variants[index];
       progress(`Uploading image ${index + 1} of ${this.generated.variants.length}…`);
-      const file = await this.write<Record<string, unknown>>(`/images/drafts/${this.setId}/variants/${variant.name}`, {
-        ownerId: this.ownerId, variant, bytesBase64: await base64(blob),
-      }, `${this.generationId}:${variant.name}`, signal);
-      this.uploaded.push(file);
+      const bytesBase64 = await base64(blob);
+      check();
+      try {
+        const file = await this.write<Record<string, unknown>>(`/images/drafts/${this.setId}/variants/${variant.name}`, {
+          ownerId: this.ownerId, variant, bytesBase64,
+        }, `${this.generationId}:${variant.name}`, signal);
+        this.uploaded.push(file);
+      } catch (error) {
+        check();
+        const failure = error as { status?: number; transportFailure?: boolean };
+        if (!(failure?.transportFailure || (failure?.status ?? 0) >= 500 || error instanceof TypeError)) throw error;
+        progress('Checking whether the image was saved…');
+        // A dropped reply is not permission to send bytes twice. Continue
+        // only after verifying the exact file for the interrupted step.
+        try {
+          const saved = await resumeImageSet(this.ownerId, this.setId, this.generationId, signal);
+          check();
+          if (saved.uploaded.length !== index + 1) throw error;
+          this.restoreFiles(saved, true);
+        } catch (verification) {
+          check();
+          if ((verification as { code?: string })?.code === 'image_step_failed') throw verification;
+          throw error;
+        }
+      }
     }
     if (!this.sealed) {
       check();

@@ -16,7 +16,62 @@ const config = moduleUrl(`export const environment={projectRoot:'/Root/Fixture'}
 let source = ts.transpileModule(fs.readFileSync(new URL('../client/services/imageVariantService.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
 for (const [from, to] of [['../configuration', config], ['./nativeApi', native], ['./sensenet', context], ['../utils/posterStripLayout.mjs', new URL('../client/utils/posterStripLayout.mjs', import.meta.url).href]]) source = source.replaceAll(`'${from}'`, JSON.stringify(to));
 source = source.replace("from '../utils/imageReadRetry'", `from '${imageReadRetryModuleUrl}'`);
-const { ImagePublication, OriginalImageUpload, imageCapabilities, imagePresentation, sourceForGeneration } = await import(moduleUrl(source));
+const { ImagePublication, OriginalImageUpload, imageCapabilities, imagePresentation, sourceForGeneration, resumeImageSet } = await import(moduleUrl(source));
+
+function savedPublication() {
+  const generationId = crypto.randomUUID(), owner = { Id: 7, revision: 'sha256:' + 'a'.repeat(64) };
+  const recipe = { template: 'poster-strip-v1', sourceIds: [8], seed: 0 };
+  const sourceStamps = [{ id: 8, stamp: 'b'.repeat(64) }];
+  const variants = [400, 800].map(width => ({ name: 'w' + width, width, height: width / 2, mimeType: 'image/webp', byteLength: 4, sha256: 'c'.repeat(64) }));
+  const generated = { sources: sourceStamps, recipe, variants: variants.map(v => ({ ...v, blob: new Blob(['test']) })) };
+  const manifest = { schemaVersion: 1, generationId, ownerId: 7, kind: 'timeline-composite', projectPath: '/Root/Fixture', recipe, sourceIds: [8], sourceStamps, variants: [] };
+  const saved = structuredClone({ generationId, setId: 30, ownerId: 7, ownerRevision: owner.revision, manifest, uploaded: [{ ...variants[0], id: 50 }] });
+  const calls = [], applied = [];
+  globalThis.imagePublicationFixture = { owner, apply: commands => applied.push(commands), async request(path, init) {
+    const body = JSON.parse(init.body);
+    calls.push({ path, body, key: init.headers?.['Idempotency-Key'] });
+    if (path === '/images/resume') return saved;
+    if (path === '/images/drafts') {
+      saved.generationId = saved.manifest.generationId = body.generationId;
+      return { setId: 30, ownerRevision: owner.revision };
+    }
+    if (path.endsWith('/w400')) throw Object.assign(new Error('lost gateway reply'), { status: 502 });
+    if (path.endsWith('/w800')) return { ...variants[1], id: 51 };
+    assert.equal(path, '/images/drafts/30/seal');
+  } };
+  return { owner, generated, saved, calls, applied, signal: new AbortController().signal };
+}
+
+for (const reload of [false, true]) test('publication continues after ' + (reload ? 'a new session' : 'a lost upload reply') + ' without sending the first size again', async () => {
+  const { owner, generated, saved, calls, applied, signal } = savedPublication();
+  const resumed = reload ? await resumeImageSet(7, 30, saved.generationId, signal) : undefined;
+  const publication = new ImagePublication(7, generated, 'timeline-composite', owner, resumed);
+  assert.equal(applied.length, 0);
+  await publication.publish(signal, () => {});
+  assert.equal(publication.generationId, saved.generationId);
+  assert.deepEqual(calls.map(c => c.path), [...(reload ? [] : ['/images/drafts', '/images/drafts/30/variants/w400']), '/images/resume', '/images/drafts/30/variants/w800', '/images/drafts/30/seal']);
+  assert.equal(calls.at(-2).key, saved.generationId + ':w800');
+  assert.equal(calls.at(-1).key, saved.generationId + ':seal');
+  assert.deepEqual(calls.at(-1).body.variants.map(item => item.id), [50, 51]);
+  assert.deepEqual(applied, [[{ action: 'cover-presentation', targetId: 7, setId: 30, expectedRevision: owner.revision }]]);
+});
+
+test('missing or mismatched evidence cannot advance a lost upload or replace original stamps', async () => {
+  for (const fault of ['missing', 'hash', 'stale', 'order', 'revision', 'wrong-size']) {
+    const { owner, generated, saved, calls, applied, signal } = savedPublication();
+    if (fault === 'missing') saved.uploaded = [];
+    if (fault === 'hash') saved.uploaded[0].sha256 = 'f'.repeat(64);
+    if (fault === 'stale') saved.manifest.sourceStamps[0].stamp = 'f'.repeat(64);
+    if (fault === 'order') saved.manifest.recipe.sourceIds = [11];
+    if (fault === 'revision') saved.ownerRevision = 'sha256:' + 'd'.repeat(64);
+    if (fault === 'wrong-size') saved.uploaded[0].width++;
+    const live = new ImagePublication(7, generated, 'timeline-composite', owner);
+    await assert.rejects(live.publish(signal, () => {}), /lost gateway/);
+    assert.equal(calls.at(-1).path, '/images/resume');
+    assert.deepEqual(applied, []);
+    if (!['hash', 'missing'].includes(fault)) assert.throws(() => new ImagePublication(7, generated, 'timeline-composite', owner, saved));
+  }
+});
 
 test('uncertain image recovery retains its exact step key, requires explicit stopped confirmation and accepts only zero-write matching results', async () => {
   const operationId = crypto.randomUUID(), stoppedRequestId = crypto.randomUUID(), calls = [];

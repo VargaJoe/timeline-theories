@@ -37,6 +37,29 @@ test('renewed owner discovery verifies exact draft/key and historical requests w
   assert.equal(f.state.writes,0); assert.deepEqual([...f.records],before); assert.equal(f.state.owners,2);
 });
 
+test('a pending size exposes the original generation key only after current source and manifest validation', async () => {
+  const { manifest } = JSON.parse(draft().payload), key = manifest.generationId + ':w400';
+  const operationId = imageOperationId(originalPrincipal, key, 'image-variant');
+  const original = { operationId, action: 'image-variant', targetId: 90, setId: 92, manifestHash: hash(manifest),
+    variant: { name: 'w400', width: 400, height: 200, mimeType: 'image/webp', byteLength: 100, sha256: '6'.repeat(64) } };
+  const row = { ...draft(), operation_id: operationId, request_hash: hash(original),
+    payload: JSON.stringify({ ...original, requestHash: hash(original) }),
+    before_state: JSON.stringify({ owner: { Id: 90 }, sealed: false, setId: 92, manifest }) };
+  const ref = registration(row);
+  const f = fixture([row], [ref]);
+  f.context.repo.images.set = async (id, ownerId, options) => {
+    assert.equal(id, 92); assert.equal(ownerId, 90); assert.equal(options.sealed, false);
+    return { Id: id, manifest };
+  };
+  const result = await discoverPendingImageDrafts(f.context, f.store);
+  assert.deepEqual(result.data, [{ operationId, ownerId: 90, title: 'Current owner title', action: 'image-variant', idempotencyKey: key, requestIds: [ref.requestId] }]);
+  f.context.repo.images.set = async () => { throw new DomainError('permission_denied', 'denied', 403); };
+  assert.deepEqual((await discoverPendingImageDrafts(f.context, f.store)).data, []);
+  f.context.repo.images.set = async () => ({ Id: 92, manifest: { ...manifest, generationId: randomUUID() } });
+  assert.deepEqual((await discoverPendingImageDrafts(f.context, f.store)).data, []);
+  assert.equal(f.state.writes, 0);
+});
+
 test('original grant ownership follows its saved backend identity even after renewal, without exposing foreign pending state', async () => {
   const grantId=randomUUID(), own=draft('grant:'+grantId), foreign=draft('session:99:foreign'), exact=registration(own), f=fixture([own,foreign],[exact]);
   f.records.set('grant-ids/'+grantId,{id:grantId,identity:42,expires:1});

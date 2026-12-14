@@ -356,6 +356,24 @@ test('bounded PNG JPEG and WebP headers and dimensions match approved bytes', ()
   }
 });
 
+test('variant source denial stops queued reads, drains all workers and reports the earliest selected error', async () => {
+  const started = [], finished = [], first = new Error('earliest source denied');
+  const images = new ImageAssets({
+    async imageSourceSnapshot(id) {
+      started.push(id);
+      if (id !== 2) await new Promise(resolve => setImmediate(resolve));
+      finished.push(id);
+      if (id === 1) throw first;
+      if (id === 2) throw new Error('second source denied first');
+      return { Type: 'MediaItem', CoverImageBin: { ContentType: 'image/png' } };
+    },
+  });
+  const sourceStamps = Array.from({ length: 12 }, (_, i) => ({ id: i + 1 }));
+  await assert.rejects(images.assertSources({ sourceStamps }, { variantUpload: true }), error => error === first);
+  assert.deepEqual(started, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(finished, [2, 1, 3, 4, 5, 6]);
+});
+
 test('source hashes run only on explicit phases while upload checks use metadata Open', async () => {
   const bytes=raster.png(4,6);let originals=0,metadata=0,anonymous=0;
   const source={Id:10,Type:'MediaItem',CoverImageBin:{ContentType:'image/png'}};

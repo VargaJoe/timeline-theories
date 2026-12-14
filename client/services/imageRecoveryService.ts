@@ -5,13 +5,15 @@ export interface PendingImagePublication {
   operationId: string;
   ownerId: number;
   title: string;
-  action: 'image-draft';
+  action: 'image-draft' | 'image-variant';
   idempotencyKey: string;
   requestIds: string[];
   requestReferenceRequired?: boolean;
 }
 export interface ImageRecoveryResult {
   operationId: string;
+  operatorMustConfirmStopped?: boolean;
+  stoppedRequestId?: string;
   confirmed?: boolean;
   pending: boolean;
   abandoned?: boolean;
@@ -44,9 +46,9 @@ export async function pendingImagePublications(signal: AbortSignal): Promise<Pen
     || envelope.unsupportedPending !== undefined && envelope.unsupportedPending !== true
     || !Array.isArray(items) || items.length > 100 || items.some(item => !item || typeof item !== 'object'
     || Object.keys(item).some(key => !['operationId', 'ownerId', 'title', 'action', 'idempotencyKey', 'requestIds', 'requestReferenceRequired'].includes(key))
-    || !uuid(item.operationId) || !Number.isSafeInteger(item.ownerId) || item.ownerId < 1 || item.action !== 'image-draft'
+    || !uuid(item.operationId) || !Number.isSafeInteger(item.ownerId) || item.ownerId < 1 || !['image-draft', 'image-variant'].includes(item.action)
     || typeof item.title !== 'string' || item.title.length > 500 || typeof item.idempotencyKey !== 'string'
-    || !item.idempotencyKey.endsWith(':draft') || !uuid(item.idempotencyKey.slice(0, -6))
+    || !uuid(item.idempotencyKey.slice(0, 36)) || (item.action === 'image-draft' ? item.idempotencyKey.slice(36) !== ':draft' : !/^:w[1-9][0-9]{0,3}$/.test(item.idempotencyKey.slice(36)))
     || !Array.isArray(item.requestIds) || item.requestIds.length > 200 || item.requestIds.some((id: unknown) => !uuid(id))
     || new Set(item.requestIds).size !== item.requestIds.length || item.requestReferenceRequired !== undefined && item.requestReferenceRequired !== true
     || item.requestReferenceRequired === true && item.requestIds.length !== 0)
@@ -68,6 +70,7 @@ export async function recoverPendingImage(publication: PendingImagePublication, 
   const result = await response.json() as ImageRecoveryResult;
   check(); signal.throwIfAborted();
   if (!result || result.operationId !== publication.operationId || result.repositoryWrites !== 0 || typeof result.pending !== 'boolean'
+    || result.operatorMustConfirmStopped && (!result.pending || !uuid(result.stoppedRequestId))
     || result.abandoned && (result.pending || result.confirmed || result.failure?.code !== 'image_publication_abandoned')
     || !response.ok && !(response.status === 409 && result.pending)) throw new Error('The saved publication could not be verified. Its original reference has been kept.');
   return result;

@@ -14,6 +14,23 @@ const TRANSPORT_ERRORS = new Set(['repository_transport', 'repository_timeout', 
 const fail = (code, message, status = 400) => { throw new DomainError(code, message, status); };
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const only = (value, keys) => { assertObject(value); if (Object.keys(value).some(key => !keys.includes(key))) fail('invalid_image_asset', 'Unknown image asset property.'); };
+
+// Keep each caller GET and its anonymous GET/HEAD in one worker. Drain started
+// reads and preserve the earliest input error without returning a partial batch.
+export async function readImageSources(sources, read, concurrency = 1) {
+  const data = new Array(sources.length); let next = 0, failed;
+  async function worker() {
+    while (!failed && next < sources.length) {
+      const index = next++;
+      try { data[index] = await read(sources[index]); }
+      catch (error) { if (!failed || index < failed.index) failed = { index, error }; }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, sources.length) }, worker));
+  if (failed) throw failed.error;
+  return data;
+}
+
 export const isImageMutation = payload => IMAGE_ACTIONS.has(payload?.action);
 export function imageOperationId(principal, key, action) {
   if (typeof key !== 'string' || !/^[A-Za-z0-9_.:-]{8,128}$/.test(key)) fail('invalid_idempotency_key', 'Idempotency-Key must contain 8..128 safe characters.');
@@ -152,8 +169,8 @@ export class ImageAssets {
     if (manifest.projectPath !== this.repo.paths.root || manifest.ownerId !== ownerId) fail('image_owner_mismatch', 'Image manifest belongs to a different owner or project.', 403);
     return manifest;
   }
-  async set(setId, ownerId, { owner, write = true, sources = true, stamps = false, sealed } = {}) {
-    owner ??= await this.owner(ownerId, { write });
+  async set(setId, ownerId, { owner, write = true, sources = true, stamps = false, sealed, variantUpload = false } = {}) {
+    owner ??= await this.owner(ownerId);
     if (write) await this.repo.assert([{ target: owner.Id, action: 'cover' }]);
     const root = await this.storage(owner, { force: true });
     if (!root) fail('image_unavailable', 'The owner has no managed image storage.', 404);
@@ -167,11 +184,13 @@ export class ImageAssets {
     this.kind(owner, manifest);
     if (manifest.generationId !== row.Name) fail('image_owner_mismatch', 'Image generation folder and manifest differ.', 403);
     if (sealed !== undefined && value.sealed !== sealed) fail('image_set_state', sealed ? 'Publish requires a completed image set.' : 'This image set is already completed.', 409);
-    if (sources) await this.assertSources(manifest, { stamps, publicOwner: write && await this.isPublic(owner) });
+    if (sources) await this.assertSources(manifest, { stamps, publicOwner: write && await this.isPublic(owner), variantUpload });
     return { ...row, root, owner, manifest, Sealed: value.sealed, GenerationId: row.Name, ownerRevision: value.ownerRevision };
   }
-  async assertSources(manifest, { stamps = false, publicOwner = false } = {}) {
-    for (const source of manifest.sourceStamps) {
+  async assertSources(manifest, { stamps = false, publicOwner = false, variantUpload = false } = {}) {
+    // Two waves for twelve posters. Never fan out full original downloads.
+    const concurrency = variantUpload && !stamps ? 6 : 1;
+    await readImageSources(manifest.sourceStamps, async source => {
       const row = await this.repo.imageSourceSnapshot(source.id);
       if (!['MediaItem', 'BookMediaItem'].includes(row.Type)) fail('invalid_image_source', 'Generated image sources must be media originals.', 403);
       if (!['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'].includes(row.CoverImageBin?.ContentType)) fail('image_original_required', 'Upload the original PNG, JPEG or WebP cover to SenseNet before generating variants.');
@@ -179,7 +198,7 @@ export class ImageAssets {
       if (publicOwner) {
         try { await this.repo.anonymousRead(source.id, { binary: true }); } catch (error) { if ([401, 403, 404].includes(error.status)) fail('image_source_not_public', 'A public image presentation requires publicly readable original sources.', 403); throw error; }
       }
-    }
+    }, concurrency);
   }
   kind(owner, manifest) { if (manifest.kind !== (owner.Type === 'Timeline' ? 'timeline-composite' : 'media-sizes')) fail('invalid_image_asset', 'Image generation kind does not match its owner.'); }
   async isPublic(owner) { try { await this.repo.anonymousRead(owner.Id); if (owner.Type === 'Timeline' && owner.IsVisible === false) fail('image_owner_privacy_conflict', 'This private timeline is anonymously readable in SenseNet. Correct its existing access settings before storing generated images.', 403); return true; } catch (error) { if (error.code !== 'image_owner_privacy_conflict' && [401, 403, 404].includes(error.status)) return false; throw error; } }
@@ -201,16 +220,18 @@ export class ImageAssets {
   }
   async entries(path, top = 201, parentId) {
     parentId ??= (await this.node(path)).Id;
-    return (await this.repo.collection(path, { query: '+ParentId:' + assertId(parentId) + ' .AUTOFILTERS:OFF .LIFESPAN:OFF', '$select': projection, '$top': top, '$orderby': 'Id', metadata: 'no' })).results;
+    return (await this.repo.collection(path, { query: '+ParentId:' + assertId(parentId) + ' .AUTOFILTERS:OFF .LIFESPAN:OFF', '$select': projection + ',CreatedById', '$top': top, '$orderby': 'Id', metadata: 'no' })).results;
   }
-  async list(ownerId) {
+  async list(ownerId, identity) {
     const owner = await this.owner(ownerId, { write: true }), root = await this.storage(owner);
     if (!root) return { sets: [], hasMore: false };
     const rows = await this.entries(root.Path, 51, root.Id), sets = [];
     for (const row of rows.slice(0, 50)) {
       const set = await this.set(row.Id, owner.Id, { owner, sources: false });
       let deletable = false; try { await this.deletePreflight(owner, set.Id); deletable = true; } catch (error) { if (![403, 409].includes(error.status)) throw error; }
-      sets.push({ setId: set.Id, generationId: set.GenerationId, state: root.value.activeSetId === set.Id ? 'active' : set.Sealed ? 'inactive' : 'draft', deletable });
+      const state = root.value.activeSetId === set.Id ? 'active' : set.Sealed ? 'inactive' : 'draft';
+      const ownDraft = state === 'draft' && Number.isSafeInteger(identity) && row.CreatedById === identity;
+      sets.push({ setId: set.Id, generationId: set.GenerationId, state, deletable, ...(ownDraft ? { ownDraft } : {}) });
     }
     return { sets, hasMore: rows.length > 50 };
   }
@@ -301,7 +322,12 @@ export class ImageAssets {
     // authorized canonical root, never a legacy fallback or the POST response.
     root = await this.storage(after, { fresh: true, canonicalOnly: true }); return root;
   }
+  draftState(set) {
+    if (set.Sealed) fail('image_set_state', 'This image set is already completed.', 409);
+    return { owner: set.owner, root: { Id: set.root.Id, Path: set.root.Path }, setId: set.Id, manifest: set.manifest, sealed: set.Sealed };
+  }
   async before(payload) {
+    if (payload.action === 'image-variant') return this.draftState(await this.set(payload.setId, payload.targetId, { sealed: false, variantUpload: true }));
     const owner = await this.owner(payload.targetId, { write: true });
     if (payload.action === 'image-draft') {
       this.kind(owner, payload.manifest);
@@ -318,7 +344,7 @@ export class ImageAssets {
     }
     const set = await this.set(payload.setId, owner.Id, { owner, sealed: false });
     if (payload.action === 'image-seal') await this.assertSources(set.manifest, { stamps: true, publicOwner: await this.isPublic(owner) });
-    return { owner, root: { Id: set.root.Id, Path: set.root.Path }, setId: set.Id, manifest: set.manifest, sealed: set.Sealed };
+    return this.draftState(set);
   }
   async addNew(id, type) { await this.repo.assert([{ target: id, action: 'create', type }]); }
   async write(payload, transient) {
@@ -341,19 +367,20 @@ export class ImageAssets {
         await this.repo.api(set.Id, null, { method: 'DELETE', query: { permanent: 'true' }, onDispatch }); acknowledged = true;
         return { ok: true, result: { id: owner.Id, setId: set.Id, deleted: true } };
       }
-      const set = await this.set(payload.setId, payload.targetId, { sealed: false });
+      const set = await this.set(payload.setId, payload.targetId, { sealed: false, sources: payload.action !== 'image-variant' });
       if (hash(set.manifest) !== payload.manifestHash) fail('image_draft_changed', 'Draft metadata changed since the request was saved.', 409);
-      await this.repo.assert([{ target: set.Id, action: 'update' }]);
       if (payload.action === 'image-variant') {
         if (!Buffer.isBuffer(transient?.bytes)) fail('image_integrity', 'Transient image bytes are unavailable.'); validateImageBytes(transient.bytes, payload.variant);
-        await this.repo.assert([{ target: set.Id, action: 'create', type: 'File' }]);
+        await this.repo.assert([{ target: set.Id, action: 'update' }, { target: set.Id, action: 'create', type: 'File' }]);
         const currentFiles = await this.entries(set.Path, 4, set.Id);
         if (currentFiles.length >= 3 || currentFiles.some(row => row.Name.startsWith(payload.variant.name + '.'))) fail('image_variant_exists', 'This draft already contains that size or its maximum file count.', 409);
         try { await this.node(set.Path + '/' + fileName(payload.variant)); fail('image_variant_exists', 'This draft already contains that size.', 409); } catch (error) { if (error.status !== 404) throw error; }
+        await this.assertSources(set.manifest, { publicOwner: await this.isPublic(set.owner), variantUpload: true });
         await this.upload(set, payload.variant, transient.bytes, onDispatch); acknowledged = true;
         return { ok: true, result: await this.variantResult(payload) };
       }
       if (payload.action === 'image-seal') {
+        await this.repo.assert([{ target: set.Id, action: 'update' }]);
         const manifest = validateImageManifest({ ...set.manifest, variants: payload.variants });
         await this.assertSources(manifest, { stamps: true, publicOwner: await this.isPublic(set.owner) }); await this.verifyFiles(set, manifest.variants);
         await this.repo.api(set.Id, null, { method: 'PATCH', query: { '$select': 'Id', metadata: 'no' }, body: { Description: JSON.stringify({ protocol: IMAGE_PROTOCOL, manifest, sealed: true, ownerRevision: set.ownerRevision }) }, onDispatch }); acknowledged = true;
