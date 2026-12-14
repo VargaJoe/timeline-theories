@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validateFields,metadataDiff} from '../client/domain/content.mjs';
+import {validateFields,metadataDiff,safeName} from '../client/domain/content.mjs';
+
+test('new Name writes reject whitespace while legacy reads and human titles retain spaces',()=>{
+  for(const whitespace of [' ','\t','\r','\n','\v','\u0085','\u00a0','\u2007','\u2028','\u202f','\u3000','\ufeff']){
+    const Name='old'+whitespace+'name';
+    assert.throws(()=>validateFields('MediaItem',{Name}),error=>error.code==='invalid_name');
+    assert.throws(()=>validateFields('MediaItem',{Name,DisplayName:'Human title'},{create:true}),error=>error.code==='invalid_name');
+  }
+  assert.equal(safeName('legacy name'),'legacy name');
+  assert.equal(validateFields('MediaItem',{Name:'safe-name'}).Name,'safe-name');
+  assert.equal(validateFields('MediaItem',{Title:'Human title'}).Title,'Human title');
+});
 
 test('book create supports both documented single-choice representations',()=>{
   for(const MediaType of ['book',['book']])assert.deepEqual(validateFields('BookMediaItem',{Name:'book',DisplayName:'Book',MediaType},{create:true}).MediaType,MediaType);

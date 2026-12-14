@@ -7,14 +7,12 @@ The [feature audit](feature-status-audit-2026-10-14.md) is the current status re
 
 ## Current publication follow-up
 
-The native production POST500 is traced to the ECM naming expression rejecting
-ASCII spaces in existing parent paths. The isolated SnAuth Docker before/after
-test reproduces the failure and verifies a one-setting correction, exact stopped
-recovery and full publication by two users. The reviewable ECM override,
-regression coverage, global naming effect and Joe's manual rollout steps are in
-[the compatibility handoff](sensenet-space-path-publication-2026-12-07.md).
-Joe retains production configuration rollout, merge and deployment. Snapshot
-latency remains open; the handoff records measured native image-check costs.
+The ECM rejected image storage under legacy paths containing spaces. Keep its
+strict naming policy. The PR77 global exception is withdrawn. New internal
+names must be free of whitespace. Human titles can still contain spaces.
+See the [CMS audit and verification](strict-content-name-migration.md) and
+[original diagnosis](sensenet-space-path-publication-2026-12-07.md).
+Snapshot latency remains open.
 
 ## Delivered foundations
 
