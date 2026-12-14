@@ -18,50 +18,58 @@ The production report on 2026-11-16 was traced, read-only, to the unfinished
 2026-11-07 Eastrail draft. Deploying new code preserves that journal; deployment
 alone does not resolve the pending native outcome.
 
-## User flow
+## Resume a saved cover
 
-1. Sign in as the backend user who started the old publication and open a
-   timeline's **Edit Timeline → List cover** panel.
-2. Expand **Recover an unfinished publication** and click
-   **Check my unfinished publications**. Nothing is fetched or polled until this
-   explicit action. The old draft may belong to a different timeline.
-3. Select the original publication and click **Check original saved outcome**.
-   If the native result is complete, its original receipt is reconciled.
-4. If still unconfirmed, an operator must verify that the exact original server
-   request has stopped. Its immutable registration supplies a reference, not
-   stop evidence. A timeout, an old timestamp, or another released writer does
-   not establish this. Only then confirm the checkbox and click
-   **Close original failed attempt**.
-5. For an overlapping change, prepare a fresh preview and publish after the
-   conflict finishes or is recovered. Independent changes need no such closure.
-   Closure keeps the original artwork,
-   published artwork and partial generated copies; it does not roll them back.
+1. Sign in with the original backend account and open **Edit Timeline → List cover**.
+2. Choose **Resume saved cover** next to the saved draft. The editor checks
+   current access, the original recipe, saved receipts and native files. It
+   builds a preview and shows how many sizes are already saved.
+3. Check the preview and choose **Continue publication**. The editor uploads
+   only missing sizes under the original generation, seals the set and applies
+   the selection with the saved owner revision. An interrupted upload in an
+   open editor gets one immediate verification attempt after a lost reply.
+4. **Delete unused copies** applies only to inactive, sealed sets. Deleting a
+   draft requires a separate explicit confirmation and removes its files.
 
-Recovery uses the existing `/images/recovery` endpoint, original operation and
-original idempotency key. It sends **zero SenseNet writes**. A successful saved
-receipt wins over abandonment. Explicit abandonment archives an unconfirmed
-failed attempt, releases its pending fence, and preserves its native partial
-state. No upload or native creation is redispatched by recovery.
+`POST /api/v1/images/resume` accepts the owner, set and generation IDs. The server
+requires a current owner session, covers:write, the same backend identity and
+current edit access. It checks ordered source IDs, caller and public access,
+the exact original operation keys and stored binary hashes. It can reconcile
+a pending upload from a released writer. It never submits image bytes or
+attests that a writer stopped. The browser verifies the original source hashes
+again. A new encoder may produce different bytes even for identical posters,
+so the original verified receipt supplies the metadata for each retained size.
 
-## New discovery endpoint
+New generations have a private index of operation and request IDs per account,
+owner and generation. An older draft requires a complete legacy search of up
+to 200 writer registrations. A successful legacy resume saves the verified
+references together before the next upload. If the history is incomplete,
+keep the draft and use the original session or exact operation references.
+Do not infer ownership from a visible folder alone.
 
-`GET /api/v1/images/recovery/pending` requires the current backend owner session
-and `covers:write`; delegated credentials cannot call discovery. It returns only
-that backend identity's own recoverable **image drafts**, after renewing current
-owner Save access. Renewed browser sessions can recover their earlier sessions'
-drafts. Foreign operations, payloads, before-states and principals are not
-disclosed.
+## Check an unconfirmed request
 
-The endpoint verifies the saved payload/hash, manifest binding and deterministic
-`generationId:draft` key against the original operation ID. It searches at most
-200 immutable writer registrations, using bounded strong reads. An incomplete
-scan or missing registration returns no guessed references; the exact request
-reference must then be supplied by the operator. Registration is never accepted
-as proof that an invocation stopped.
+1. Open **Recover an unfinished publication** and click **Check my unfinished
+   publications**. The check is explicit and can find operations on another
+   timeline. Choose the original request and click **Check original saved outcome**.
+2. If a writer is held, an operator must verify that the exact original
+   invocation stopped. A timeout, old timestamp or registration cannot prove
+   this. Only then confirm the checkbox and choose **Recover stopped request**.
+3. After confirmation, resume the saved draft on its original item. **Close
+   original failed attempt** is a separate choice for abandoning an
+   unconfirmed stopped operation. Existing files are preserved. A terminal
+   failure before an upload saved a file requires a fresh preview.
 
-Discovery is `no-store` and writes no aliases, receipts, transfers, coordinator
-records or repository content. Other pending actions and custom agent keys still
-need their original saved plan/key; this is not a general journal reset tool.
+`GET /api/v1/images/recovery/pending` is a no-store metadata check for a
+current backend owner session with covers:write. Delegated credentials are
+rejected. It lists only that account's pending draft creation and variant
+operations after current owner Save and any required source checks. It verifies
+payload and manifest hashes and the exact generationId:draft or generationId:wN
+key. It never guesses missing request references or releases a writer.
+
+`POST /api/v1/images/recovery` reconciles the original operation and key with
+zero SenseNet writes. A successful receipt wins over abandonment. Other pending
+actions and custom keys still require their original saved plan or key.
 
 ## What actually conflicts
 

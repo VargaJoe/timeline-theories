@@ -5,6 +5,7 @@ import { currentMutationScope as mutationScope } from './mutation-scopes.mjs';
 import { imageOperationId } from './image-assets.mjs';
 import { MutationJournal } from './journal.mjs';
 import { imageJobInput } from './image-jobs.mjs';
+import { preserveRecoveryHistory } from './image-step-history.mjs';
 
 const failure = (code, message, details) => new DomainError(code, message, 409, details);
 const imageActions = ['image-draft', 'image-variant', 'image-seal', 'image-delete'];
@@ -232,6 +233,7 @@ export async function recoverImage(context, input, idempotencyKey, store, coordi
     }
     assertUuid(input.stoppedRequestId, 'Stopped request ID');
     if (held.owner.requestId !== input.stoppedRequestId) throw failure('coordinator_owner_conflict', 'This is not the exact held image invocation.');
+    await preserveRecoveryHistory(context, store, row, payload, idempotencyKey);
     // Preserve exact stop authority before release: an independent active owner
     // keeps the index held with no top-level tombstone if the release ack is lost.
     await store.immutable(stopKey, stopProof, 'idempotency_conflict');
@@ -244,6 +246,7 @@ export async function recoverImage(context, input, idempotencyKey, store, coordi
     if (!(proof?.data.identity === context.identity.Id && proof.data.principal === row.principal) && (held.owner?.requestId !== input.stoppedRequestId || held.owner.operationId !== input.operationId || held.owner.identity !== context.identity.Id)) throw failure('coordinator_owner_conflict', 'The confirmed stopped request differs from the saved image invocation.');
     await store.immutable(stopKey, stopProof, 'idempotency_conflict');
   }
+  if (held.state !== 'held') await preserveRecoveryHistory(context, store, row, payload, idempotencyKey);
   return coordinator.run(async () => {
     await context.check();
     const journal = new MutationJournal(store, row.principal, context.repo);

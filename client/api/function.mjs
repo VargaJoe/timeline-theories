@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { repositoryFailureDetails } from './repository-diagnostics.mjs';
 import { currentMutationScope as mutationScope, mergeScopes } from './mutation-scopes.mjs';
-import { Store, WRITER_REQUEST_DISCOVERY_LIMIT } from './store.mjs';
+import { Store, WRITER_REQUEST_DISCOVERY_LIMIT, pendingMutationScope } from './store.mjs';
 import { Coordinator } from './coordinator.mjs';
 import { MutationJournal } from './journal.mjs';
 import { loadConfig } from './config.mjs';
@@ -17,13 +17,14 @@ import { resolveProviderKeys } from './provider-secrets.mjs';
 import { JobService } from './jobs.mjs';
 import { TransferService, TRANSFER_JSON_BYTES, TRANSFER_CHUNK_BYTES } from './transfers.mjs';
 import { verifyAppStorage } from './storage-selftest.mjs';
-import { IMAGE_PROTOCOL, IMAGE_LIMITS, imageOperationId, validateImageManifest, validateImageVariant, decodeImageVariant } from './image-assets.mjs';
+import { IMAGE_PROTOCOL, IMAGE_LIMITS, imageOperationId, validateImageManifest, validateImageVariant, decodeImageVariant, readImageSources } from './image-assets.mjs';
 import { hash, assertUuid } from './store.mjs';
 import { observeHeldImage, recoverImage } from './image-recovery.mjs';
 import { imageJobAction } from './image-jobs.mjs';
+import { resumeImageSet } from './image-resume.mjs';
 import { discoverPendingImageDrafts } from './image-recovery-discovery.mjs';
 
-const routes = ['capabilities','openapi.json','schemas/{type}','lookup','snapshots','content/{id}','content/{id}/cover','content/{id}/image-presentation','content/{id}/image-presentation/editor','content/{id}/image-sets','images/capabilities','images/preview-sources','images/recovery','images/recovery/pending','images/drafts','images/drafts/{setId}/variants/{name}','images/drafts/{setId}/seal','images/drafts/{setId}/delete','images/{ownerId}/{generationId}/{name}','timelines','media','books','entries','plans','plans/{id}/apply','recovery','providers/books/search','providers/books/details','providers/media/lookup','providers/trakt/list','exchange/{timelineId}/export','exchange/{timelineId}/preview','grants','grants/{id}/revoke','jobs/{id}','jobs/{id}/cancel','uploads','uploads/{id}/chunks/{index}','uploads/{id}/complete','downloads/{id}/chunks/{index}'];
+const routes = ['capabilities','openapi.json','schemas/{type}','lookup','snapshots','content/{id}','content/{id}/cover','content/{id}/image-presentation','content/{id}/image-presentation/editor','content/{id}/image-sets','images/capabilities','images/preview-sources','images/resume','images/recovery','images/recovery/pending','images/drafts','images/drafts/{setId}/variants/{name}','images/drafts/{setId}/seal','images/drafts/{setId}/delete','images/{ownerId}/{generationId}/{name}','timelines','media','books','entries','plans','plans/{id}/apply','recovery','providers/books/search','providers/books/details','providers/media/lookup','providers/trakt/list','exchange/{timelineId}/export','exchange/{timelineId}/preview','grants','grants/{id}/revoke','jobs/{id}','jobs/{id}/cancel','uploads','uploads/{id}/chunks/{index}','uploads/{id}/complete','downloads/{id}/chunks/{index}'];
 const longRoute = (method, route) => method === 'POST' && (imageJobAction(route) || route === 'plans' || /^plans\/[0-9a-f-]{36}\/apply$/.test(route) || route.startsWith('providers/') || /^exchange\/\d+\/preview$/.test(route)) || method === 'GET' && /^exchange\/\d+\/export$/.test(route);
 const descriptor = (status, value, readTargets = []) => ({ status, headers: {'Content-Type':'application/json; charset=utf-8'}, body: Buffer.from(JSON.stringify(value)), readTargets });
 function failure(error, requestId) {
@@ -44,21 +45,6 @@ async function bodyJson(request, limit = TRANSFER_JSON_BYTES) {
   let input; try { input = JSON.parse((await bytes(request, limit)).toString()); } catch (error) { if (error instanceof DomainError) throw error; throw new DomainError('invalid_json','Invalid JSON body.'); }
   assertObject(input); return input;
 }
-async function readSnapshots(repo, ids, read = id => repo.read(id), concurrency = 8) {
-  const data = new Array(ids.length); let next = 0, failed;
-  async function worker() {
-    while (!failed && next < ids.length) {
-      const index = next++;
-      try { data[index] = await read(ids[index]); }
-      catch (error) { if (!failed || index < failed.index) failed = { index, error }; }
-    }
-  }
-  // Bound complete caller-ACL reads, preserve input order, and drain started
-  // reads before returning the earliest input failure without a partial batch.
-  await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, worker));
-  if (failed) throw failed.error;
-  return data;
-}
 function normalized(request, config, background = false) {
   const incoming = new URL(request.url), url = new URL(config.frontendOrigin);
   url.pathname = background ? '/.netlify/functions/native-api-background' : incoming.pathname.replace(/^\/\.netlify\/functions\/native-api\/(?:v1\/)?/, '/api/v1/');
@@ -70,7 +56,7 @@ function capabilities(config) {
   return { version:'1', basePath:'/api/v1', runtime:'Netlify Functions in the Timeline app', repository:config.repositoryUrl, authority:config.authority, project:config.projectRoot, readOnly:config.readOnly, backendProtocolRequired:'gateway-coordinated-v1', backendAvailability:'Standard SenseNet HTTP API; verified on exact requests.',
     authentication:{scheme:'Bearer',scopedCredentials:true,browserSession:'Backend-validated user credential with the configured app Origin or X-Timeline-Client-Origin.',maxLifetimeSeconds:2592000,bindingHeaders:['X-Timeline-Repository','X-Timeline-Authority','X-Timeline-Project']},scopes:SCOPES,operations:routes,
     limits:{pageSize:100,planTargets:5000,planLifetimeSeconds:900,jsonBytes:TRANSFER_JSON_BYTES,logicalPlanJsonBytes:20*1024*1024,chunkBytes:TRANSFER_CHUNK_BYTES,coverBytes:10*1024*1024,zipBytes:64*1024*1024,backgroundSeconds:900},
-    images:{protocol:IMAGE_PROTOCOL,availability:'Standard caller-authorized SystemFolder/Folder/File storage; owner permissions and child settings are checked before writing.',storage:'SenseNet owner/(images) SystemFolder; generated bytes never enter application plans, jobs or Blobs transfers.',limits:IMAGE_LIMITS,recoveryDiscovery:{path:'/api/v1/images/recovery/pending',method:'GET',scope:'covers:write',ownerSessionRequired:true,actions:['image-draft'],requestRegistrationLimit:WRITER_REQUEST_DISCOVERY_LIMIT,policy:'Explicit read-only owner discovery. Historical request registration does not prove an invocation stopped; exact original-key recovery and explicit stopped confirmation remain separate.'}},
+    images:{protocol:IMAGE_PROTOCOL,availability:'Standard caller-authorized SystemFolder/Folder/File storage; owner permissions and child settings are checked before writing.',storage:'SenseNet owner/(images) SystemFolder; generated bytes never enter application plans, jobs or Blobs transfers.',limits:IMAGE_LIMITS,recoveryDiscovery:{path:'/api/v1/images/recovery/pending',method:'GET',scope:'covers:write',ownerSessionRequired:true,actions:['image-draft','image-variant'],requestRegistrationLimit:WRITER_REQUEST_DISCOVERY_LIMIT,policy:'Explicit read-only owner discovery. Historical request registration does not prove an invocation stopped; exact original-key recovery and explicit stopped confirmation remain separate.'}},
     providers:{environment:createProviderService({keys:{omdb:process.env.OMDB_API_KEY,tmdb:process.env.TMDB_API_KEY,trakt:process.env.TRAKT_API_KEY,googlebooks:process.env.GOOGLE_BOOKS_API_KEY}}).status(),repositoryKeyStore:config.providerKeyPaths,keyAvailability:'Checked privately using the caller credential.'},
     concurrency:{protocol:'gateway-coordinated-v1',revision:'sha256 snapshot hash',coordinator:'Strong Netlify app Blobs CAS admits disjoint resource scopes concurrently; each invocation retains unique nonce/scope ownership.',receipts:'Private durable intents fence overlapping resources only. Uncertain writes are reconciled without redispatch.',stoppedInvocation:'Original backend identity must confirm the exact stopped request ID; no automatic takeover.',externalRepositoryWriters:'Outside the application coordination boundary.',atomicBatch:false,atomicFieldsAndCover:false},
     inventory:{configured:!!config.inventoryCredential,requiredFor:['create/rename collision preflight','full order','timeline deletion','media reference preflight'],policy:'Explicit read-only identity. Mutations and public snapshots always use caller ACL.'},exchange:'19-column timeline_data.tsv plus covers; references require existing local media IDs.' };
@@ -125,7 +111,7 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       const ownerId = assertId(input.ownerId), ids = input.sourceIds.map(assertId);
       const owner = await context.repo.read(ownerId, { image: false });
       if (!['Timeline', 'MediaItem', 'BookMediaItem'].includes(owner.Type) || owner.Type !== 'Timeline' && (ids.length !== 1 || ids[0] !== ownerId)) throw new DomainError('invalid_input', 'Preview sources do not match this owner type.');
-      const sources = await readSnapshots(context.repo, ids, async id => {
+      const sources = await readImageSources(ids, async id => {
         const source = await context.repo.imageSourceSnapshot(id);
         if (owner.Type === 'Timeline' && !['MediaItem', 'BookMediaItem'].includes(source.Type)) throw new DomainError('invalid_input', 'Timeline posters require media sources.');
         if (!source.CoverImageBin || !['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'].includes(source.CoverImageBin.ContentType)) throw new DomainError('cover_unavailable', 'Upload an original cover before preparing image sizes.', 404);
@@ -145,7 +131,7 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
     }
     if (imageSets && method === 'GET') {
       requireScope(context, 'covers:write'); const ownerId = assertId(Number(imageSets[1]));
-      const result = await context.repo.images.list(ownerId);
+      const result = await context.repo.images.list(ownerId, context.grant ? undefined : context.identity.Id);
       return descriptor(200, { data: result.sets, hasMore: result.hasMore }, [ownerId]);
     }
     if (imageRead && method === 'GET') {
@@ -160,7 +146,7 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       const allowed = action === 'image-draft' ? ['ownerId','generationId','expectedRevision','manifest'] : action === 'image-variant' ? ['ownerId','variant','bytesBase64'] : action === 'image-delete' ? ['ownerId'] : ['ownerId','variants'];
       if (Object.keys(input).some(key => !allowed.includes(key))) throw new DomainError('invalid_image_asset', 'Unknown image request property.');
       const targetId = assertId(input.ownerId), operationId = imageOperationId(context.principal, request.headers.get('idempotency-key'), action);
-      const payload = { operationId, action, targetId }; let transient;
+      const payload = { operationId, action, targetId }; let transient, variantSet;
       if (action === 'image-draft') {
         if (typeof input.expectedRevision !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(input.expectedRevision)) throw new DomainError('invalid_image_asset', 'Draft preparation needs the exact editor revision.');
         const manifest = validateImageManifest(input.manifest, { draft: true }); assertUuid(input.generationId, 'Image generation ID');
@@ -168,9 +154,10 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
         Object.assign(payload, { generationId: input.generationId, expectedRevision: input.expectedRevision, manifest });
       } else {
         const setId = assertId(Number((imageVariant || imageSeal || imageDelete)[1]));
-        const set = action === 'image-delete' ? null : await context.repo.images.set(setId, targetId);
+        const set = action === 'image-delete' ? null : await context.repo.images.set(setId, targetId, { variantUpload: !!imageVariant });
         Object.assign(payload, { setId, ...(set ? { manifestHash: hash({ ...set.manifest, variants: [] }) } : {}) });
         if (action === 'image-variant') {
+          variantSet = set;
           const variant = validateImageVariant(input.variant, { withId: false });
           if (variant.name !== imageVariant[2]) throw new DomainError('invalid_image_asset', 'Variant name must match its route.');
           payload.variant = variant; transient = { bytes: decodeImageVariant(input.bytesBase64, variant) };
@@ -181,16 +168,27 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       payload.requestHash = hash(payload);
       await observeHeldImage(context, payload, store, coordinator);
       const imageRequestId = job?.requestId ?? randomUUID();
-      const scope = await context.journal.scopeFor(payload);
+      // Reuse the authorized manifest for initial admission only. A held retry
+      // still needs current source access before observation, saved operations
+      // keep their original scope, and mutation() rereads under the writer.
+      let scope;
+      if (variantSet) {
+        const saved = await context.journal.row(payload);
+        scope = saved ? pendingMutationScope(saved) : mutationScope(payload, context.repo.images.draftState(variantSet));
+      } else scope = await context.journal.scopeFor(payload);
       return coordinator.run(async guard => {
         context.journal.activeScope = guard.scope;
         context.repo.beforeWrite = async () => { await job?.assertOwner(); await guard.assertOwner(); await context.check(); await guard.assertOwner(); await job?.assertOwner(); };
         await context.check(); await context.journal.assertRecoveryBoundary([payload]);
+        if (!context.grant && (variantSet || action === 'image-draft' && !await context.journal.row(payload))) {
+          await store.indexImageRequest({ identity: context.identity.Id, ownerId: targetId, generationId: payload.generationId ?? variantSet.GenerationId },
+            imageRequestId, operationId, action === 'image-draft');
+        }
         const result = await context.journal.mutation(payload, transient);
         if (!result?.ok) throw new DomainError(result?.code || 'image_write_failed', result?.message || 'Image write failed.', result?.status || 502, { uncertain: result?.uncertain === true, ...repositoryFailureDetails(result), ...(result?.uncertain ? { operationId, stoppedRequestId: imageRequestId } : {}) });
-        // A receipt is private state, never permission: current owner Save and
-        // selected source Open is rechecked for draft receipts.
-        const authorizedSet = result.result?.setId && !result.result.deleted ? await context.repo.images.set(result.result.setId, targetId) : null;
+        // Even a replayed receipt requires current owner Save, caller Open
+        // and, for public owners, anonymous source Open and binary access.
+        const authorizedSet = result.result?.setId && !result.result.deleted ? await context.repo.images.set(result.result.setId, targetId, { variantUpload: !!imageVariant }) : null;
         if (!authorizedSet) await context.repo.images.owner(targetId, { write: true });
         await context.check();
         const value = action === 'image-variant' ? result.result.variant : result.result;
@@ -286,12 +284,16 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       if(route.startsWith('__verification/'))throw new DomainError('route_unavailable','Application route not found.',404);
       const revoke=route.match(/^grants\/([0-9a-f-]{36})\/revoke$/);
       const publicRead=method==='GET' && (['timelines','media','books','entries','images/capabilities'].includes(route)||/^content\/\d+(\/(cover|image-presentation))?$/.test(route)||/^images\/\d+\/[0-9a-f-]{36}\/w[1-9][0-9]{0,3}$/.test(route)||/^downloads\/[0-9a-f-]{36}\/chunks\/\d+$/.test(route))||method==='POST'&&['lookup','snapshots','images/preview-sources'].includes(route);
-      const context=await authenticate(nodeHeaders(request),config,store,{session:['grants','recovery','images/recovery','images/recovery/pending'].includes(route)||!!revoke&&!request.headers.get('authorization')?.startsWith('Bearer tta_'),anonymous:publicRead});
+      const context=await authenticate(nodeHeaders(request),config,store,{session:['grants','recovery','images/resume','images/recovery','images/recovery/pending'].includes(route)||!!revoke&&!request.headers.get('authorization')?.startsWith('Bearer tta_'),anonymous:publicRead});
       let response;
       if(background)response=await jobs.run(request,context,({request,context,job})=>execute(request,context,job));
       else if(revoke && method==='POST'){if(Object.keys(await bodyJson(request)).length)throw new DomainError('invalid_input','Revoke accepts an empty object.');await context.check();if(context.grant&&revoke[1]!==context.grant.id)throw new DomainError('grant_admin_denied','A delegated grant may revoke only itself.',403);if(!await store.revoke(revoke[1],context.identity.Id))throw new DomainError('grant_unavailable','Grant is unavailable for this identity.',404);await store.audit(context.principal,'grant','revoked',[]);response=new Response(JSON.stringify({revoked:true}),{headers:{'Content-Type':'application/json'}});}
       else if(route==='grants' && method==='POST')response=await transfers.prepareResponse(descriptor(201,await issueGrant(context,await bodyJson(request),config,store)),context);
       else if(route==='recovery' && method==='POST')response=await transfers.prepareResponse(await recovery(request,context),context);
+      else if (route === 'images/resume' && method === 'POST') {
+        const data = await resumeImageSet(context, await bodyJson(request, 1024), store, coordinator);
+        response = Response.json({ data }, { headers: { 'Cache-Control': 'no-store' } });
+      }
       else if(route==='images/recovery/pending' && method==='GET'){const value=await discoverPendingImageDrafts(context,store);response=new Response(JSON.stringify(value),{headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'}});}
       else if(route==='images/recovery' && method==='POST'){requireScope(context,'covers:write');const result=await recoverImage(context,await bodyJson(request,16384),request.headers.get('idempotency-key'),store,coordinator);await jobs.completeImageRecovery(context,result.value);response=await transfers.prepareResponse(descriptor(result.status,result.value),context);}
       else if(/^jobs\/[0-9a-f-]{36}(\/cancel)?$/.test(route)){const parts=route.split('/');if(parts.length===2&&method==='GET')response=await jobs.status(parts[1],context,{envelope:request.headers.get('accept')?.split(',').some(value=>value.trim().toLowerCase()==='application/vnd.timeline.job-result.v1+json')});else if(parts[2]==='cancel'&&method==='POST'){if(Object.keys(await bodyJson(request)).length)throw new DomainError('invalid_input','Cancellation accepts an empty object.');response=await jobs.cancel(parts[1],context);}else throw new DomainError('route_unavailable','Job route not found.',404);}
@@ -306,8 +308,9 @@ export function invocationTimeoutMs(request, background = false, devRuntime = fa
   if (background) return 895000;
   if (devRuntime) return 25000;
   const path = new URL(request.url).pathname;
-  // Leave five seconds for durable uncertainty and owned-writer release before
-  // the verified offline Netlify synchronous worker's hard 30-second limit.
+  // A variant carries transient bytes and runs synchronously. Keep five
+  // seconds for journal and writer cleanup on the deployed 60s worker.
+  if (/\/images\/drafts\/\d+\/variants\/w\d+$/.test(path)) return 55000;
   return request.method === 'POST' && /\/(?:api\/v1|native-api\/(?:v1\/)?)(?:\/)?images\/drafts(?:\/|$)/.test(path) ? 25000 : 55000;
 }
 async function invoke(request, background, runtimeContext) {

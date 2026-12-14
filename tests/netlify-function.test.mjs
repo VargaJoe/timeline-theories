@@ -627,8 +627,13 @@ test('generated variants travel directly to SenseNet, activate through a saved p
   }
 });
 
-test('dedicated image writes keep their existing deadline in deployed and local runtimes', () => {
-  for (const devRuntime of [false, true]) for (const path of ['/api/v1/images/drafts', '/api/v1/images/drafts/30/variants/w400', '/.netlify/functions/native-api/v1/images/drafts/30/seal', '/.netlify/functions/native-api/images/drafts/30/delete']) assert.equal(invocationTimeoutMs(new Request('https://app.fixture.invalid' + path, { method: 'POST' }), false, devRuntime), 25000);
+test('synchronous variant uploads use the deployed budget while offline workers keep cleanup headroom', () => {
+  for (const prefix of ['/api/v1', '/.netlify/functions/native-api/v1', '/.netlify/functions/native-api']) {
+    const request = new Request('https://app.fixture.invalid' + prefix + '/images/drafts/30/variants/w400', { method: 'POST' });
+    assert.equal(invocationTimeoutMs(request), 55000);
+    assert.equal(invocationTimeoutMs(request, false, true), 25000);
+  }
+  for (const devRuntime of [false, true]) for (const path of ['/api/v1/images/drafts', '/.netlify/functions/native-api/v1/images/drafts/30/seal', '/.netlify/functions/native-api/images/drafts/30/delete']) assert.equal(invocationTimeoutMs(new Request('https://app.fixture.invalid' + path, { method: 'POST' }), false, devRuntime), 25000);
 });
 
 test('local synchronous reads and plans leave cleanup headroom while deployed and background deadlines remain unchanged', () => {
@@ -657,16 +662,99 @@ test('the function entrypoint chooses its local deadline from the exact runtime 
   assert.deepEqual(delays, [55000, 55000, 25000]);
 });
 
-async function preparedImageUpload(t, extra = {}) {
+async function preparedImageUpload(t, extra = {}, sourceCount = 1) {
   const f = await setup(t, extra); f.state.images.enabled = true;
   f.content.CoverImageBin = { __mediaresource: { content_type: 'image/png', media_src: 'stored-original' } };
   f.contents.set(20, { ...f.content, Id: 20, Type: 'Timeline', CoverImageBin: null, Name: 'owner', Path: f.config.projectRoot + '/Timelines/owner' });
   const current = (await (await f.app.handleRequest(f.request('content/20'))).json()).data;
-  const generationId = randomUUID(), manifest = { schemaVersion: 1, kind: 'timeline-composite', projectPath: f.config.projectRoot, ownerId: 20, generationId, sourceIds: [10], sourceStamps: [{ id: 10, stamp: f.state.images.stamp }], recipe: { template: 'poster-strip-v1', sourceIds: [10] }, variants: [] };
+  const sourceIds = [10];
+  for (let id = 100; sourceIds.length < sourceCount; id++) {
+    f.contents.set(id, { ...f.content, Id: id, Name: 'poster-' + id, Path: f.config.projectRoot + '/MediaLibrary/poster-' + id });
+    sourceIds.push(id);
+  }
+  const generationId = randomUUID(), manifest = { schemaVersion: 1, kind: 'timeline-composite', projectPath: f.config.projectRoot, ownerId: 20, generationId, sourceIds, sourceStamps: sourceIds.map(id => ({ id, stamp: f.state.images.stamp })), recipe: { template: 'poster-strip-v1', sourceIds }, variants: [] };
   const draftResponse = await f.finish(f.request('images/drafts', { method: 'POST', body: { ownerId: 20, generationId, expectedRevision: current.revision, manifest }, headers: { 'Idempotency-Key': 'deadline-draft-key' } })); assert.equal(draftResponse.status, 201, await draftResponse.clone().text());
   const draft = (await draftResponse.json()).data, bytes = rasterFixture.png(400,200), variant = { name: 'w400', width: 400, height: 200, mimeType: 'image/png', byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
-  return { ...f, route: `images/drafts/${draft.setId}/variants/w400`, upload: { method: 'POST', body: { ownerId: 20, variant, bytesBase64: bytes.toString('base64') }, headers: { 'Idempotency-Key': 'deadline-upload-key' } } };
+  return { ...f, sourceIds, route: `images/drafts/${draft.setId}/variants/w400`, upload: { method: 'POST', body: { ownerId: 20, variant, bytesBase64: bytes.toString('base64') }, headers: { 'Idempotency-Key': 'deadline-upload-key' } } };
 }
+
+test('twelve public posters fit the local synchronous variant deadline with bounded source checks and one upload', async t => {
+  const controller = new AbortController(), f = await preparedImageUpload(t, { signal: controller.signal }, 12);
+  const request = f.request(f.route, f.upload), deadline = invocationTimeoutMs(request, false, true);
+  assert.equal(deadline, 25000);
+  // Five serial passes of twelve caller GET + anonymous GET/HEAD triples at
+  // this controlled latency previously cost 27 seconds in source reads alone.
+  const calls = new Map(f.sourceIds.map(id => [id, []]));
+  let active = 0, peak = 0;
+  f.state.requests.length = 0;
+  f.state.onRequest = async ({ req, url }) => {
+    const id = Number(url.pathname.match(/content\((\d+)\)$/)?.[1] ?? url.searchParams.get('nodeid'));
+    if (!calls.has(id)) return;
+    const access = req.headers.authorization ? 'caller' : 'visitor';
+    calls.get(id).push(access + '-' + req.method);
+    if (access === 'caller') peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    if (req.method === 'HEAD') active--;
+  };
+  const timeout = setTimeout(() => controller.abort(), deadline);
+  let response;
+  try { response = await f.app.handleRequest(request); } finally { clearTimeout(timeout); }
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal(controller.signal.aborted, false);
+  assert.equal(peak, 6); assert.equal(active, 0);
+  // Admission, guarded preparation, dispatch, and receipt authorization.
+  for (const sequence of calls.values()) assert.deepEqual(sequence, Array(4).fill(['caller-GET', 'visitor-GET', 'visitor-HEAD']).flat());
+  assert.equal(f.state.requests.some(row => /HasPermission/i.test(row.path)), false);
+  assert.equal(f.state.images.uploads, 1);
+  assert.equal((await f.app.store.pendingMutations()).length, 0);
+});
+
+test('variant dispatch rechecks public binary and private caller access after inspecting the draft files', async t => {
+  for (const isPublic of [true, false]) {
+    const f = await preparedImageUpload(t);
+    f.state.images.ownerPublic = isPublic;
+    let inspected = false;
+    f.state.onRequest = ({ req, url }) => {
+      if (url.searchParams.get('query')?.startsWith('+ParentId:')) inspected = true;
+      if (!inspected) return;
+      if (!isPublic) f.state.images.sourceReadable = false;
+      else if (req.method === 'HEAD' && url.searchParams.get('nodeid') === '10') f.state.images.sourcePublic = false;
+    };
+    const response = await f.app.handleRequest(f.request(f.route, f.upload));
+    assert.equal(inspected, true);
+    assert.equal(response.status, 403, await response.clone().text());
+    assert.equal((await response.json()).error.code, isPublic ? 'image_source_not_public' : 'backend_denied');
+    assert.equal(f.state.images.uploads, 0);
+    assert.equal((await f.app.store.pendingMutations()).length, 0);
+  }
+});
+
+test('first and replayed variant receipts require fresh owner Save and public or private source access after acknowledgement', async t => {
+  const f = await preparedImageUpload(t);
+  const complete = f.app.store.completeMutation.bind(f.app.store);
+  let revoke;
+  t.mock.method(f.app.store, 'completeMutation', async (...args) => {
+    const result = await complete(...args);
+    revoke?.();
+    return result;
+  });
+  for (const denied of ['public-source', 'private-source', 'owner', null]) {
+    f.state.allowSave = f.state.images.sourceReadable = f.state.images.sourcePublic = true;
+    f.state.images.ownerPublic = denied === 'public-source';
+    revoke = () => {
+      if (denied === 'public-source') f.state.images.sourcePublic = false;
+      if (denied === 'private-source') f.state.images.sourceReadable = false;
+      if (denied === 'owner') f.state.allowSave = false;
+    };
+    const response = await f.app.handleRequest(f.request(f.route, f.upload));
+    assert.equal(response.status, denied ? 403 : 200, await response.clone().text());
+    const value = await response.json();
+    if (denied) assert.equal(value.data, undefined);
+    else assert.equal(value.data.name, 'w400');
+    assert.equal(f.state.images.uploads, 1);
+    assert.equal((await f.app.store.pendingMutations()).length, 0);
+  }
+});
 
 test('deadline after native upload committed but before readback remains uncertain and same-key retry reads without uploading again', async t => {
   const controller = new AbortController(), f = await preparedImageUpload(t, { signal: controller.signal });

@@ -200,6 +200,34 @@ export class Store {
     // Missing/corrupt grant provenance does not prove a pending draft foreign.
     return current === null || original === null || current === original;
   }
+  // Keep the original request references, never bytes or credentials. A
+  // different login by the same account has a different operation principal.
+  async indexImageRequest(binding, requestId, operationId, draft) {
+    const key = 'image-requests/' + hash(binding);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const current = await this.read(key);
+      if (!current && !draft) return; // A pre-index draft still needs legacy discovery.
+      const requests = current?.data ?? {};
+      if (Object.hasOwn(requests, operationId)) return;
+      if (current && !current.etag || Object.keys(requests).length >= WRITER_REQUEST_DISCOVERY_LIMIT)
+        throw new DomainError('state_invalid', 'The saved image request index is unavailable.', 503);
+      const next = { ...requests, [operationId]: requestId };
+      const result = await this.blobs.setJSON(this.prefix + key, next, current ? { onlyIfMatch: current.etag } : { onlyIfNew: true });
+      if (result.modified) return;
+    }
+    throw new DomainError('state_busy', 'The saved image requests changed. Retry this same step.', 503);
+  }
+  async imageRequestRegistrations(binding, legacy = () => this.writerRequestRegistrations()) {
+    const saved = await this.read('image-requests/' + hash(binding));
+    if (!saved) return legacy();
+    const pairs = Object.entries(saved.data);
+    if (!pairs.length || pairs.length > WRITER_REQUEST_DISCOVERY_LIMIT || pairs.some(([op, id]) => !uuidPattern.test(op) || !uuidPattern.test(id)))
+      return { complete: false, registrations: [] };
+    const result = await this.readRegistrations(pairs.map(([, id]) => 'writer-requests/' + id));
+    if (result.registrations.length !== pairs.length || result.registrations.some(item =>
+      item.identity !== binding.identity || saved.data[item.operationId] !== item.requestId)) return { complete: false, registrations: [] };
+    return result;
+  }
   async writerRequestRegistrations() {
     const prefix = this.prefix + 'writer-requests/', keys = []; let pages = 0;
     // Listing only finds candidates. Exact strong reads below establish each
@@ -211,6 +239,9 @@ export class Store {
         keys.push(item.key.slice(this.prefix.length));
       }
     }
+    return this.readRegistrations(keys);
+  }
+  async readRegistrations(keys) {
     const registrations = [];
     for (let offset = 0; offset < keys.length; offset += 4) {
       const rows = await Promise.all(keys.slice(offset, offset + 4).map(key => this.read(key)));

@@ -15,7 +15,8 @@ const forbidden = '()=>{throw Error("Preview tests must not write or fetch image
 const services = moduleUrl(`
 export const imageCapabilities=async()=>({available:true});
 export const imagePresentation=async()=>globalThis.__editorPreviewState.current;
-export const imageSets=async()=>[];
+export const imageSets=async()=>globalThis.__editorPreviewState.sets??[];
+export const resumeImageSet=async(...args)=>globalThis.__editorPreviewState.resume(...args);
 export const sourceForGeneration=async id=>({id});
 export const originalImageBlob=${forbidden},deleteImageSet=${forbidden},restoreOriginalPresentation=${forbidden};
 export class ImagePreviewSourceSession{
@@ -89,6 +90,32 @@ function fixture() {
   globalThis.__editorPreviewState = state;
   return state;
 }
+
+test('only an owned draft offers resume and the saved order and seed are restored before explicit confirmation', async () => {
+  const state = fixture(), generationId = crypto.randomUUID();
+  state.sets = [{ setId: 17, generationId, state: 'draft', deletable: true, ownDraft: true },
+    { setId: 18, generationId: crypto.randomUUID(), state: 'draft', deletable: true }];
+  const calls = [];
+  state.resume = async (...args) => {
+    calls.push(args);
+    return { manifest: { sourceIds: [12, 11], recipe: { seed: 0 } }, uploaded: [{ name: 'w400' }] };
+  };
+  state.publication = { resumed: true, async publish() { assert.fail('Restoring a preview must not publish'); } };
+  const ui = host({ ownerId: 90, kind: 'timeline-composite', candidates: [], onSaved: () => assert.fail() });
+  try {
+    ui.flush(); await tick();
+    const tree = ui.flush();
+    assert.equal(calls.length, 0);
+    assert.equal(find(tree, n => n.props?.children === 'Delete unused copies'), undefined);
+    assert.equal(find(tree, n => n.props?.key === 18), undefined);
+    button(tree, 'Resume saved cover').props.onClick(); await tick();
+    assert.deepEqual(calls[0].slice(0, 3), [90, 17, generationId]);
+    assert.deepEqual(state.sourcePrepares[0].ids, [12, 11]);
+    assert.equal(state.generations[0].input.seed, 0);
+    state.generations[0].resolve(state.result(0)); await tick();
+    button(ui.flush(), 'Continue publication');
+  } finally { ui.unmount(); state.restore(); }
+});
 
 test('manual selection and random preview retain twelve posters with a bounded thirteenth', async () => {
   const state = fixture(); state.current = { state: 'legacy' };

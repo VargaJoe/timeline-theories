@@ -3,7 +3,7 @@ import { LazyImage } from './LazyImage';
 import { TimelineCover } from './TimelineCover';
 import { PosterFan } from './PosterFan';
 import { PendingImageRecovery } from './PendingImageRecovery';
-import { imageCapabilities, imagePresentation, imageSets, deleteImageSet, ImagePreviewSourceSession, ImagePublication, OriginalImageUpload, restoreOriginalPresentation, type ImagePresentation, type ImageSetSummary } from '../services/imageVariantService';
+import { imageCapabilities, imagePresentation, imageSets, resumeImageSet, deleteImageSet, ImagePreviewSourceSession, ImagePublication, OriginalImageUpload, restoreOriginalPresentation, type ImagePresentation, type ImageSetSummary } from '../services/imageVariantService';
 import { captureOperationContext, invalidatePermissions, subscribePermissions } from '../services/sensenet';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { generateImageVariants, type GeneratedImageSet } from '../utils/imageGenerator';
@@ -68,17 +68,29 @@ function ImagePresentationEditorSession({ ownerId, kind, candidates, originalSto
   }, [generated]);
 
   const changeSelection = (ids: number[]) => { if (intent.current) return; setSelected(ids); setGenerated(undefined); setError(''); setStatus(''); };
-  async function prepare(ids = selected, seed = crypto.getRandomValues(new Uint32Array(1))[0] >>> 1) {
-    if (!ids.length || busy || intent.current || media && !originalStored) return;
+  async function prepare(ids = selected, draft?: ImageSetSummary) {
+    if ((!draft && !ids.length) || busy || intent.current || media && !originalStored) return;
     const checkContext = captureOperationContext();
     controller.current?.abort(); const abort = new AbortController(); controller.current = abort;
     setBusy(true); setPreparing(true); setError(''); setStatus('Checking selected images…'); setGenerated(undefined);
     try {
-      const prepared = await sourceSession.current!.prepare(ids, abort.signal); checkContext();
+      if (draft) setStatus('Checking saved images and access…');
+      const saved = draft?.ownDraft && draft.generationId ? await resumeImageSet(ownerId, draft.setId, draft.generationId, abort.signal) : undefined;
+      checkContext(); abort.signal.throwIfAborted();
+      if (draft && !saved) throw new Error('This saved draft is unavailable.');
+      const sourceIds = saved?.manifest.sourceIds ?? ids;
+      const seed = saved ? saved.manifest.recipe.seed : crypto.getRandomValues(new Uint32Array(1))[0] >>> 1;
+      const prepared = await sourceSession.current!.prepare(sourceIds, abort.signal); checkContext();
       previewOwner.current = prepared.owner;
       const result = await generateImageVariants({ kind, sources: prepared.sources, seed, signal: abort.signal, fetchSource: prepared.fetchSource, assertContext: checkContext,
         onProgress: message => { if (!abort.signal.aborted) setStatus(message); } });
-      checkContext(); if (!abort.signal.aborted) { setGenerated(result); setStatus('Preview ready. Publish when you are happy with it.'); }
+      checkContext(); abort.signal.throwIfAborted();
+      if (saved) {
+        intent.current = new ImagePublication(ownerId, result, kind, prepared.owner, saved);
+        setSelected(sourceIds);
+        setStatus(`Saved preview ready. ${saved.uploaded.length} of ${result.variants.length} sizes already saved. Continue publication to finish this set.`);
+      } else setStatus('Preview ready. Publish when you are happy with it.');
+      setGenerated(result);
     } catch (caught) { if (!abort.signal.aborted) { setError(caught instanceof Error ? caught.message : 'Preview could not be prepared.'); setStatus(''); } }
     finally { if (!abort.signal.aborted) { setBusy(false); setPreparing(false); } }
   }
@@ -106,13 +118,14 @@ function ImagePresentationEditorSession({ ownerId, kind, candidates, originalSto
       const beforeDispatch = !intent.current?.hasStartedMutation;
       const uncertain = caught instanceof NativeApiError && caught.details && typeof caught.details === 'object' && 'uncertain' in caught.details && caught.details.uncertain === true;
       const confirmed = caught instanceof NativeApiError && [400, 403, 409].includes(caught.status) && !uncertain && !caught.transportFailure &&
-        ['revision_conflict', 'image_source_changed', 'image_source_not_public', 'image_owner_privacy_conflict', 'image_storage_collision', 'image_set_state', 'image_stale', 'image_draft_changed', 'permission_denied', 'backend_denied', 'image_integrity', 'invalid_image_asset', 'function_deadline', 'image_publication_abandoned', 'image_publication_not_prepared'].includes(caught.code) && !caught.applyResult?.retrySamePlan && !caught.applyResult?.uncertainTargets?.length;
+        ['revision_conflict', 'image_source_changed', 'image_source_not_public', 'image_owner_privacy_conflict', 'image_storage_collision', 'image_set_state', 'image_stale', 'image_draft_changed', 'permission_denied', 'backend_denied', 'image_integrity', 'invalid_image_asset', 'function_deadline', 'image_publication_abandoned', 'image_publication_not_prepared', 'image_step_failed'].includes(caught.code) && !caught.applyResult?.retrySamePlan && !caught.applyResult?.uncertainTargets?.length;
       if (blockedBeforeWrite) { intent.current = undefined; previewOwner.current = undefined; setGenerated(undefined); }
       else if (beforeDispatch) intent.current = undefined;
       const ownUnfinished = caught instanceof NativeApiError && caught.code === 'pending_recovery_required';
       const next = blockedBeforeWrite ? ' This publication step was blocked before writing. You can change the selection and prepare a new preview after resolving your saved attempt or the current content change.'
         : beforeDispatch ? ' No image changes were sent. You can retry or change the selection.'
-        : confirmed ? ' Prepare a new preview with the current images.'
+        : confirmed ? ' Choose Start a new preview to use the current images.'
+        : !intent.current?.recovery ? ' Retry publication to check this same attempt. If you reopen the editor, look for your saved draft.'
         : ' Check the saved outcome below. If the saved step is confirmed, retry publication to continue. Keep this selection until recovery confirms the outcome or you close the failed attempt.';
       const message = blockedBeforeWrite ? ownUnfinished ? 'An unfinished publication or a conflicting content change needs recovery. Check your saved attempts under “Recover an unfinished publication”.'
         : 'A content change is being published. Prepare a new preview when it finishes.'
@@ -143,9 +156,11 @@ function ImagePresentationEditorSession({ ownerId, kind, candidates, originalSto
     catch (caught) { setError(caught instanceof Error ? caught.message : 'Could not restore the original presentation.'); }
     finally { setBusy(false); }
   }
-  async function cleanup() {
-    const unused = sets.filter(set => set.deletable);
-    if (busy || !unused.length || intent.current || !window.confirm(`Permanently delete ${unused.length} unused generated image set(s)? Original images and the published set are kept.`)) return;
+  const inactive = sets.filter(set => set.deletable && set.state === 'inactive');
+  const drafts = sets.filter(set => set.ownDraft && set.state === 'draft');
+  async function cleanup(draft?: ImageSetSummary) {
+    const unused = draft ? [draft] : inactive;
+    if (busy || !unused.length || intent.current || !window.confirm(draft ? `Permanently delete saved draft #${draft.setId}? You will lose the ability to resume it. Original and published images are kept.` : `Permanently delete ${unused.length} unused generated image set(s)? Original images and the published set are kept.`)) return;
     const checkContext = captureOperationContext(); setBusy(true); setError('');
     try {
       for (const set of unused) {
@@ -188,7 +203,7 @@ function ImagePresentationEditorSession({ ownerId, kind, candidates, originalSto
         {pool.length > 10 && <div className="image-editor-pager"><button type="button" disabled={page === 0 || busy} onClick={() => setPage(value => value - 1)}>Previous</button><span>{page + 1} / {Math.ceil(pool.length / 10)}</span><button type="button" disabled={(page + 1) * 10 >= pool.length || busy} onClick={() => setPage(value => value + 1)}>Next</button></div>}
         {!!selected.length && <ol className="image-editor-order">{selected.map((id, index) => <li key={id}>{unique.find(candidate => candidate.id === id)?.title || `Media #${id}`}<button type="button" aria-label="Move poster left" disabled={busy || !!intent.current || index === 0} onClick={() => { const ids = [...selected]; [ids[index - 1], ids[index]] = [ids[index], ids[index - 1]]; changeSelection(ids); }}>←</button><button type="button" aria-label="Move poster right" disabled={busy || !!intent.current || index === selected.length - 1} onClick={() => { const ids = [...selected]; [ids[index + 1], ids[index]] = [ids[index], ids[index + 1]]; changeSelection(ids); }}>→</button><button type="button" aria-label="Remove poster" disabled={busy || !!intent.current} onClick={() => changeSelection(selected.filter(value => value !== id))}>Remove</button></li>)}</ol>}
       </>}
-      {(!pool.length || media && !originalStored) && <p>Upload a PNG, JPEG or WebP original first. Linked images are preserved, but sizes are generated from originals stored in this repository.</p>}
+      {!generated && (!pool.length || media && !originalStored) && <p>Upload a PNG, JPEG or WebP original first. Linked images are preserved, but sizes are generated from originals stored in this repository.</p>}
       {media && !originalStored && <div className="image-editor-toolbar"><label>Upload original <input type="file" accept="image/png,image/jpeg,image/webp" disabled={busy || originalPending} onChange={event => { const file = event.target.files?.[0]; if (file) void uploadOriginal(file); }} /></label><span>The selected original is saved immediately, without resizing.</span>{originalPending && <button type="button" disabled={busy} onClick={() => void uploadOriginal()}>Retry original upload</button>}</div>}
       <div className={'image-editor-preview ' + (media ? 'media' : 'timeline')}>
         {previewUrl ? media ? <img src={previewUrl} alt="Generated image preview" />
@@ -198,17 +213,25 @@ function ImagePresentationEditorSession({ ownerId, kind, candidates, originalSto
             : <span>{current?.state === 'stale' ? 'Source images changed. Prepare a new preview.' : media ? 'Image size preview' : 'List cover preview'}</span>}
       </div>
       {generated && <ul className="image-editor-sizes">{generated.variants.map(variant => <li key={variant.name}>{variant.width} × {variant.height} · {variant.mimeType.replace('image/', '')} · {size(variant.byteLength)}</li>)}</ul>}
-      <div className="image-editor-actions"><button type="button" disabled={busy || !!intent.current || !selected.length || media && !originalStored} onClick={() => void prepare()}>{media ? 'Prepare sizes' : 'Generate preview'}</button><button type="button" className="primary" disabled={busy || !generated} onClick={() => void publish()}>{intent.current ? 'Retry publication' : 'Publish'}</button>{current?.state !== 'legacy' && current?.state !== undefined && <button type="button" disabled={busy || !!intent.current} onClick={() => void restore()}>Use original presentation</button>}</div>
+      <div className="image-editor-actions"><button type="button" disabled={busy || !!intent.current || !selected.length || media && !originalStored} onClick={() => void prepare()}>{media ? 'Prepare sizes' : 'Generate preview'}</button><button type="button" className="primary" disabled={busy || !generated || terminal} onClick={() => void publish()}>{intent.current?.resumed && !error ? 'Continue publication' : intent.current ? 'Retry publication' : 'Publish'}</button>{current?.state !== 'legacy' && current?.state !== undefined && <button type="button" disabled={busy || !!intent.current} onClick={() => void restore()}>Use original presentation</button>}</div>
       {preparing && <button type="button" onClick={() => { controller.current?.abort(); sourceSession.current?.dispose(); sourceSession.current = new ImagePreviewSourceSession(ownerId); setPreparing(false); setBusy(false); setStatus('Preview cancelled. You can change the selection or try again.'); }}>Cancel preview</button>}
-      {terminal && <button type="button" disabled={busy} onClick={() => { intent.current = undefined; previewOwner.current = undefined; setGenerated(undefined); setTerminal(false); setError(''); setStatus('Choose the current images and prepare a new preview. Unpublished copies can be removed with Delete unused copies.'); void imageSets(ownerId).then(setSets).catch(() => {}); }}>Start a new preview</button>}
+      {terminal && <button type="button" disabled={busy} onClick={() => { intent.current = undefined; previewOwner.current = undefined; setGenerated(undefined); setTerminal(false); setError(''); setStatus('Choose the current images and prepare a new preview. Your saved drafts are listed separately.'); void imageSets(ownerId).then(setSets).catch(() => {}); }}>Start a new preview</button>}
       {!terminal && intent.current?.recovery && <div className="image-editor-recovery">
         <p>Check the saved outcome before starting another image set. Closing a failed attempt keeps all existing images and does not repeat the upload.</p>
         <details><summary>Request reference for the operator</summary><code>{intent.current.recovery.stoppedRequestId}</code></details>
         <label><input type="checkbox" checked={stoppedConfirmed} disabled={busy} onChange={event => setStoppedConfirmed(event.target.checked)} /> I verified this exact server request has stopped. A timeout alone does not confirm it.</label>
         <div className="image-editor-actions"><button type="button" disabled={busy} onClick={() => void recoverPublication()}>Check saved outcome</button><button type="button" disabled={busy || !stoppedConfirmed} onClick={() => void recoverPublication(true)}>Close failed attempt</button></div>
       </div>}
-      {!!sets.filter(set => set.deletable).length && <div className="image-editor-toolbar"><button type="button" disabled={busy || !!intent.current} onClick={() => void cleanup()}>Delete unused copies</button><span>{sets.filter(set => set.deletable).length} inactive image set(s). Published and original images are kept.</span></div>}
-      <PendingImageRecovery disabled={busy || !!intent.current} onResolved={() => setError('')} />
+      {drafts.map(draft => <div key={draft.setId} className="image-editor-toolbar">
+        <span>Saved draft #{draft.setId}</span>
+        <button type="button" disabled={busy || !!intent.current || originalPending} onClick={() => void prepare([], draft)}>{media ? 'Resume saved sizes' : 'Resume saved cover'}</button>
+        {draft.deletable && <button type="button" disabled={busy || !!intent.current} onClick={() => void cleanup(draft)}>Delete this draft</button>}
+      </div>)}
+      {!!inactive.length && <div className="image-editor-toolbar"><button type="button" disabled={busy || !!intent.current} onClick={() => void cleanup()}>Delete unused copies</button><span>{inactive.length} inactive image set(s). Published and original images are kept.</span></div>}
+      <PendingImageRecovery disabled={busy || !!intent.current} onResolved={() => {
+        setError('');
+        void imageSets(ownerId).then(setSets).catch(() => setError('Reopen the editor to refresh your saved drafts.'));
+      }} />
     </>}
     {status && <p role="status">{status}</p>}{error && <p role="alert" className="image-editor-error">{error}</p>}
   </section>;
