@@ -38,6 +38,8 @@ export const TimelineListPage: React.FC = () => {
   
   // Pagination state for "All" view
   const [loadedTimelines, setLoadedTimelines] = useState<Timeline[]>([]);
+  const [preview, setPreview] = useState<Timeline[]>();
+  const grid = useRef<HTMLDivElement>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [permissionRevision, setPermissionRevision] = useState(0);
@@ -47,7 +49,7 @@ export const TimelineListPage: React.FC = () => {
   useEffect(() => {
     if (readPermission !== 'allowed') { setLoadedTimelines([]); setMediaCovers({}); }
   }, [readPermission, permissionRevision]);
-  const visibleTimelines = readPermission === 'allowed' ? loadedTimelines : [];
+  const visibleTimelines = readPermission === 'allowed' ? preview ?? loadedTimelines : [];
 
   const handleSortOrderChange = (newSortOrder: 'alphabetical' | 'created_desc') => {
     setSortOrder(newSortOrder);
@@ -110,10 +112,22 @@ export const TimelineListPage: React.FC = () => {
       },
     );
     currentView.current = { loader, active };
+    setPreview(undefined);
     setLoading(true);
     setLoadingMore(false);
     setError('');
-    void getTimelines(!!user, characterFilter, 0, siteConfig.timelineList.allViewPageSize, sortOrder)
+    void getTimelines(!!user, characterFilter, 0, siteConfig.timelineList.allViewPageSize, sortOrder, cards => {
+      if (!active()) return [];
+      setPreview(cards);
+      // Match the poster fan's 1.5x scale. LazyImage still makes the final
+      // choice if layout, visibility or DPR changes during the request.
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      return Array.from(grid.current?.children ?? []).slice(0, 3).map(card => {
+        const rect = card.getBoundingClientRect();
+        return rect.top < window.innerHeight && rect.bottom > 0 && rect.left < window.innerWidth && rect.right > 0
+          ? Math.ceil(rect.width * 1.5 * dpr) : 0;
+      });
+    })
       .then(timelines => {
         if (!active()) return;
         setMediaCovers({});
@@ -127,7 +141,7 @@ export const TimelineListPage: React.FC = () => {
           setError('Failed to load timelines');
         }
       })
-      .finally(() => { if (active()) setLoading(false); });
+      .finally(() => { if (active()) { setPreview(undefined); setLoading(false); } });
     return () => {
       disposed = true;
       loader.dispose();
@@ -381,13 +395,14 @@ export const TimelineListPage: React.FC = () => {
         ) : (
           <>
             <div 
+              ref={grid}
               className="timeline-list-grid"
               style={{ 
                 display: 'grid', 
                 gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', 
                 gap: 24,
                 maxWidth: '100%',
-                opacity: loading ? 0.65 : 1,
+                opacity: loading && !preview ? 0.65 : 1,
                 transition: 'opacity 120ms ease'
               }}
             >
@@ -460,7 +475,7 @@ export const TimelineListPage: React.FC = () => {
                         position: 'relative'
                       }}>
                         {timeline.image && timeline.image.state !== 'legacy' && <TimelineCover image={timeline.image} label={`${timeline.displayName} cover`} />}
-                        {(!timeline.image || timeline.image.state === 'legacy') && !timeline.coverImageUrl && (
+                        {!timeline.coverPending && (!timeline.image || timeline.image.state === 'legacy') && !timeline.coverImageUrl && (
                           <MediaCoverMontage 
                             coverUrls={mediaCovers[timeline.id] || []}
                             timelineName={timeline.displayName}

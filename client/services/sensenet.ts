@@ -4,7 +4,7 @@ import { createOperationGuard, guardRepository, snapshotRequestInit } from './op
 import { createDisplayPermissions } from './displayPermissions.mjs';
 import { fetchPermissionRows } from './permissionRequest.mjs';
 import { assertMembership, projectPaths, TYPES, validateFields } from '../domain/content.mjs';
-import { acknowledgeNativeCommands, applyNativeCommands, cachedNativeSnapshot, canUseLegacyRead, configureNativeAuth, invalidateNativeSnapshots, markNativeGatewayUnavailable, nativeCommandFailure, nativeCreationApplyStart, NativeApiError, nativeCoverPayload, nativeReadSidecarAvailable, nativeSnapshot, nativeSnapshots, requireNativeWriteReadiness } from './nativeApi';
+import { acknowledgeNativeCommands, applyNativeCommands, cachedNativeSnapshot, canUseLegacyRead, configureNativeAuth, invalidateNativeSnapshots, markNativeGatewayUnavailable, nativeCardSnapshots, nativeCommandFailure, nativeCreationApplyStart, NativeApiError, nativeCoverPayload, nativeReadSidecarAvailable, nativeSnapshot, nativeSnapshots, requireNativeWriteReadiness } from './nativeApi';
 import type { NativeCommand, NativeSnapshot } from './nativeApi';
 export type { Operation } from './operationGuard.mjs';
 
@@ -292,6 +292,52 @@ export const inspectDisplayOperations = displayPermissions.inspect;
 export const invalidatePermissions = () => { displayPermissions.invalidate(); permissionGuard.invalidate(); };
 export const subscribePermissions = permissionGuard.subscribe;
 export const captureOperationContext = permissionGuard.context;
+
+/** Publish caller-readable text first. Never infer a legacy cover from a pending snapshot. */
+export async function readTimelineCards(
+  options: { query: string; orderby: string[]; skip?: number; top?: number },
+  preview: (rows: Record<string, unknown>[]) => number[],
+) {
+  const check = captureOperationContext();
+  const paths = projectPaths(environment.projectRoot);
+  const url = new URL(repositoryUrl);
+  url.pathname = '/odata.svc' + paths.timelines.split('/').map(encodeURIComponent).join('/');
+  url.search = new URLSearchParams({
+    query: options.query, '$orderby': options.orderby.join(','), metadata: 'no',
+    '$select': 'Id,Path,Type,Name,DisplayName,Description,SortOrder,CreationDate,CoverImageUrl,IsVisible,TimelineType',
+    ...(options.skip ? { '$skip': String(options.skip) } : {}),
+    ...(options.top ? { '$top': String(options.top) } : {}),
+  }).toString();
+  const [response, sidecar] = await Promise.all([
+    originalFetch(url.href, { method: 'GET' }, false), nativeReadSidecarAvailable(),
+  ]);
+  check();
+  if (!response.ok) throw new Error('Timeline list is unavailable');
+  const rows = (await response.json()).d?.results as Record<string, unknown>[];
+  check();
+  if (!Array.isArray(rows)) throw new Error('Invalid timeline list');
+  for (const row of rows) {
+    assertMembership(row, paths);
+    if (row.Type !== 'Timeline' || !row.Name || row.Path !== paths.timelines + '/' + row.Name) throw new Error('Invalid timeline card');
+  }
+  if (!sidecar || !rows.length) return rows;
+  const widths = preview(rows);
+  check();
+  try {
+    const snapshots = await nativeCardSnapshots(rows.map(row => row.Id as number), widths);
+    check();
+    return snapshots.map((snapshot, i) => {
+      assertMembership(snapshot, paths);
+      if (snapshot.Path !== rows[i].Path) throw new Error('Timeline changed during loading');
+      return oDataSnapshot(snapshot, rows[i]);
+    });
+  } catch (error) {
+    check();
+    if (!canUseLegacyRead(error)) throw error;
+    markNativeGatewayUnavailable(error);
+    return rows;
+  }
+}
 
 /** Display-only projection: covers need current caller-readable metadata, not editor revisions. */
 export async function readTimelineCoverReferences(timelinePath: string, signal?: AbortSignal): Promise<Record<string, unknown>[]> {

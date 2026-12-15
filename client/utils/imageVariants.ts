@@ -14,6 +14,8 @@ export interface ImageDescriptor {
   state: 'active' | 'stale' | 'blocked' | 'missing' | 'legacy';
   generationId?: string;
   variants?: ImageVariant[];
+  /** One-use, caller-bound preview for the exact URL selected by the visible slot. */
+  takeInline?: (url: string) => Blob | undefined;
   layout?: { template: 'poster-strip-v1'; count: number };
 }
 

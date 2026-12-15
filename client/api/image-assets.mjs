@@ -148,7 +148,7 @@ export class ImageAssets {
     try { const root = await this.storage(owner, { fresh: true }); return { root, stamp: root ? hash({ id: root.Id, description: root.Description }) : null }; }
     catch (error) { if ([400, 403, 404, 409].includes(error.status)) return { stamp: 'blocked', blocked: true }; throw error; }
   }
-  async presentation(owner, { recipe = false } = {}) {
+  async presentation(owner, { recipe = false, cardWidth } = {}) {
     if (recipe) await this.repo.assert([{ target: owner.Id, action: 'cover' }]);
     let root;
     try { root = await this.storage(owner); } catch (error) { if ([400, 403, 404, 409].includes(error.status)) return { state: 'blocked' }; throw error; }
@@ -156,9 +156,40 @@ export class ImageAssets {
     try {
       const set = await this.set(root.value.activeSetId, owner.Id, { owner, write: false, sources: false, sealed: true });
       if (set.GenerationId !== root.value.generationId) fail('image_storage_collision', 'Active image generation differs from its pointer.', 409);
-      await Promise.all(set.manifest.variants.map(variant => this.fileMetadata(set, variant, { binaryAccess: true })));
-      if ((await this.storage(owner, { fresh: true }))?.Description !== root.Description) fail('image_unavailable', 'Image selection changed while reading its descriptor.', 409);
+      // Only a visible timeline card can opt in. Replace its HEAD with the
+      // same verified binary GET as readVariant, keeping other variants gated.
+      const variants = set.manifest.variants;
+      const ordered = cardWidth && owner.Type === 'Timeline' && !recipe
+        ? [...variants].sort((a, b) => a.width - b.width) : [];
+      const selected = ordered.find(variant => variant.width >= cardWidth) ?? ordered.at(-1);
+      let inline;
+      const checks = await Promise.allSettled(variants.map(async variant => {
+        if (variant !== selected || variant.byteLength > 96 * 1024) {
+          await this.fileMetadata(set, variant, { binaryAccess: true });
+          return;
+        }
+        try {
+          const { bytes } = await this.file(set, variant);
+          inline = { name: variant.name, bytesBase64: bytes.toString('base64') };
+        } catch (error) {
+          // A transient preview failure can still use the ordinary retrying
+          // image route, but only after its normal metadata and HEAD checks.
+          if (!TRANSPORT_ERRORS.has(error.code) || this.repo.config.signal?.aborted) throw error;
+          await this.fileMetadata(set, variant, { binaryAccess: true });
+        }
+      }));
+      for (const check of checks) if (check.status === 'rejected') throw check.reason;
+      // Both final checks start after the bytes have arrived. A previously
+      // canonical root must still be canonical, even if a legacy copy exists.
+      const [access, selection] = await Promise.allSettled([
+        inline ? this.repo.assert([{ target: owner.Id, action: 'read' }]) : undefined,
+        this.storage(owner, { fresh: true, canonicalOnly: root.Name === IMAGE_STORAGE_NAME }),
+      ]);
+      if (access.status === 'rejected') throw access.reason;
+      if (selection.status === 'rejected') throw selection.reason;
+      if (selection.value?.Id !== root.Id || selection.value?.Description !== root.Description) fail('image_unavailable', 'Image selection changed while reading its descriptor.', 409);
       return { state: 'active', setId: set.Id, generationId: set.GenerationId,
+        ...(inline ? { inline } : {}),
         variants: set.manifest.variants.map(({ name, width, height, mimeType, byteLength }) => ({ name, width, height, mimeType, byteLength, url: `/api/v1/images/${owner.Id}/${set.GenerationId}/${name}` })),
         ...(set.manifest.kind === 'timeline-composite' ? { layout: { template: 'poster-strip-v1', count: set.manifest.sourceIds.length } } : {}),
         ...(recipe ? { recipe: set.manifest.recipe, sourceStamps: set.manifest.sourceStamps } : {}) };
