@@ -468,6 +468,73 @@ test('known AddNew denial is checked before any owner child-setting mutation or 
   assert.equal(writes,0);assert.equal(originals,0);
 });
 
+function cardFixture() {
+  const owner = imageOwner(), root = imageRoot(owner), value = manifest(), calls = [];
+  const data = [32, 64, 256].map(width => raster.png(width, width));
+  value.variants = data.map((bytes, i) => {
+    const width = [32, 64, 256][i];
+    return { id: 32 + i, name: 'w' + width, width, height: width, mimeType: 'image/png', byteLength: bytes.length, sha256: raster.sha256(bytes) };
+  });
+  root.value = { activeSetId: 31, generationId: value.generationId };
+  const images = new ImageAssets({
+    config: { repositoryUrl: 'https://fixture.invalid' },
+    assert: async ops => { assert.deepEqual(ops, [{ target: owner.Id, action: 'read' }]); calls.push('owner'); },
+    request: async (target, options) => {
+      const id = Number(new URL(target).searchParams.get('nodeid'));
+      calls.push((options.method || 'GET') + id);
+      return { bytes: data[id - 32], contentType: 'image/png' };
+    },
+  });
+  images.storage = async (_owner, options) => { if (options?.fresh) calls.push('selection'); return root; };
+  images.set = async () => ({ Id: 31, Path: root.Path + '/set', GenerationId: value.generationId, manifest: value });
+  images.node = async path => {
+    const Name = path.split('/').at(-1);
+    return { Name, Type: 'File', Id: value.variants.find(v => v.name + '.png' === Name).id, Path: path, ParentId: 31 };
+  };
+  return { owner, images, calls, data };
+}
+
+test('only the selected small card replaces HEAD with verified bytes and rechecks access and selection', async () => {
+  const { owner, images, calls, data } = cardFixture();
+  const normal = await images.presentation(owner);
+  assert.equal(normal.inline, undefined);
+  assert.deepEqual(calls.splice(0), ['HEAD32', 'HEAD33', 'HEAD34', 'selection']);
+  const { inline, ...same } = await images.presentation(owner, { cardWidth: 48 });
+  assert.deepEqual(same, normal);
+  assert.deepEqual(inline, { name: 'w64', bytesBase64: data[1].toString('base64') });
+  assert.deepEqual(calls.splice(0, 3).sort(), ['GET33', 'HEAD32', 'HEAD34']);
+  assert.deepEqual(calls.splice(0).sort(), ['owner', 'selection']);
+  assert.ok(data[2].length > 96 * 1024);
+  assert.deepEqual(await images.presentation(owner, { cardWidth: 256 }), normal);
+  assert.ok(!calls.some(call => call.startsWith('GET')));
+});
+
+test('a transient preview failure requires normal binary access before falling back to the URL', async () => {
+  const { owner, images, calls } = cardFixture();
+  images.file = async () => { throw Object.assign(new Error('Timeout'), { code: 'repository_timeout' }); };
+  const result = await images.presentation(owner, { cardWidth: 48 });
+  assert.equal(result.state, 'active');
+  assert.equal(result.inline, undefined);
+  assert.ok(calls.includes('HEAD33'));
+  images.repo.request = async () => { throw Object.assign(new Error('Denied'), { status: 403 }); };
+  assert.equal((await images.presentation(owner, { cardWidth: 48 })).state, 'blocked');
+});
+
+test('a corrupt card, revoked owner or changed selection cannot publish embedded bytes', async () => {
+  for (const reason of ['corrupt', 'revoked', 'changed']) {
+    const { owner, images, data } = cardFixture();
+    if (reason === 'corrupt') data[1][50] ^= 1;
+    if (reason === 'revoked') images.repo.assert = async () => { throw Object.assign(new Error('Denied'), { status: 403 }); };
+    if (reason === 'changed') {
+      const original = images.storage;
+      images.storage = async (target, options) => options?.fresh ? { Description: 'changed' } : original(target);
+    }
+    const result = await images.presentation(owner, { cardWidth: 48 });
+    assert.equal(result.state, reason === 'revoked' ? 'blocked' : 'missing');
+    assert.equal(result.inline, undefined);
+  }
+});
+
 test('stock generic File MIME is inferred from approved raster bytes without relabeling a known mismatch', async () => {
   const bytes=raster.png(40,30),variant={id:32,name:'w40',width:40,height:30,mimeType:'image/png',byteLength:bytes.length,sha256:raster.sha256(bytes)},set={Id:31,Path:'/owner/_images/generation'};
   const file={Id:32,ParentId:31,Type:'File',Name:'w40.png',Path:set.Path+'/w40.png'};let contentType='application/octet-stream';

@@ -234,6 +234,32 @@ async function main() {
     assert.equal(f.childTypeCalls.length, 0);
     assert.equal(f.rawWrites.length, 0);
   });
+  await test('timeline cards publish scoped text before the image batch and keep previews out of the editor cache', async () => {
+    const row = { Id: 1, Type: 'Timeline', Name: 'test', Path: '/Root/Content/timelines/Timelines/test', image: { state: 'active' } };
+    const f = await fixture({ discovery: 'ready', token: '', canonicalContent: row });
+    let published = false;
+    const result = await f.sense.readTimelineCards({ query: '+TypeIs:Timeline', orderby: ['DisplayName'], top: 20 }, rows => {
+      assert.equal(rows[0].DisplayName, 'Raw permitted title');
+      assert.equal(f.nativeCalls.some(call => call.path.endsWith('/snapshots')), false);
+      published = true;
+      return [563];
+    });
+    assert.ok(published);
+    assert.equal(result[0].DisplayName, 'Native title');
+    assert.equal(f.nativeCalls.at(-1).init.headers.get('prefer'), 'timeline-cards=563');
+    assert.equal(f.native.cachedNativeSnapshot(1), undefined);
+  });
+  await test('timeline cards reject foreign paths before preview and do not downgrade a denied snapshot', async () => {
+    const options = { query: '+TypeIs:Timeline', orderby: ['DisplayName'] };
+    const row = { Id: 1, Type: 'Timeline', Name: 'test', Path: '/Root/Other/Timelines/test' };
+    const f = await fixture({ discovery: 'ready', canonicalContent: row });
+    let calls = 0;
+    await assert.rejects(f.sense.readTimelineCards(options, () => { calls++; return []; }), e => e.code === 'project_boundary');
+    assert.equal(calls, 0);
+    const denied = await fixture({ discovery: 'ready', canonicalContent: { ...row, Path: '/Root/Content/timelines/Timelines/test' },
+      lookupError: { status: 403, code: 'permission_denied' } });
+    await assert.rejects(denied.sense.readTimelineCards(options, () => []), e => e.status === 403);
+  });
   await test('anonymous permitted collection reads retain native batch snapshots', async () => {
     const f = await fixture({ discovery: 'ready', token: '' });
     const result = await f.sense.repository.loadCollection({ path: '/Root/Content/timelines/MediaLibrary' });
@@ -594,6 +620,7 @@ async function main() {
   await test('an image draft interrupted by Cloudflare retains its exact generation and never automatically uploads or restarts it', async () => {
     const f = await fixture({ discovery: 'ready' }), original = globalThis.fetch, drafts = [];
     const imageSource = read('client/services/imageVariantService.ts')
+      .replace("'../utils/imageReadRetry'", JSON.stringify(compile(read('client/utils/imageReadRetry.ts'))))
       .replace("'../utils/posterStripLayout.mjs'", JSON.stringify(new URL('../client/utils/posterStripLayout.mjs', import.meta.url).href))
       .replace("import { environment } from '../configuration';", 'const environment=globalThis.__availabilityEnvironment;')
       .replace("from './nativeApi'", 'from ' + JSON.stringify(f.nativeUrl))

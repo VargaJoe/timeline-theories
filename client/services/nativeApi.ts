@@ -616,6 +616,27 @@ export async function nativeSnapshot(target: string | number, { parent = false, 
   }
   const value = await read; assertSnapshotRead(subject, epoch); targets.set(String(target), value.Id); return value;
 }
+// Display responses may contain short-lived image bytes. Never put these in
+// the editor cache or share them with an unrelated in-flight revision read.
+export async function nativeCardSnapshots(ids: number[], widths: number[]): Promise<NativeSnapshot[]> {
+  const subject = currentIdentity(), epoch = snapshotReadEpoch;
+  const rows: NativeSnapshot[] = [];
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const batch = ids.slice(offset, offset + 100);
+    const values = await nativeRequest<NativeSnapshot[]>('/snapshots', {
+      method: 'POST', body: JSON.stringify({ ids: batch }),
+      headers: !offset && widths.length ? { Prefer: 'timeline-cards=' + widths.slice(0, 3).join('-') } : {},
+    });
+    assertSnapshotRead(subject, epoch);
+    if (!Array.isArray(values) || values.length !== batch.length || values.some((row, i) =>
+      row?.Id !== batch[i] || row.Type !== 'Timeline' || !row.revision || !row.image)) {
+      throw new NativeApiError('Invalid timeline card snapshots.', 502, 'native_snapshot_batch_invalid');
+    }
+    rows.push(...values);
+  }
+  return rows;
+}
+
 export async function nativeSnapshots(ids: number[]): Promise<NativeSnapshot[]> {
   const subject = currentIdentity(), epoch = snapshotReadEpoch;
   const uniqueIds = [...new Set(ids)], missing = uniqueIds.filter(id => !snapshotReads.has(id));

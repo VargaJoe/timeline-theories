@@ -133,7 +133,7 @@ export async function deleteTimeline(idOrPath: string | number, permanent = fals
     throw new Error('Failed to delete timeline. Please check your connection and try again.');
   }
 }
-import { repository, assertOperations, captureOperationContext, readTimelineCoverReferences } from './sensenet';
+import { repository, assertOperations, captureOperationContext, readTimelineCards, readTimelineCoverReferences } from './sensenet';
 import { mediaLibraryPath } from '../projectPaths';
 import { timelinesPath } from '../projectPaths';
 import { TIMELINE_CONTENT_TYPE } from '../contentTypes';
@@ -152,6 +152,7 @@ export interface Timeline {
   created_at?: string;
   coverImageUrl?: string;
   image?: ImageDescriptor;
+  coverPending?: boolean;
   isVisible?: boolean;
   timelineType?: string;
 }
@@ -195,7 +196,25 @@ export async function createTimeline(data: { name: string; displayName?: string;
   }, captureOperationContext());
 }
 
-export async function getTimelines(includePrivate = false, characterFilter?: string, skip?: number, top?: number, sortOrder?: 'alphabetical' | 'created_desc'): Promise<Timeline[]> {
+type CardImage = ImageDescriptor & { inline?: { name: string; bytesBase64: string } };
+
+function cardImage({ inline, ...image }: CardImage, check: () => void): ImageDescriptor {
+  if (!inline || image.state !== 'active') return image;
+  const variant = image.variants?.find(candidate => candidate.name === inline.name);
+  let encoded: string | undefined = inline.bytesBase64;
+  image.takeInline = url => {
+    if (!encoded || variant?.url !== url || !variant.mimeType || !['image/webp', 'image/jpeg', 'image/png'].includes(variant.mimeType)) return;
+    try {
+      check();
+      const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+      if (bytes.length === variant.byteLength) return new Blob([bytes], { type: variant.mimeType });
+    } catch { /* Ignore stale or malformed hints and use the normal read. */ }
+    finally { encoded = undefined; }
+  };
+  return image;
+}
+
+export async function getTimelines(includePrivate = false, characterFilter?: string, skip?: number, top?: number, sortOrder?: 'alphabetical' | 'created_desc', preview?: (cards: Timeline[]) => number[]): Promise<Timeline[]> {
   try {
     // Build query based on whether to include private timelines
     let query = `+TypeIs:${TIMELINE_CONTENT_TYPE} +Hidden:0`;
@@ -224,27 +243,9 @@ export async function getTimelines(includePrivate = false, characterFilter?: str
     }
 
     // Build oData options
-    const oDataOptions: { query: string; select: string[]; orderby: string[]; skip?: number; top?: number } = {
-      query: query,
-      select: ['Id', 'DisplayName', 'Description', 'SortOrder', 'CreationDate', 'CoverImageUrl', 'IsVisible', 'TimelineType'],
-      orderby: orderby,
-    };
+    const oDataOptions = { query, orderby, skip: skip && skip > 0 ? skip : undefined, top: top && top > 0 ? top : undefined };
 
-    // Add pagination for all views to limit initial load and enable load more functionality
-    if (skip !== undefined && skip > 0) {
-      oDataOptions.skip = skip;
-    }
-    if (top !== undefined && top > 0) {
-      oDataOptions.top = top;
-    }
-
-    // List Timeline contents under the configured path
-    const result = await repository.loadCollection({
-      path: timelinesPath,
-      oDataOptions: oDataOptions,
-    });
-    
-    return result.d.results.map((item: { 
+    type CardRow = {
       Id: number; 
       Name: string;
       DisplayName: string; 
@@ -252,10 +253,13 @@ export async function getTimelines(includePrivate = false, characterFilter?: str
       SortOrder?: string | string[];
       CreationDate: string;
       CoverImageUrl?: string;
-      image?: ImageDescriptor;
+      image?: CardImage;
       IsVisible?: boolean;
       TimelineType?: string;
-    }) => {
+    };
+    const check = captureOperationContext();
+    const toCard = (row: Record<string, unknown>, pending = false): Timeline => {
+      const item = row as CardRow;
       // Handle SortOrder as array or string, use first element if array, else default to 'chronological'
       let sortOrder = 'chronological';
       if (Array.isArray(item.SortOrder) && item.SortOrder.length > 0) {
@@ -271,12 +275,16 @@ export async function getTimelines(includePrivate = false, characterFilter?: str
         description: item.Description || '',
         sort_order: sortOrder,
         created_at: item.CreationDate,
-        coverImageUrl: item.CoverImageUrl,
-        image: item.image,
+        coverImageUrl: pending ? undefined : item.CoverImageUrl,
+        coverPending: pending,
+        image: item.image && !pending ? cardImage(item.image, check) : undefined,
         isVisible: typeof item.IsVisible === 'boolean' ? item.IsVisible : false,
         timelineType: item.TimelineType || 'chronological',
       };
-    });
+    };
+    const rows = await readTimelineCards(oDataOptions, items => preview?.(items.map(row => toCard(row, true))) ?? []);
+    check();
+    return rows.map(row => toCard(row));
   } catch (error) {
     console.error('Failed to load timelines:', error);
     throw new Error('Failed to load timelines. Please check your connection and try again.');

@@ -164,7 +164,8 @@ export class StockRepository extends Repository {
       while (!failed && next < ids.length) {
         const index = next++, id = ids[index];
         try {
-          values[index] = loaded.has(id) ? await this.snapshot(id, structuredClone(loaded.get(id)), options) : await this.read(id, options);
+          const settings = options.cardWidths ? { ...options, cardWidth: options.cardWidths[index] } : options;
+          values[index] = loaded.has(id) ? await this.snapshot(id, structuredClone(loaded.get(id)), settings) : await this.read(id, settings);
         } catch (error) { if (!failed || index < failed.index) failed = { index, error }; }
       }
     };
@@ -208,7 +209,7 @@ export class StockRepository extends Repository {
         snapshot.ImageStorageEnabled ||= !!selection.root || selection.blocked === true;
         revisionBase.ImageStorageEnabled = snapshot.ImageStorageEnabled;
         revisionBase.ImageSelectionStamp = selection.stamp;
-        if (options.image !== false) snapshot.image = selection.blocked ? { state: 'blocked' } : await this.images.presentation(snapshot);
+        if (options.image !== false) snapshot.image = selection.blocked ? { state: 'blocked' } : await this.images.presentation(snapshot, { cardWidth: options.cardWidth });
       })());
     }
     // Both branches retain the caller's ACL. Drain every dispatched read before

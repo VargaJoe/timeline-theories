@@ -15,7 +15,7 @@ import { openApi } from './openapi.mjs';
 import { fetchPublicCover, coverOrigins, storedCoverMime } from './covers.mjs';
 import { resolveProviderKeys } from './provider-secrets.mjs';
 import { JobService } from './jobs.mjs';
-import { TransferService, TRANSFER_JSON_BYTES, TRANSFER_CHUNK_BYTES } from './transfers.mjs';
+import { TransferService, TRANSFER_JSON_BYTES, TRANSFER_CHUNK_BYTES, TRANSFER_INLINE_BYTES } from './transfers.mjs';
 import { verifyAppStorage } from './storage-selftest.mjs';
 import { IMAGE_PROTOCOL, IMAGE_LIMITS, imageOperationId, validateImageManifest, validateImageVariant, decodeImageVariant, readImageSources } from './image-assets.mjs';
 import { hash, assertUuid } from './store.mjs';
@@ -226,7 +226,23 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
     if (content && method==='GET') { requireScope(context,'content:read'); const data=await context.repo.read(assertId(Number(content[1])));return descriptor(200,{data},[data.Id]); }
     if (cover && method==='GET') { requireScope(context,'content:read');const media=await context.repo.imageSourceSnapshot(assertId(Number(cover[1]))),binary=await readCover(context,media);if(!binary)throw new DomainError('cover_unavailable','Binary cover is unavailable.',404);return {status:200,headers:{'Content-Type':binary.contentType},body:binary.data,readTargets:[media.Id]}; }
     if (route==='lookup' && method==='POST') { requireScope(context,'content:read');const input=await bodyJson(request);if(Object.keys(input).some(k=>!['target','parent'].includes(k)))throw new DomainError('invalid_input','Lookup accepts target and optional parent.');const data=await context.repo.read(input.target,{parent:input.parent===true});return descriptor(200,{data},[data.Id]); }
-    if (route==='snapshots' && method==='POST') { requireScope(context,'content:read');const input=await bodyJson(request);if(!Array.isArray(input.ids)||input.ids.length>100||Object.keys(input).some(k=>k!=='ids'))throw new DomainError('invalid_input','Snapshot batch accepts at most 100 content IDs.');const ids=input.ids.map(id=>assertId(id)),data=await context.repo.readMany(ids);return descriptor(200,{data},data.map(row=>row.Id)); }
+    if (route === 'snapshots' && method === 'POST') {
+      requireScope(context, 'content:read');
+      const input = await bodyJson(request);
+      if (!Array.isArray(input.ids) || input.ids.length > 100 || Object.keys(input).some(k => k !== 'ids')) throw new DomainError('invalid_input', 'Snapshot batch accepts at most 100 content IDs.');
+      const ids = input.ids.map(id => assertId(id));
+      // A hint, ignored by older gateways. At most three first-row cards,
+      // never persist embedded image bytes in a chunked transfer.
+      const hint = request.headers.get('prefer')?.match(/^timeline-cards=(\d{1,4}(?:-\d{1,4}){0,2})$/);
+      const cardWidths = hint?.[1].split('-').map(Number);
+      if (cardWidths) await context.check();
+      const data = await context.repo.readMany(ids, { cardWidths });
+      if (cardWidths) await context.check();
+      const result = descriptor(200, { data }, ids);
+      if (!cardWidths || result.body.length <= TRANSFER_INLINE_BYTES) return result;
+      for (const row of data) if (row.image) delete row.image.inline;
+      return descriptor(200, { data }, ids);
+    }
     const type={timelines:'Timeline',media:'MediaItem',books:'BookMediaItem',entries:'TimelineEntry'}[route];
     if (type && method==='GET') { requireScope(context,'content:read');for(const key of url.searchParams.keys())if(!['skip','top','search','timelineId','includeHidden'].includes(key))throw new DomainError('invalid_query','Unknown list parameter.');const data=await context.repo.list(type,{skip:Number(url.searchParams.get('skip')||0),top:Number(url.searchParams.get('top')||50),search:url.searchParams.get('search')||'',parentId:url.searchParams.has('timelineId')?Number(url.searchParams.get('timelineId')):undefined,includeHidden:url.searchParams.get('includeHidden')==='true'});return descriptor(200,data,data.items.map(row=>row.Id)); }
     if (route.startsWith('providers/') && method==='POST') {

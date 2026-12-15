@@ -26,6 +26,7 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
   const currentSource = useRef<string | undefined>(undefined);
   const current = image?.key === requestKey ? image : undefined;
   const blocked = !!descriptor && !['active', 'legacy'].includes(descriptor.state);
+  const takeInline = descriptor?.takeInline;
 
   useEffect(() => {
     const target = element.current;
@@ -100,7 +101,9 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
       setImage(undefined); setAttempt(value => value + 1);
     };
     void imageRequestQueue.run(async () => {
-      const blob = await fetchImageBlob(selection.url, { signal: controller.signal, accessToken, assertContext: checkContext });
+      if (!active()) return;
+      const blob = takeInline?.(selection.url) ??
+        await fetchImageBlob(selection.url, { signal: controller.signal, accessToken, assertContext: checkContext });
       if (!active()) return;
       objectUrl = URL.createObjectURL(blob);
       currentSource.current = objectUrl;
@@ -109,7 +112,7 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
       if (active()) { retryImage.current = retry; setImage({ key: requestKey, loaded: false, error: true, retry }); }
     });
     return release;
-  }, [selection, requestKey, isLoading, blocked, accessToken, attempt]);
+  }, [selection, requestKey, isLoading, blocked, accessToken, attempt, takeInline]);
 
   const isLoaded = current?.loaded === true;
   const imageStyle: React.CSSProperties = { display: 'block', width: '100%', height: '100%', objectFit: style?.objectFit ?? 'cover', transition: 'opacity 0.3s ease-in-out', opacity: isLoaded ? 1 : 0 };
