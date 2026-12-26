@@ -1,7 +1,7 @@
 import { repository, assertOperations, captureOperationContext, patchContentWithRevision } from './sensenet';
 import { mediaLibraryPath } from '../projectPaths';
 import { TIMELINE_ENTRY_CONTENT_TYPE } from '../contentTypes';
-import { singleChoice } from './contentValues';
+import { readEntryDate, singleChoice } from './contentValues';
 import { acknowledgeNativeCommands, applyNativeCommands, cachedNativeSnapshot, nativeSnapshots, NativeCreationIntent } from './nativeApi';
 import type { ImageDescriptor } from '../utils/imageVariants';
 
@@ -34,6 +34,8 @@ export interface MediaItemRef {
 
 export interface TimelineEntry {
   id: string;
+  path?: string;
+  needsOrderBaseline?: boolean;
   revision?: string;
   name?: string;
   displayName: string;
@@ -53,15 +55,25 @@ export interface TimelineEntry {
 
 // Service methods for TimelineEntry CRUD
 export class TimelineEntryService {
-  // Delete a timeline entry by id
-  static async deleteTimelineEntry(entryId: string | number): Promise<void> {
-    try {
-      await repository.delete({ idOrPath: entryId });
-    } catch (error) {
-      console.error('Failed to delete timeline entry:', error);
-      throw new Error('Failed to delete timeline entry.');
+  static async deleteTimelineEntry(entry: TimelineEntry): Promise<void> {
+    const check = captureOperationContext();
+    const id = Number(entry.id);
+    await assertOperations([{ target: entry.id, action: 'delete' }]);
+    check();
+    // A direct field edit drops the old revision. Check the current parent before planning a delete.
+    const [current] = await nativeSnapshots([id]);
+    check();
+    if (current.Type !== TIMELINE_ENTRY_CONTENT_TYPE || current.Id !== id ||
+        current.Path !== entry.path || current.ParentId !== entry.timelineId ||
+        (entry.revision && entry.revision !== current.revision)) {
+      throw new Error('This entry changed. Reload the timeline before deleting it.');
     }
+    const commands = [{ action: 'delete', targetId: id, expectedRevision: current.revision }];
+    await applyNativeCommands(commands, check);
+    check();
+    acknowledgeNativeCommands(commands);
   }
+
   // List all entries for a given timeline
   static async listTimelineEntries(timelineId: number, parentPath: string, sortBy?: 'position' | 'publication-date' | 'chronological-date'): Promise<TimelineEntry[]> {
     const results = [];
@@ -74,6 +86,8 @@ export class TimelineEntryService {
           query: `+TypeIs:TimelineEntry +Hidden:0`,
           select: [
             'Id',
+            'Type',
+            'Path',
             'Name',
             'DisplayName',
             // 'MediaItem',
@@ -108,13 +122,14 @@ export class TimelineEntryService {
     return results.map((item: Record<string, unknown>) => {
       const media = (Array.isArray(item.MediaItem) ? item.MediaItem[0] : item.MediaItem) as (Omit<MediaItemRef, 'MediaType'> & { MediaType?: string | string[] }) | undefined;
       return {        id: String(item.Id),
+        path: item.Type === TIMELINE_ENTRY_CONTENT_TYPE ? item.Path as string : undefined,
         revision: typeof item.revision === 'string' ? item.revision : cachedNativeSnapshot(Number(item.Id))?.revision,
         name: item.Name as string,
         displayName: item.DisplayName as string,
         mediaItem: media ? { ...media, MediaType: singleChoice(media.MediaType) } : null,
         timelineId,
         position: Number(item.Position),
-        chronologicalDate: item.ChronologicalDate as string | undefined,
+        chronologicalDate: readEntryDate(item.ChronologicalDate),
         chronologicalDescription: item.ChronologicalDescription as string | undefined,
         releaseOrderPosition: item.ReleaseOrderPosition as number | undefined,
         notes: item.Notes as string | undefined,
@@ -202,6 +217,18 @@ export class TimelineEntryService {
     const timelineId = entries[0].timelineId;
     if (!Number.isSafeInteger(timelineId) || entries.some(entry => entry.timelineId !== timelineId)) throw new Error('Order must contain occurrences from one timeline');
     await assertOperations(entries.map(entry => ({ target: entry.id, action: 'update' as const })));
+    // Direct single-entry saves return CMS fields, not compound-operation revisions.
+    // Resolve only those missing baselines when the user explicitly saves an order.
+    const missing = entries.filter(entry => entry.needsOrderBaseline);
+    if (missing.length) {
+      const current = await nativeSnapshots(missing.map(entry => Number(entry.id)));
+      checkContext();
+      current.forEach((row, i) => {
+        if (row.Type !== 'TimelineEntry' || row.ParentId !== timelineId || Number(row.Position) !== missing[i].position) {
+          throw new Error('The saved entry order changed. Reload the timeline before reordering.');
+        }
+      });
+    }
     const members = entries.map(entry => {
       const revision = entry.revision || cachedNativeSnapshot(Number(entry.id))?.revision;
       if (!revision) throw new Error('Order has no loaded occurrence revision; reload the timeline');
@@ -215,6 +242,7 @@ export class TimelineEntryService {
     checkContext();
     for (const [index, entry] of entries.entries()) {
       entry.revision = refreshed[index].revision;
+      entry.needsOrderBaseline = false;
       entry.position = index + 1;
     }
     acknowledgeNativeCommands(commands);

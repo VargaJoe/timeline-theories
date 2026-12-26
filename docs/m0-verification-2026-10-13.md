@@ -1,5 +1,7 @@
 # M0 ellenőrzés és kézi átadás – 2026-10-13
 
+> Történeti jegyzőkönyv. Az aktuális gyári sense/NET és SNAuth indítása a [Docker útmutatóban](local-docker.md) található.
+
 Kanonikus checkout: `D:\dev\gitjoe\timeline-theories`. Branch: `feature/m0-local-foundation`, develop alap: `04990d3b8f9f3dec667dde40141e90f5f9b0c0d5`. A tesztelendő végső commitot és a developra célzott PR-t a chat átadása rögzíti. Joe tesztel és merge-el; merge, automerge és deploy nem történt.
 
 ## Elfogadási bizonyíték

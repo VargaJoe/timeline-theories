@@ -1,4 +1,4 @@
-<ContentType name="Timeline" parentType="Folder" handler="Timeline.Theories.M0.Security.TimelineSecurityHandler" xmlns="http://schemas.sensenet.com/SenseNet/ContentRepository/ContentTypeDefinition">
+﻿<ContentType name="Timeline" parentType="Folder" handler="SenseNet.ContentRepository.Folder" xmlns="http://schemas.sensenet.com/SenseNet/ContentRepository/ContentTypeDefinition">
   <DisplayName>Timeline</DisplayName>
   <Description>Container for timeline metadata and properties.</Description>
   <Icon>Content</Icon>
@@ -37,7 +37,7 @@
     </Field>
     <Field name="IsVisible" type="Boolean">
       <DisplayName>Is Visible</DisplayName>
-      <Description>Public to visitors (default: false)</Description>
+      <Description>Public to vissitor(default: false)</Description>
     </Field>
     <Field name="TimelineType" type="Choice">
       <DisplayName>Timeline Type</DisplayName>

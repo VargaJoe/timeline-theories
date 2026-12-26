@@ -12,14 +12,14 @@ import { imageOperationId } from '../client/api/image-assets.mjs';
 const require = createRequire(import.meta.url), local = require('./m0-local-api.cjs');
 const { png, sha256 } = require('./helpers/image-variant-fixture.cjs');
 const WORKSPACE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const GATEWAY = 'https://localhost:8080', PROJECT = '/Root/Content/timelines', CONTAINER = 'timeline-local-app-1';
+const GATEWAY = 'https://localhost:8080', PROJECT = '/Root/Content/timelines', CONTAINER = 'timeline-stock-app-app-1';
 const BINDING = appBinding({ repositoryUrl: local.REPOSITORY, authority: local.AUTHORITY, projectRoot: PROJECT });
 // getStore adds the site: namespace. Docker writes Linux colon names; Docker
 // Desktop exposes that colon as U+F03A through the Windows bind-mount view.
 // The older host launcher percent-escaped namespace is deliberately rejected.
 const STORE = process.platform === 'win32' ? 'site\uF03Atimeline-app-state-v1' : 'site:timeline-app-state-v1';
 const BLOBS = path.join(local.ROOT, 'netlify-app-blobs', 'entries', 'timeline-theories-m0-local', STORE, 'v1', BINDING);
-const CONTAINER_BLOBS = '/app/deployment/.local/netlify-app-blobs/entries/timeline-theories-m0-local/site:timeline-app-state-v1/v1/' + BINDING;
+const CONTAINER_BLOBS = '/app/deployment/.local/stock/netlify-app-blobs/entries/timeline-theories-m0-local/site:timeline-app-state-v1/v1/' + BINDING;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const uuid = value => assert.match(value, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 const docker = args => execFileSync('docker', args, { encoding: 'utf8', windowsHide: true, timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -39,10 +39,10 @@ function inspect(id = CONTAINER, running = true) {
   const template = '{"id":"{{.Id}}","startedAt":"{{.State.StartedAt}}","finishedAt":"{{.State.FinishedAt}}","status":"{{.State.Status}}","health":"{{if .State.Health}}{{.State.Health.Status}}{{end}}","project":"{{index .Config.Labels "com.docker.compose.project"}}","service":"{{index .Config.Labels "com.docker.compose.service"}}","image":"{{.Config.Image}}","imageId":"{{.Image}}","ports":{{json .HostConfig.PortBindings}},"mounts":{{json .Mounts}}}';
   const value = JSON.parse(docker(['inspect', '--type', 'container', '--format', template, id]));
   assert.match(value.id, /^[0-9a-f]{64}$/); assert.ok(Number.isFinite(Date.parse(value.startedAt)));
-  assert.equal(value.project, 'timeline-local'); assert.equal(value.service, 'app'); assert.equal(value.image, 'timeline-theories-app:local');
+  assert.equal(value.project, 'timeline-stock-app'); assert.equal(value.service, 'app'); assert.equal(value.image, 'timeline-theories-app:stock');
   assert.match(value.imageId, /^sha256:[0-9a-f]{64}$/);
   assert.deepEqual(value.ports?.['8080/tcp'], [{ HostIp: '127.0.0.1', HostPort: '8080' }]);
-  const mount = value.mounts.find(row => row.Destination === '/app/deployment/.local/netlify-app-blobs');
+  const mount = value.mounts.find(row => row.Destination === '/app/deployment/.local/stock/netlify-app-blobs');
   assert.equal(mount?.Type, 'bind'); assert.equal(hostPath(mount.Source), hostPath(path.join(local.ROOT, 'netlify-app-blobs')));
   if (running) assert.equal(value.status, 'running');
   delete value.mounts; delete value.ports; return value;

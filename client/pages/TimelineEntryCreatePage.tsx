@@ -11,6 +11,7 @@ import { timelinesPath, mediaLibraryPath } from '../projectPaths';
 import { assertOperations, captureOperationContext, type Operation } from '../services/sensenet';
 import { usePermissions } from '../hooks/usePermissions';
 import { MEDIA_ITEM_CONTENT_TYPE, TIMELINE_ENTRY_CONTENT_TYPE } from '../contentTypes';
+import { addEntry, directEditor, UnconfirmedWrite } from '../services/snEditor';
 
 type MediaSelectionMode = 'select' | 'create';
 
@@ -27,6 +28,7 @@ export default function TimelineEntryCreatePage() {
   const [entryLabel, setEntryLabel] = useState('mainstory');
   const [importance, setImportance] = useState('essential');
   const [saving, setSaving] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [error, setError] = useState('');
   const parentPath = timelineName ? `${timelinesPath}/${timelineName}` : '';
   const entryOperations: Operation[] = parentPath ? [{ target: parentPath, action: 'read' }, { target: parentPath, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE }] : [];
@@ -42,32 +44,37 @@ export default function TimelineEntryCreatePage() {
   };
 
   const handleSave = async () => {
-    if (!timelineName || !selectedMedia) return;
+    if (!timelineName || !selectedMedia || !canCreateEntry || saving || unconfirmed) return;
     const checkContext = captureOperationContext();
     setSaving(true);
     setError('');
     try {
-      // TimelineEntry should be created under the selected timeline's path
-      await assertOperations([...entryOperations, { target: selectedMedia.Id, action: 'read' }]);
+      if (directEditor() && selectedMedia.Path) {
+        await addEntry(timelineName, selectedMedia, { position, chronologicalDate, chronologicalDescription, notes, entryLabel, importance });
+      } else {
+        await assertOperations([...entryOperations, { target: selectedMedia.Id, action: 'read' }]);
+        checkContext();
+        await TimelineEntryService.createTimelineEntry({
+          displayName: selectedMedia.DisplayName,
+          mediaItem: {
+            Id: selectedMedia.Id,
+            Name: selectedMedia.DisplayName.replace(/\s+/g, '-').toLowerCase(),
+            DisplayName: selectedMedia.DisplayName,
+            CoverImageUrl: selectedMedia.CoverImageUrl,
+          },
+          timelineId: 0, // Not used in backend, but required by type
+          position,
+          chronologicalDate: chronologicalDate || undefined,
+          chronologicalDescription: chronologicalDescription || undefined,
+          notes,
+          entryLabel,
+          importance,
+        }, parentPath, creation.current);
+      }
       checkContext();
-      await TimelineEntryService.createTimelineEntry({
-        displayName: selectedMedia.DisplayName,
-        mediaItem: {
-          Id: selectedMedia.Id,
-          Name: selectedMedia.DisplayName.replace(/\s+/g, '-').toLowerCase(),
-          DisplayName: selectedMedia.DisplayName,
-          CoverImageUrl: selectedMedia.CoverImageUrl,
-        },
-        timelineId: 0, // Not used in backend, but required by type
-        position,
-        chronologicalDate: chronologicalDate || undefined,
-        chronologicalDescription: chronologicalDescription || undefined,
-        notes,
-        entryLabel,
-        importance,
-      }, parentPath, creation.current);
       navigate(`/timelines/${routeSegment(timelineName)}`);
     } catch (error) {
+      if (error instanceof UnconfirmedWrite) setUnconfirmed(true);
       setError(error instanceof Error ? error.message : 'Failed to create timeline entry.');
     } finally {
       setSaving(false);
@@ -378,7 +385,7 @@ export default function TimelineEntryCreatePage() {
               </button>
               <button 
                 onClick={handleSave} 
-                disabled={saving || !canCreateEntry}
+                disabled={saving || unconfirmed || !canCreateEntry}
                 style={{ 
                   background: saving ? '#94a3b8' : '#2a4d8f', 
                   color: '#fff', 

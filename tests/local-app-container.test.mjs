@@ -15,7 +15,7 @@ const localEnv = {
 const remoteEnv = { ...localEnv, TIMELINE_DOCKER_PROFILE: 'development',
   VITE_SENSENET_REPO_URL: 'https://repository.example', VITE_OIDC_AUTHORITY: 'https://identity.example', VITE_OIDC_CLIENT_ID: 'remote-public' };
 const baseProfile = { repositoryUrl: localEnv.VITE_SENSENET_REPO_URL, authority: localEnv.VITE_OIDC_AUTHORITY,
-  authType: 'IdentityServer', projectRoot: '/Root/Content/timelines', clientId: 'base-public', writable: true };
+  authType: 'SNAuth', projectRoot: '/Root/Content/timelines', clientId: 'base-public', writable: true };
 
 test('M0 public env is the single UI/backend target; stale backend aliases cannot redirect it', () => {
   const input = { ...localEnv, VITE_OIDC_CLIENT_ID: 'explicit-public', TIMELINE_REPOSITORY_URL: 'https://stale.example',
@@ -28,8 +28,8 @@ test('M0 public env is the single UI/backend target; stale backend aliases canno
   assert.equal(selected.environment.TIMELINE_AUTHORITY, selected.profile.authority);
   assert.equal(selected.environment.TIMELINE_PROJECT_ROOT, selected.profile.projectRoot);
   assert.equal(selected.environment.TIMELINE_READ_ONLY, 'false');
-  assert.equal(selected.environment.VITE_AUTH_TYPE, 'IdentityServer');
-  assert.equal(selected.environment.NODE_EXTRA_CA_CERTS, path.join('/app', 'deployment/.local/certificates/localhost.pem'));
+  assert.equal(selected.environment.VITE_AUTH_TYPE, 'SNAuth');
+  assert.equal(selected.environment.NODE_EXTRA_CA_CERTS, path.join('/app', 'deployment/.local/stock/certificates/localhost.pem'));
   assert.equal(input.TIMELINE_REPOSITORY_URL, 'https://stale.example');
 });
 

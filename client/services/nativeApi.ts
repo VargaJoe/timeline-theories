@@ -110,6 +110,12 @@ function cancelActiveJobs(): void {
   activeJobs.clear();
 }
 function invalidateSnapshotReads(): void { snapshotReadEpoch++; snapshotReads.clear(); snapshotLookups.clear(); }
+// A direct SDK write has no gateway revision. Keep unrelated jobs and receipts intact.
+export function forgetNativeSnapshot(id: number): void {
+  invalidateSnapshotReads();
+  snapshots.delete(id);
+  for (const [key, value] of targets) if (value === id) targets.delete(key);
+}
 export function invalidateNativeSnapshots(): void { cancelActiveJobs(); snapshots.clear(); targets.clear(); invalidateSnapshotReads(); pending.clear(); gatewayAvailability = undefined; gatewayDiscovery = undefined; writeReadinessExpires = 0; writeReadiness = undefined; identity = ''; }
 function currentIdentity(): string {
   const next = `${environment.repositoryUrl}\n${environment.projectRoot}\n${environment.authority}\n${getToken() || ''}`;

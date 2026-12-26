@@ -106,7 +106,7 @@ async function setup() {
     if (record.state === 'ready') {
       const verified = await verify(record, admin, targets);
       assert.deepEqual(fs.readFileSync(path.join(local.ROOT, 'accounts.json')), accountsBytes);
-      return { reused: true, credentialFile: 'deployment/.local/m1-inventory.json', ...verified };
+      return { reused: true, credentialFile: 'deployment/.local/stock/m1-inventory.json', ...verified };
     }
     if (!['pending_user', 'pending_key', 'pending_acl'].includes(record.state)) throw new Error('Unknown owned inventory setup state');
   } else {
@@ -135,7 +135,7 @@ async function setup() {
   record.state = 'ready'; record.verifiedAt = new Date().toISOString(); record.verifiedTargets = verified.verifiedTargets; record.inheritanceBoundaries = inheritanceBoundaries;
   save(record);
   assert.deepEqual(fs.readFileSync(path.join(local.ROOT, 'accounts.json')), accountsBytes, 'Inventory setup changed existing local accounts');
-  return { reused: false, credentialFile: 'deployment/.local/m1-inventory.json', inheritanceBoundaries, ...verified };
+  return { reused: false, credentialFile: 'deployment/.local/stock/m1-inventory.json', inheritanceBoundaries, ...verified };
 }
 module.exports = { setup, FILE, assertBinding };
 if (require.main === module) setup().then(report => console.log(JSON.stringify({ passed: true, ...report }))).catch(error => {

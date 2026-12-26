@@ -14,7 +14,7 @@ async function persistence(directory){
   const verification=await restore(directory,{verifyOnly:true});
   const after=sha256(Buffer.from(JSON.stringify(JSON.parse(fs.readFileSync(journalPath,'utf8')).idMap)));
   if(before!==after)throw new Error('Restore ID map changed across restart.');
-  const report={testedAt:new Date().toISOString(),method:'Stop/start only timeline-m0 services; retain all owned and unrelated volumes.',idMapHash:before,records:verification.actualCount,fieldMismatches:verification.fieldMismatches.length,referenceMismatches:verification.referenceMismatches.length,binaryMismatches:verification.binaryMismatches.length,orderMismatches:verification.orderMismatches.length,passed:true};
+  const report={testedAt:new Date().toISOString(),method:'Stop/start only timeline-stock services; retain all owned and unrelated volumes.',idMapHash:before,records:verification.actualCount,fieldMismatches:verification.fieldMismatches.length,referenceMismatches:verification.referenceMismatches.length,binaryMismatches:verification.binaryMismatches.length,orderMismatches:verification.orderMismatches.length,passed:true};
   fs.writeFileSync(path.join(local.ROOT,'persistence-verification.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
 }
 module.exports={persistence};if(require.main===module)persistence(path.resolve(process.argv[2]||'')).catch(error=>{console.error(error.message);process.exitCode=1;});

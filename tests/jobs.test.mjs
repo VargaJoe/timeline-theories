@@ -332,7 +332,7 @@ test('both ordinary and M0 dev select corrected app storage before spawning the 
       openBlobs:async options=>{opened=options;return {...fixture,close:async()=>{closed++;}};},
       spawnProcess:(command,args,options)=>{assert.ok(opened,'Storage was not opened before the CLI.');launched={command,args,options};return child;},
     });
-    assert.equal(result,child);assert.equal(opened.siteID,'timeline-theories-m0-local');assert.ok(opened.directory.endsWith(path.join('deployment','.local','netlify-app-blobs')));
+    assert.equal(result,child);assert.equal(opened.siteID,'timeline-theories-m0-local');assert.ok(opened.directory.endsWith(path.join('deployment','.local','stock','netlify-app-blobs')));
     assert.equal(launched.options.env.TIMELINE_LOCAL_BLOB_ENDPOINT,fixture.url);assert.equal(launched.options.env.TIMELINE_LOCAL_BLOB_SITE_ID,fixture.siteID);assert.equal(launched.options.env.TIMELINE_LOCAL_BLOB_TOKEN,fixture.token);
     assert.equal(launched.options.env.TIMELINE_NETLIFY_DEV,'true');assert.ok(path.isAbsolute(launched.options.env.TIMELINE_APP_DEV_CA_FILE));
     if(!local){assert.equal(launched.options.env.TIMELINE_LOCAL_PROFILE,undefined);assert.equal(launched.options.env.NODE_EXTRA_CA_CERTS,'configured-ca.pem');}

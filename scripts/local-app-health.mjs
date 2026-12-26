@@ -3,7 +3,7 @@ import https from 'node:https';
 
 // Exercise the real Function/config as well as the public HTTPS gateway.
 const request = https.get('https://localhost:8080/api/v1/capabilities', {
-  ca: fs.readFileSync(new URL('../deployment/.local/certificates/localhost.pem', import.meta.url)),
+  ca: fs.readFileSync(new URL('../deployment/.local/stock/certificates/localhost.pem', import.meta.url)),
 }, response => {
   let body = '';
   response.setEncoding('utf8');

@@ -52,6 +52,8 @@ export function containerOptions(environment = {}, { baseProfile, mountedProfile
   // public-setting validation without reading any .env files.
   const configured = readProfile(mode === 'm0-local' ? 'development' : mode, '', selected);
   const { mode: ignoredMode, ...publicProfile } = configured;
+  // Validate legacy .env values first. The isolated stock repository always uses SNAuth.
+  if (mode === 'm0-local') publicProfile.authType = 'SNAuth';
   const profile = validateProfile(publicProfile, mode);
   if (mode === 'm0-local' && (profile.repositoryUrl !== 'https://localhost:41016' || profile.authority !== 'https://localhost:41017')) throw new Error('M0 requires https://localhost:41016 and https://localhost:41017.');
   const ports = profileRelayPorts(profile);
@@ -66,7 +68,7 @@ export function containerOptions(environment = {}, { baseProfile, mountedProfile
   // Inherited local flags must never select M0 behind a remote profile's back.
   delete selected.TIMELINE_LOCAL_PROFILE;
   delete selected.TIMELINE_LOCAL_WORKSPACE;
-  if (ports.length) selected.NODE_EXTRA_CA_CERTS = path.join(workspace, 'deployment/.local/certificates/localhost.pem');
+  if (ports.length) selected.NODE_EXTRA_CA_CERTS = path.join(workspace, 'deployment/.local/stock/certificates/localhost.pem');
   return { mode, local: mode === 'm0-local', readOnly: mode === 'production-readonly', profile,
     override: mode === 'm0-local' ? publicProfile : undefined, environment: selected,
     relay: ports.length ? { host: validateRelayHost(environment.TIMELINE_DOCKER_HOST), ports } : undefined };

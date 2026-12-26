@@ -23,10 +23,6 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: client/package-lock.json
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-      - run: dotnet build deployment/extensions/m0-timeline-security/Timeline.Theories.M0.Security.csproj --configuration Release --nologo
       - run: npm ci --prefix client
       - run: npm ci
       - run: npm test

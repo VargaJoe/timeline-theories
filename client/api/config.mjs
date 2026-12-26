@@ -37,7 +37,7 @@ export function loadConfig({ local = process.env.TIMELINE_LOCAL_PROFILE === 'tru
     projectRoot: profile?.projectRoot || process.env.TIMELINE_PROJECT_ROOT || process.env.VITE_PROJECT_ROOT_PATH,
     frontendOrigin: origin(local || devRuntime ? 'https://localhost:8080' : appOrigin, 'App'),
     readOnly: process.env.TIMELINE_READ_ONLY === 'true' || process.env.VITE_READ_ONLY === 'true',
-    ca: local ? fs.readFileSync(path.join(WORKSPACE,'deployment/.local/certificates/localhost.pem')) : undefined,
+    ca: local ? fs.readFileSync(path.join(WORKSPACE,'deployment/.local/stock/certificates/localhost.pem')) : undefined,
     local,
     devRuntime,
     appCa,
@@ -53,7 +53,7 @@ export function loadConfig({ local = process.env.TIMELINE_LOCAL_PROFILE === 'tru
     if (url.protocol !== 'http:' || !['127.0.0.1','localhost'].includes(url.hostname) || url.username || url.password || url.pathname !== '/' || url.search || url.hash || !process.env.TIMELINE_LOCAL_BLOB_SITE_ID || !process.env.TIMELINE_LOCAL_BLOB_TOKEN) throw new DomainError('invalid_configuration','Local app storage requires the trusted loopback emulator.',503);
     config.blobOptions = { apiURL: url.origin, siteID: process.env.TIMELINE_LOCAL_BLOB_SITE_ID, token: process.env.TIMELINE_LOCAL_BLOB_TOKEN };
   }
-  const inventoryFile = local ? path.join(WORKSPACE,'deployment/.local/m1-inventory.json') : undefined;
+  const inventoryFile = local ? path.join(WORKSPACE,'deployment/.local/stock/m1-inventory.json') : undefined;
   const inventory = process.env.TIMELINE_INVENTORY_CREDENTIAL ? JSON.parse(process.env.TIMELINE_INVENTORY_CREDENTIAL) : inventoryFile && fs.existsSync(inventoryFile) ? JSON.parse(fs.readFileSync(inventoryFile,'utf8')) : null;
   if (inventory) {
     if (inventory.repositoryUrl !== config.repositoryUrl || inventory.authority !== config.authority || inventory.projectRoot !== config.projectRoot || inventory.state !== 'ready' || !Number.isSafeInteger(inventory.identityId) || inventory.identityId < 1 || !['ApiKey','Bearer'].includes(inventory.credential?.mode) || typeof inventory.credential.value !== 'string' || !inventory.credential.value) throw new DomainError('inventory_binding_mismatch','The explicit read-only inventory credential belongs to a different target or is unavailable.',503);

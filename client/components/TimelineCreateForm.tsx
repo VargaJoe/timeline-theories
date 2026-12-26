@@ -9,6 +9,7 @@ import { timelinesPath } from '../projectPaths';
 import { TIMELINE_CONTENT_TYPE } from '../contentTypes';
 import { assertOperations, captureOperationContext } from '../services/sensenet';
 import { usePermissions } from '../hooks/usePermissions';
+import { addTimeline, directEditor, UnconfirmedWrite } from '../services/snEditor';
 
 export const TimelineCreateForm: React.FC = () => {
   const [name, setName] = useState('');
@@ -19,7 +20,7 @@ export const TimelineCreateForm: React.FC = () => {
   const [timelineType, setTimelineType] = useState<'chronological' | 'publisher-series'>('chronological');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const [success, setSuccess] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const navigate = useNavigate();
 
   const operations = [{ target: timelinesPath, action: 'create' as const, contentType: TIMELINE_CONTENT_TYPE }];
@@ -27,9 +28,9 @@ export const TimelineCreateForm: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canCreate || loading || unconfirmed) return;
     const checkContext = captureOperationContext();
     setError('');
-    setSuccess(false);
     if (!name.trim()) {
       setError('Title is required');
       return;
@@ -40,22 +41,20 @@ export const TimelineCreateForm: React.FC = () => {
     }
     setLoading(true);
     try {
-      await assertOperations(operations);
+      if (!directEditor()) {
+        await assertOperations(operations);
+        checkContext();
+      }
+      const timeline = directEditor()
+        ? { name: (await addTimeline(name, displayName, description, sortOrder, timelineType)).Name }
+        : await createTimeline({
+            name: name.trim(), displayName: displayName.trim(), description: description.trim() || undefined,
+            sortOrder, timelineType,
+          }, creation.current);
       checkContext();
-      const timeline = await createTimeline({ 
-        name: name.trim(), 
-        displayName: displayName.trim(),
-        description: description.trim() || undefined, 
-        sortOrder,
-        timelineType
-      }, creation.current);
-      setSuccess(true);
-      setLoading(false);
-      setTimeout(() => {
-        try { checkContext(); } catch { return; }
-        navigate(`/timelines/${routeSegment(timeline.name)}`);
-      }, 1500);
+      navigate(`/timelines/${routeSegment(timeline.name)}`);
     } catch (err) {
+      if (err instanceof UnconfirmedWrite) setUnconfirmed(true);
       setLoading(false);
       setError(err instanceof Error ? err.message : 'Failed to create timeline');
     }
@@ -64,20 +63,6 @@ export const TimelineCreateForm: React.FC = () => {
   return (
     <div style={{ maxWidth: 400, margin: '0 auto' }}>
       <p style={{ color: '#6c757d' }}>Create the timeline first, then import from its page.</p>
-      {success ? (
-        <div style={{
-          background: '#d4edda',
-          borderRadius: 12,
-          border: '1px solid #c3e6cb',
-          padding: 32,
-          textAlign: 'center'
-        }}>
-          <h2 style={{ color: '#155724', marginBottom: 16 }}>Timeline Created!</h2>
-          <p style={{ color: '#155724', margin: 0 }}>
-            Redirecting you to your new timeline...
-          </p>
-        </div>
-      ) : (
         <form onSubmit={handleSubmit} style={{
           background: '#fff',
           borderRadius: 12,
@@ -181,7 +166,7 @@ export const TimelineCreateForm: React.FC = () => {
           </div>
           <button
             type="submit"
-            disabled={loading || !canCreate}
+            disabled={loading || unconfirmed || !canCreate}
             style={{
               background: loading || !canCreate ? '#6c757d' : '#2a4d8f',
               color: '#fff',
@@ -211,7 +196,6 @@ export const TimelineCreateForm: React.FC = () => {
             </div>
           )}
         </form>
-      )}
     </div>
   );
 };

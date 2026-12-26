@@ -4,3 +4,10 @@ export function singleChoice(value: string | string[] | undefined): string | und
   if (value.length > 1) throw new Error('Unexpected multiple values in a single Choice field');
   return value[0];
 }
+
+// SenseNet skips null DateTime PATCH values. Its DateTimeField imports empty
+// values as StorageSchema.DateTimeMinValue. Reserve that instant for empty dates.
+export const emptyEntryDate = '0001-01-01T00:00:00Z';
+export function readEntryDate(value: unknown): string | undefined {
+  return typeof value === 'string' && value && Date.parse(value) !== Date.parse(emptyEntryDate) ? value : undefined;
+}

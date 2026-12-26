@@ -1,29 +1,43 @@
 'use strict';
 const fs=require('node:fs');const path=require('node:path');const crypto=require('node:crypto');const assert=require('node:assert/strict');
-const local=require('./m0-local-api.cjs');const {authenticate}=require('./m0-oidc-smoke.cjs');const {permissions,READ_PERMISSIONS}=require('./m0-acl.cjs');
+const local=require('./m0-local-api.cjs');const {authenticate}=require('./m0-snauth-smoke.cjs');const {permissions,READ_PERMISSIONS}=require('./m0-acl.cjs');
 const TIMELINES='/Root/Content/timelines/Timelines';const LIBRARY='/Root/Content/timelines/MediaLibrary';
 const VISITOR='/Root/IMS/BuiltIn/Portal/Visitor';
+const NO_READ={...READ_PERMISSIONS,See:'deny',Open:'deny',OpenMinor:'deny',SeePermissions:'deny'};
 function references(value){return Array.isArray(value)?value:value?.Id?[value]:[];}
 function denied(response){return [401,403,404].includes(response.status)||(response.status===500&&response.value?.error?.code==='NotEnoughPermissions')||(response.status===400&&response.value?.error?.code==='RequestError'&&response.value?.error?.exceptiontype==='SenseNetSecurityException');}
 async function smoke(){
   fs.writeFileSync(path.join(local.ROOT,'reference-privacy-smoke.json'),JSON.stringify({ranAt:new Date().toISOString(),passed:false,status:'started'},null,2));
-  const accounts=local.readAccounts();const roles=[{name:'Visitor',identity:VISITOR},{name:'OIDC reader',identity:accounts.reader.path,account:{token:(await authenticate('reader')).token}},{name:'OIDC editor',identity:accounts.editor.path,account:{token:(await authenticate('editor')).token}}];
+  const accounts=local.readAccounts();const roles=[{name:'Visitor',identity:VISITOR},{name:'SNAuth reader',identity:accounts.reader.path,account:{token:(await authenticate('reader')).token}},{name:'SNAuth editor',identity:accounts.editor.path,account:{token:(await authenticate('editor')).token}}];
   const name='m0-reference-'+crypto.randomUUID();const checks=[];const own=[];let report;
-  const sourceIds=new Set(Object.values(JSON.parse(fs.readFileSync(path.join(local.ROOT,'restore-journal.json'),'utf8')).idMap));
+  const sourceIds=local.protectedIds();
   async function sourceCount(){const response=await local.request(local.REPOSITORY+'/OData.svc/Root/Content?'+new URLSearchParams({query:'+InTree:/Root/Content/timelines .AUTOFILTERS:OFF .LIFESPAN:OFF',$top:'1',$select:'Id',$inlinecount:'allpages',metadata:'no'}),{account:accounts.admin});assert.equal(response.status,200);const raw=response.value.d.__count;assert.ok(typeof raw==='number'||(typeof raw==='string'&&/^\d+$/.test(raw)));const count=Number(raw);assert.ok(Number.isInteger(count)&&count>=0);return count;}
   const initialCount=await sourceCount();
   const record=(name,detail={})=>checks.push({name,...detail,passed:true});
   async function expanded(entry,account,allFields=false){const query={$expand:'MediaItem',metadata:'no'};if(!allFields)query.$select='Id,DisplayName,MediaItem/Id,MediaItem/DisplayName,MediaItem/Description';return local.request(local.endpoint(entry)+'?'+new URLSearchParams(query),{account});}
   function assertRedacted(response,role,label){if(response.status===200){const references=response.value.d.MediaItem;assert.ok(references==null||(Array.isArray(references)&&references.length===0),`${role} protected media reference was expanded by ${label}.`);record(`${role} ${label} protected media is redacted`,{status:response.status,referenceCount:references?.length??0});}else{assert.ok(denied(response),`${role} protected reference ${label} HTTP ${response.status}`);record(`${role} ${label} protected media is denied`,{status:response.status});}}
-  function hasProtectedField(value){if(!value||typeof value!=='object')return false;return Object.entries(value).some(([key,item])=>['DisplayName','Description','CoverImageBin','ExternalLinks','ReleaseDate'].includes(key)||hasProtectedField(item));}
+  function hasProtectedField(value,media){
+    if(value===media.Id||value===String(media.Id))return true;
+    if(typeof value==='string'){
+      const uri=value.toLowerCase();
+      return uri.includes('/medialibrary')||uri.includes(`content(${media.Id})`)||uri.includes(`nodeid=${media.Id}`);
+    }
+    if(!value||typeof value!=='object')return false;
+    return Object.entries(value).some(([key,item])=>
+      ['Id','Name','Path','DisplayName','Description','CoverImageBin','ExternalLinks','ReleaseDate'].includes(key)
+      ||hasProtectedField(item,media));
+  }
   try{
-    for(const [type,parent,handler] of [['TimelineEntry','GenericContent','TimelineEntrySecurityHandler'],['MediaItem','GenericContent','MediaItemSecurityHandler'],['BookMediaItem','GenericContent/MediaItem','MediaItemSecurityHandler'],['Timeline','GenericContent/Folder','TimelineSecurityHandler']]){
+    for(const [type,parent,handler] of [['TimelineEntry','GenericContent','GenericContent'],['MediaItem','GenericContent','GenericContent'],['BookMediaItem','GenericContent/MediaItem','GenericContent'],['Timeline','GenericContent/Folder','Folder']]){
       const schema=await local.api('/Root/System/Schema/ContentTypes/'+parent+'/'+type,{account:accounts.admin,query:{$select:'Id'}});
       const response=await local.request(`${local.REPOSITORY}/binaryhandler.ashx?nodeid=${schema.Id}&propertyname=Binary`,{account:accounts.admin});assert.equal(response.status,200);
-      const xml=response.bytes.toString('utf8');assert.ok(xml.includes(`handler="Timeline.Theories.M0.Security.${handler}"`),'Persisted domain handler differs from the reviewed runtime.');
+      assert.ok(response.bytes.equals(fs.readFileSync(path.resolve(__dirname, '../deployment/contenttypes', type+'.xml'))), 'Persisted schema differs for '+type);
+      const xml=response.bytes.toString('utf8');
+      const definition=xml.match(/<ContentType\s+[^>]*>/)?.[0];
+      assert.ok(definition?.includes(`name="${type}"`) && definition.includes(`handler="SenseNet.ContentRepository.${handler}"`),`Expected the stock ${handler} handler on ${type}.`);
       if(type==='TimelineEntry')assert.match(xml,/<Field\s+name="MediaItem"\s+type="Reference"\s*>/);
       if(type==='MediaItem')assert.match(xml,/<Field\s+name="MediaType"\s+type="Choice"\s*>/);
-      record(`Persisted ${type} schema retains its stock fields and reviewed content handler`);
+      record(`Persisted ${type} schema uses the built-in ${handler} handler`);
     }
     const media=await local.api(LIBRARY,{method:'POST',account:accounts.admin,query:{metadata:'no'},body:{__ContentType:'MediaItem',Name:name,DisplayName:'M0 reference ACL fixture',Description:'Local UUID reference privacy fixture '+name,MediaType:['movie']}});own.push({id:media.Id,name:media.Name,path:media.Path});
     const cover=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ6kAAAAASUVORK5CYII=','base64');
@@ -37,6 +51,8 @@ async function smoke(){
     record('Two-pass restore path permits an omitted reference, then restores the explicit raw relation');
     for(const [type,target] of [['MediaItem',media.Id],['BookMediaItem',blockedTarget.Id],['Timeline',timeline.Id],['TimelineEntry',entry.Id]]){const response=await local.request(local.REPOSITORY+'/OData.svc/Root/Content?'+new URLSearchParams({query:`+Id:${target} .AUTOFILTERS:OFF .LIFESPAN:OFF`,$select:'Id,Type,Path'}),{account:accounts.admin});assert.equal(response.status,200);assert.equal(response.value.d.results.length,1);assert.equal(response.value.d.results[0].Id,target);assert.equal(response.value.d.results[0].Type,type);assert.ok(response.value.d.results[0].Path.startsWith('/Root/Content/timelines/'));record(`Actual first-create ${type} retains its searchable ID and canonical Path`);}
     await permissions(media.Id,roles.map(role=>({identity:role.identity,...READ_PERMISSIONS})));
+    await permissions(timeline.Id,roles.slice(0,2).map(role=>({identity:role.identity,...READ_PERMISSIONS})));
+    record('Admin grants Visitor and reader propagating read on the fixture Timeline');
     for(const role of roles){const response=await expanded(entry.Id,role.account);assert.equal(response.status,200,`${role.name} baseline expand HTTP ${response.status}`);assert.equal(references(response.value.d.MediaItem)[0]?.Id,media.Id);assert.equal(references(response.value.d.MediaItem)[0]?.Description,media.Description,'Readable reference description differs from the local fixture.');record(`${role.name} can expand a readable media reference`);}
     for(const role of roles){const response=await local.request(`${local.REPOSITORY}/binaryhandler.ashx?nodeid=${media.Id}&propertyname=CoverImageBin`,{account:role.account});assert.equal(response.status,200);assert.deepEqual(response.bytes,cover);record(`${role.name} reads the actual fixture binary before Open revocation`);}
     for(const role of roles){const response=await local.request(local.endpoint(blockedTarget.Id)+'?'+new URLSearchParams({$select:'Id,Type,DisplayName'}),{account:role.account});assert.equal(response.status,200);assert.equal(response.value.d.Type,'BookMediaItem');assert.equal(response.value.d.Id,blockedTarget.Id);record(`${role.name} reads the actual BookMediaItem type before Open revocation`);}
@@ -44,12 +60,12 @@ async function smoke(){
     assert.equal(references((await expanded(entry.Id,accounts.admin)).value.d.MediaItem)[0]?.Id,blockedTarget.Id);
     await local.api(entry.Id,{method:'PATCH',account:roles[2].account,body:{MediaItem:[media.Id]}});
     record('Editor explicit writes to readable replacement and original references succeed');
-    // Save implies Open in this SDK: explicitly use a read-only row before
-    // denying Open, so the test revokes effective read instead of a cosmetic bit.
-    await permissions(media.Id,roles.map(role=>({identity:role.identity,...READ_PERMISSIONS,Open:'deny',OpenMinor:'deny'})));
-    await permissions(blockedTarget.Id,roles.map(role=>({identity:role.identity,...READ_PERMISSIONS,Open:'deny',OpenMinor:'deny'})));
-    const rejectedCreate=await local.request(local.endpoint(timeline.Id),{method:'POST',account:roles[2].account,body:{__ContentType:'TimelineEntry',Name:'blocked-entry',MediaItem:[blockedTarget.Id]}});assert.ok(denied(rejectedCreate),`Editor incoming denied reference POST HTTP ${rejectedCreate.status}`);assert.equal((await local.request(local.endpoint(timeline.Path+'/blocked-entry'),{account:accounts.admin})).status,404,'Denied incoming reference POST persisted an invalid entry.');record('Denied incoming reference POST persists no invalid entry',{status:rejectedCreate.status});
+    // See can reveal metadata independently of Open. Deny both, including for
+    // the editor, while leaving the referencing entry readable.
+    for(const target of [media.Id,blockedTarget.Id])await permissions(target,roles.map(role=>({identity:role.identity,...NO_READ})));
     for(const role of roles){
+      const parent=await local.api(entry.Id,{account:role.account,query:{$select:'Id',metadata:'no'}});
+      assert.equal(parent.Id,entry.Id,`${role.name} must still see the referencing entry.`);
       if(role.account){const permission=await local.request(local.endpoint(media.Id)+'/HasPermission?'+new URLSearchParams({permissions:'Open'}),{account:role.account});if(permission.status===200)assert.equal(permission.value.d,false);else assert.ok(denied(permission),`${role.name} native permission endpoint deny HTTP ${permission.status}`);record(`${role.name} target Open is false or native read gate denies the permission endpoint`,{status:permission.status,code:permission.value?.error?.code});}
       const direct=await local.request(local.endpoint(media.Id)+'?$select=Id,DisplayName,Description',{account:role.account});assert.ok(denied(direct),`${role.name} direct protected read HTTP ${direct.status}`);record(`${role.name} direct media read is denied`,{status:direct.status});
       const binary=await local.request(`${local.REPOSITORY}/binaryhandler.ashx?nodeid=${media.Id}&propertyname=CoverImageBin`,{account:role.account});assert.ok(denied(binary),`${role.name} protected media binary HTTP ${binary.status}`);record(`${role.name} actual protected media binary is denied`,{status:binary.status});
@@ -57,17 +73,26 @@ async function smoke(){
       for(const target of [media.Id,blockedTarget.Id]){const idOnly=await local.request(local.endpoint(target)+'?$select=Id',{account:role.account});assert.ok(denied(idOnly),`${role.name} denied media Id-only probe HTTP ${idOnly.status}`);const all=await local.request(local.endpoint(target),{account:role.account});assert.ok(denied(all),`${role.name} denied media all-field read HTTP ${all.status}`);record(`${role.name} ${target===media.Id?'MediaItem':'BookMediaItem'} Id-only and all-field reads are denied`,{idStatus:idOnly.status,allStatus:all.status});}
       assertRedacted(await expanded(entry.Id,role.account),role.name,'selected expansion');
       assertRedacted(await expanded(entry.Id,role.account,true),role.name,'all-field expansion including binary metadata');
-      const selected=await local.request(local.endpoint(entry.Id)+'?'+new URLSearchParams({$select:'MediaItem',metadata:'no'}),{account:role.account});if(selected.status===200){assert.equal(hasProtectedField(selected.value.d.MediaItem),false,`${role.name} non-expanded reference contains protected fields.`);}else assert.ok(denied(selected));record(`${role.name} selected reference without expansion discloses no protected fields`,{status:selected.status});
-      const navigated=await local.request(local.endpoint(entry.Id)+'/MediaItem?'+new URLSearchParams({$select:'Id,DisplayName,Description,CoverImageBin',metadata:'no'}),{account:role.account});if(navigated.status===200){assert.equal(hasProtectedField(navigated.value),false,`${role.name} reference navigation discloses protected fields.`);}else assert.ok(denied(navigated));record(`${role.name} direct reference navigation discloses no protected fields`,{status:navigated.status});
-      const write=await local.request(local.endpoint(entry.Id),{method:'PATCH',account:role.account,body:{MediaItem:[blockedTarget.Id]}});assert.ok(denied(write),`${role.name} reference write to an unreadable target HTTP ${write.status}`);record(`${role.name} reference write to an unreadable replacement is denied`,{status:write.status});
+      const selected=await local.request(local.endpoint(entry.Id)+'?'+new URLSearchParams({$select:'MediaItem',metadata:'no'}),{account:role.account});
+      if(selected.status===200)assert.equal(hasProtectedField(selected.value.d.MediaItem,media),false,`${role.name} non-expanded reference contains protected fields.`);
+      else assert.ok(denied(selected));
+      record(`${role.name} selected reference without expansion discloses no protected fields`,{status:selected.status});
+      const navigated=await local.request(local.endpoint(entry.Id)+'/MediaItem?'+new URLSearchParams({$select:'Id,DisplayName,Description,CoverImageBin',metadata:'no'}),{account:role.account});
+      if(navigated.status===200)assert.equal(hasProtectedField(navigated.value,media),false,`${role.name} reference navigation discloses protected fields.`);
+      else assert.ok(denied(navigated));
+      record(`${role.name} direct reference navigation discloses no protected fields`,{status:navigated.status});
+      // Check the entry's own write ACL. A stock optional Reference field is
+      // not a guarantee of application-level validation for a writer.
+      if(role.name!=='SNAuth editor'){
+        const write=await local.request(local.endpoint(entry.Id),{method:'PATCH',account:role.account,body:{MediaItem:[blockedTarget.Id]}});
+        assert.ok(denied(write),`${role.name} entry write HTTP ${write.status}`);
+        record(`${role.name} cannot replace the entry reference`,{status:write.status});
+      }
     }
     const raw=await expanded(entry.Id,accounts.admin);assert.equal(raw.status,200);assert.equal(references(raw.value.d.MediaItem)[0]?.Id,media.Id);record('Denied reference writes preserve the original raw relation');
-    for(const value of [null,[]]){const response=await local.request(local.endpoint(entry.Id),{method:'PATCH',account:roles[2].account,body:{MediaItem:value}});assert.ok(denied(response),`Editor explicit empty reference write HTTP ${response.status}`);assert.equal(references((await expanded(entry.Id,accounts.admin)).value.d.MediaItem)[0]?.Id,media.Id);record(`Editor explicit ${value===null?'null':'empty'} reference write is denied without clearing the relation`,{status:response.status});}
-    // A scalar entry update must not erase a temporarily unreadable stored
-    // reference. The actual raw relation is checked again after restoring read.
-    await local.api(entry.Id,{method:'PATCH',account:roles[2].account,body:{Notes:'Unrelated scalar update while referenced media Open is denied'}});record('Editor unrelated entry update succeeds without media read');
-    const query=new URLSearchParams({query:`+Id:${entry.Id} +MediaItem:${media.Id} .AUTOFILTERS:OFF .LIFESPAN:OFF`,$select:'Id',metadata:'no'});let indexed=false;const deadline=Date.now()+10000;while(Date.now()<deadline){const response=await local.request(local.REPOSITORY+'/OData.svc/Root/Content?'+query,{account:accounts.admin});assert.equal(response.status,200);if(response.value.d.results.some(item=>item.Id===entry.Id)){indexed=true;break;}await new Promise(resolve=>setTimeout(resolve,100));}assert.equal(indexed,true,'Unreadable-reference scalar save erased the indexed relation.');record('Unrelated scalar update retains the searchable raw reference ID');
     await permissions(media.Id,roles.map(role=>({identity:role.identity,...READ_PERMISSIONS})));
+    await local.api(entry.Id,{method:'PATCH',account:roles[2].account,body:{Notes:'Unrelated scalar update with a readable reference'}});
+    const query=new URLSearchParams({query:`+Id:${entry.Id} +MediaItem:${media.Id} .AUTOFILTERS:OFF .LIFESPAN:OFF`,$select:'Id',metadata:'no'});let indexed=false;const deadline=Date.now()+10000;while(Date.now()<deadline){const response=await local.request(local.REPOSITORY+'/OData.svc/Root/Content?'+query,{account:accounts.admin});assert.equal(response.status,200);if(response.value.d.results.some(item=>item.Id===entry.Id)){indexed=true;break;}await new Promise(resolve=>setTimeout(resolve,100));}assert.equal(indexed,true,'Readable reference is missing from the index.');record('Scalar update with readable media retains the searchable reference ID');
     for(const role of roles){const response=await expanded(entry.Id,role.account);assert.equal(response.status,200);assert.equal(references(response.value.d.MediaItem)[0]?.Id,media.Id);assert.equal(references(response.value.d.MediaItem)[0]?.Description,media.Description,'Readable reference description differs after restoring local read.');record(`${role.name} reference and protected fields return after actual read grant`);}
     for(const permanent of [false,true])for(const type of ['MediaItem','BookMediaItem','Timeline','TimelineEntry']){
       const fixtureName=name+'-delete-'+(permanent?'permanent':'normal')+'-'+type.toLowerCase();
@@ -82,10 +107,10 @@ async function smoke(){
       record(`Editor actual first-create and ${permanent?'permanent':'normal'} Delete succeed for ${type}`,{status:response.status,afterStatus:after.status});
     }
     for(const [type,target] of [['TimelineEntry',entry.Id],['Timeline',timeline.Id]]){
-      await permissions(target,roles.map(role=>({identity:role.identity,...READ_PERMISSIONS,Open:'deny',OpenMinor:'deny'})));
+      await permissions(target,roles.map(role=>({identity:role.identity,...NO_READ})));
       for(const role of roles){for(const select of ['Id','Id,DisplayName,Description',undefined]){const response=await local.request(local.endpoint(target)+(select?'?'+new URLSearchParams({$select:select}):''),{account:role.account});assert.ok(denied(response),`${role.name} ${type} direct read HTTP ${response.status}`);}record(`${role.name} ${type} Id-only, selected and all-field reads are denied`);}
     }
-    report={version:1,ranAt:new Date().toISOString(),repository:local.REPOSITORY,authentication:'Actual Visitor and authorization-code PKCE reader/editor, each verified GetCurrentUser.',checks};return report;
+    report={version:2,ranAt:new Date().toISOString(),repository:local.REPOSITORY,authentication:'Actual Visitor and SNAuth reader/editor, each verified GetCurrentUser.',scope:'Explicit See/Open/OpenMinor denial. No assumption of server-side reference validation for writers or indexing of unreadable targets.',checks};return report;
   }catch(error){fs.writeFileSync(path.join(local.ROOT,'reference-privacy-smoke.json'),JSON.stringify({ranAt:new Date().toISOString(),checks,passed:false,error:error.message},null,2));console.error(JSON.stringify({completedChecks:checks.map(check=>check.name),failure:error.message}));throw error;}
   finally{
     const cleanup=[];

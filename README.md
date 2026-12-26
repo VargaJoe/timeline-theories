@@ -45,14 +45,15 @@ Run the complete local app in Docker Compose so it can be restarted from Docker 
 
 ```powershell
 if (-not (Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
+pwsh -File deployment/scripts/m0-bootstrap.ps1 -Sample
 docker compose -f compose.local.yaml up -d --build
 # Later:
 docker compose -f compose.local.yaml restart app
 ```
 
-Open https://localhost:8080; the API is https://localhost:8080/api/v1. The `timeline-local` / `app` container runs the UI, Functions and persistent local app journal together. It restarts with Docker unless you explicitly stop it. The existing `timeline-m0` repository/auth/database containers and their volumes remain separate and unchanged. Existing local setup is reused; a fresh checkout's one-time setup, `.env` target selection, logs, rebuilds and data boundaries are in [Local Docker app](docs/local-docker.md). The host Node launcher remains the implementation used inside the container; normal local starts should use Compose.
+Open [the sample list](https://localhost:8080/timelines?filter=w). The `timeline-stock` stack runs SQL, stock sense/NET and SNAuth. The `timeline-stock-app` stack runs the UI, Functions and persistent local journal. The sample contains a synthetic Western Brothers timeline. For subsequent starts use `pwsh -File deployment/scripts/m0-runtime.ps1 start` and start the app with Compose. Existing local volumes stay separate.
 
-See [local runtime, full snapshot and restore](docs/m0-local-data.md), [profiles, permissions and manual tests](docs/m0-client-safety.md), and the [M0 verification handoff](docs/m0-verification-2026-10-13.md) for setup and validation. The application does not provision content on startup.
+See [Local Docker app](docs/local-docker.md) for prerequisites, test accounts and verification. For a full [snapshot and restore](docs/m0-local-data.md), start with an empty stock repository and omit `-Sample`. The app does not provision content at startup. See [SNAuth editor](docs/local-editor-prototype.md) for the single-editor write path and the coordinated mode setting.
 
 ---
 

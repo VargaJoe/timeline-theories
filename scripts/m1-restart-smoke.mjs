@@ -41,12 +41,12 @@ function loadState() {
 /** Verify the exact owned Compose app or managed CLI tree; never stop a runtime here. */
 function processIdentity(pid) {
   if (typeof pid === 'string') {
-    assert.equal(pid, 'timeline-local-app-1', 'Supply only the owned local Compose app container.');
+    assert.equal(pid, 'timeline-stock-app-app-1', 'Supply only the owned local Compose app container.');
     const template = '{"containerId":"{{.Id}}","startedAt":"{{.State.StartedAt}}","status":"{{.State.Status}}","project":"{{index .Config.Labels "com.docker.compose.project"}}","service":"{{index .Config.Labels "com.docker.compose.service"}}","image":"{{.Config.Image}}","imageId":"{{.Image}}","ports":{{json .NetworkSettings.Ports}}}';
     const value = JSON.parse(execFileSync('docker', ['inspect', '--type', 'container', '--format', template, pid], { encoding: 'utf8', windowsHide: true }).trim());
     assert.match(value.containerId, /^[0-9a-f]{64}$/); assert.ok(Number.isFinite(Date.parse(value.startedAt)));
-    assert.equal(value.status, 'running'); assert.equal(value.project, 'timeline-local'); assert.equal(value.service, 'app');
-    assert.equal(value.image, 'timeline-theories-app:local');
+    assert.equal(value.status, 'running'); assert.equal(value.project, 'timeline-stock-app'); assert.equal(value.service, 'app');
+    assert.equal(value.image, 'timeline-theories-app:stock');
     assert.ok(value.ports?.['8080/tcp']?.some(binding => binding.HostIp === '127.0.0.1' && binding.HostPort === '8080'), 'Owned app does not publish localhost:8080.');
     return { kind: 'compose-container', container: pid, containerId: value.containerId, startedAt: value.startedAt, project: value.project, service: value.service, image: value.image, imageId: value.imageId, ownsAppListener: true };
   }
@@ -227,7 +227,7 @@ async function main() {
   const args=process.argv.slice(2),phase=args[0];
   if(phase==='--cleanup'&&args.length===1){const rows=await cleanup();console.log(JSON.stringify({phase:'cleaned',cleaned:rows.length,sourceCount:await sourceCount()}));return;}
   const container = args[1] === '--app-container';
-  if(!['--prepare','--resume'].includes(phase)||args.length!==3||!(container ? args[2] === 'timeline-local-app-1' : ['--app-pid','--gateway-pid'].includes(args[1])&&/^\d+$/.test(args[2])))throw new Error('Use --prepare or --resume with --app-pid <managed Netlify CLI Node PID> or --app-container timeline-local-app-1, or --cleanup.');
+  if(!['--prepare','--resume'].includes(phase)||args.length!==3||!(container ? args[2] === 'timeline-stock-app-app-1' : ['--app-pid','--gateway-pid'].includes(args[1])&&/^\d+$/.test(args[2])))throw new Error('Use --prepare or --resume with --app-pid <managed Netlify CLI Node PID> or --app-container timeline-stock-app-app-1, or --cleanup.');
   const runtime = container ? args[2] : Number(args[2]);
   if(phase==='--prepare')await prepare(runtime);else await resume(runtime);
 }

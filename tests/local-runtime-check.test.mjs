@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { checkLocalRuntime } from '../scripts/local-runtime-check.mjs';
 
 const capabilities = { version: '1', basePath: '/api/v1', operations: [], repository: 'https://localhost:41016', authority: 'https://localhost:41017', project: '/Root/Content/timelines' };
-const success = async url => ({ status: 200, value: url.includes('/capabilities') ? capabilities : url.includes('openid-configuration') ? { issuer: 'https://localhost:41017' } : { d: { Id: 1162 } } });
+const success = async url => url.endsWith('/api/auth/validate-token')
+  ? { status: 401, value: { errorResponse: { StatusCode: 401, ErrorMessage: 'UNAUTHORIZED' } } }
+  : { status: 200, value: url.includes('/capabilities') ? capabilities : { d: { Id: 1162 } } };
 
-test('one-shot M0 diagnosis checks actual content as well as app and discovery, with no credentials', async () => {
+test('one-shot M0 diagnosis checks actual content as well as app and SNAuth, with no credentials', async () => {
   const calls = [];
   const result = await checkLocalRuntime({}, async url => { calls.push(url); return success(url); });
   assert(result.every(row => row.ok)); assert.equal(calls.length, 3);

@@ -98,16 +98,20 @@ async function smoke() {
     ? Object.fromEntries(Object.entries(value).filter(([key]) => !/^(?:bytesBase64|authorization|cookie|access_token|refresh_token|id_token|credential)$/i.test(key)).map(([key, item]) => [key, safeMetadata(item)])) : value;
   const checked = async (name, action) => {
     const accepted = previousReport?.checks.find(check => check.name === name && check.passed);
-    if (accepted && !name.startsWith('Real editor OIDC') && !name.startsWith('Reuse preserved')) {
+    if (accepted && !name.startsWith('Real editor SNAuth') && !name.startsWith('Reuse preserved')) {
       report.checks.push({ ...accepted, carriedFrom: previousPath }); console.log(JSON.stringify({ check: name, carriedFromVerifiedProof: true })); return accepted.detail;
     }
     // Each case has one actual authenticated session. Pause between cases,
     // before writes, rather than crossing a silent-renew identity boundary.
-    if (editor && !name.startsWith('Real editor OIDC')) {
-      const expiresAt = await editor.page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('oidc.user:')).map(key => { try { return JSON.parse(localStorage.getItem(key)).expires_at; } catch { return undefined; } }).find(value => typeof value === 'number'));
+    if (editor && !name.startsWith('Real editor SNAuth')) {
+      const expiresAt = await editor.page.evaluate(() => {
+        const payload = localStorage.getItem('sn-auth-access-token')?.split('.')[1];
+        if (!payload) throw new Error('Missing local SNAuth session.');
+        return JSON.parse(atob(payload.replaceAll('-', '+').replaceAll('_', '/'))).exp;
+      });
       if (expiresAt && expiresAt * 1000 - Date.now() < 180000) {
         report.sessionRefreshRequired = true; report.sessionExpiry = new Date(expiresAt * 1000).toISOString();
-        throw Error('The real OIDC session is near expiry. Resume the preserved proof in a fresh authenticated browser session before starting this case.');
+        throw Error('The real SNAuth session is near expiry. Resume the preserved proof in a fresh authenticated browser session before starting this case.');
       }
     }
     console.log(JSON.stringify({ check: name, state: 'running' }));
@@ -254,9 +258,9 @@ async function smoke() {
   }
   async function login(page) {
     await goto(page, '/timelines');
-    await page.getByRole('button', { name: /Login with/ }).click();
+    await page.getByRole('button', { name: /Login with SNAuth/ }).click();
     await page.waitForURL(url => url.origin === local.AUTHORITY);
-    await page.locator('input[name="Username"],input[type="email"]').first().fill(accounts.editor.loginUsername || accounts.editor.username);
+    await page.locator('#LoginName').first().fill(accounts.editor.loginUsername || accounts.editor.username);
     await page.locator('input[type="password"]').fill(accounts.editor.password);
     await page.getByRole('button', { name: /^Login$|^Log in$|^Sign in$/i }).click();
     await page.waitForURL(url => url.origin === FRONTEND);
@@ -352,7 +356,7 @@ async function smoke() {
   try {
     browser = await playwright.chromium.launch({ headless: true, executablePath: chromium });
     editor = await session();
-    await checked('Real editor OIDC login and standard local image capability', async () => {
+    await checked('Real editor SNAuth login and standard local image capability', async () => {
       await login(editor.page);
       const capability = await nativeRead(editor.page, '/images/capabilities');
       assert.equal(capability.available, true, 'The existing app API must support stock SystemFolder/Folder/File images before running this proof.');
@@ -626,7 +630,7 @@ async function smoke() {
     const preserveUncertain = !report.passed && sessions.some(session => session.uncertainWrite || session.pendingWrites.size);
     if (report.sessionRefreshRequired || preserveUncertain || previousReport && !report.passed) {
       report.cleanupDeferred = true; report.preservedForRecovery = true;
-      report.recoveryReason = report.sessionRefreshRequired ? 'Paused between cases before another write to obtain a fresh real OIDC session. Resume verified owned fixtures and proof; no authentication lifetime or application behavior was changed.' : preserveUncertain ? 'An exact application write has an uncertain outcome. Preserve its UUID fixtures until its saved journal request has been durably reconciled; do not replay it with a new key.' : 'Focused continuation stopped. Preserve the verified owned fixtures and prior proof for the next reviewed continuation.';
+      report.recoveryReason = report.sessionRefreshRequired ? 'Paused between cases before another write to obtain a fresh real SNAuth session. Resume verified owned fixtures and proof; no authentication lifetime or application behavior was changed.' : preserveUncertain ? 'An exact application write has an uncertain outcome. Preserve its UUID fixtures until its saved journal request has been durably reconciled; do not replay it with a new key.' : 'Focused continuation stopped. Preserve the verified owned fixtures and prior proof for the next reviewed continuation.';
     } else if (!keepDemo) {
       try {
         for (const owner of owners) {

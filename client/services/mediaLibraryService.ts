@@ -50,6 +50,7 @@ import type { ImageDescriptor } from '../utils/imageVariants';
 
 export interface MediaItem {
   Id: number;
+  Path?: string;
   image?: ImageDescriptor;
   revision?: string;
   ParentId?: number; 
@@ -90,6 +91,7 @@ export interface MediaItem {
 
 interface SenseNetContent {
   Id: number;
+  Path?: string;
   image?: ImageDescriptor;
   revision?: string;
   Name: string;
@@ -445,7 +447,7 @@ export class MediaLibraryService {
         path: mediaLibraryPath,
         oDataOptions: {
           query, skip, top, metadata: 'no', orderby: ['DisplayName', 'Id'],
-          select: ['Id', 'Name', 'DisplayName', 'MediaType', 'ReleaseDate', 'CoverImageUrl'],
+          select: ['Id', 'Path', 'Name', 'DisplayName', 'MediaType', 'ReleaseDate', 'CoverImageUrl'],
         },
       });
       return response.d.results.map(item => this.mapMemoToMediaItem(item));
@@ -461,6 +463,7 @@ export class MediaLibraryService {
   private static mapMemoToMediaItem(memo: SenseNetContent): MediaItem {
     return {
       Id: memo.Id,
+      Path: memo.Path,
       revision: memo.revision,
       image: memo.image,
       Name: memo.Name,
