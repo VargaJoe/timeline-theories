@@ -17,6 +17,7 @@ import { PermissionContent } from '../components/PermissionContent';
 import { PermissionUnavailable } from '../components/PermissionUnavailable';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { TimelineEntryService } from '../services/timelineEntryService';
+import { directEditor, saveTimeline, UnconfirmedWrite } from '../services/snEditor';
 import { singleChoice } from '../services/contentValues';
 import { siteConfig } from '../configuration';
 import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata } from './TimelineDetail';
@@ -157,6 +158,9 @@ export default function TimelineEditorPage() {
   const [editDescription, setEditDescription] = useState('');
   const [editSortOrder, setEditSortOrder] = useState<'chronological' | 'release'>('chronological');
   const [editLoading, setEditLoading] = useState(false);
+  const [deletingEntry, setDeletingEntry] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const [showImageTools, setShowImageTools] = useState(false);
   const [editError, setEditError] = useState('');
   const [showEntryEditModal, setShowEntryEditModal] = useState(false);
   const [editingEntry, setEditingEntry] = useState<TimelineEntry | null>(null);
@@ -347,7 +351,17 @@ export default function TimelineEditorPage() {
         {canRead && (
           <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
             <PermissionContent operations={[{ target: timeline.id, action: 'update' }]} fallback={null}><button
-              onClick={() => setEditMode(m => !m)}
+              disabled={editLoading}
+              onClick={() => {
+                if (!editMode) {
+                  setEditTitle(timeline.displayName);
+                  setEditDescription(timeline.description || '');
+                  setEditSortOrder(timeline.sort_order === 'release' ? 'release' : 'chronological');
+                  setShowImageTools(false);
+                  if (!unconfirmed) setEditError('');
+                }
+                setEditMode(m => !m);
+              }}
               title={editMode ? 'Cancel Edit' : 'Edit Timeline'}
               style={{
                 background: '#007bff',
@@ -626,10 +640,19 @@ export default function TimelineEditorPage() {
           <form
             onSubmit={async e => {
               e.preventDefault();
+              if (editLoading || unconfirmed) return;
               const checkContext = captureOperationContext();
               setEditError('');
               setEditLoading(true);
               try {
+                if (directEditor()) {
+                  const saved = await saveTimeline(timeline, editTitle, editDescription, editSortOrder);
+                  checkContext();
+                  setTimeline(current => current?.id === saved.id ? { ...current, displayName: saved.displayName,
+                    description: saved.description, sort_order: saved.sort_order, revision: saved.revision } : current);
+                  setEditMode(false);
+                  return;
+                }
                 if (!timeline.revision) throw new Error('Reload this timeline before editing; its content revision is unavailable.');
                 await assertOperations([{ target: timeline.id, action: 'update' }]);
                 checkContext();
@@ -641,6 +664,7 @@ export default function TimelineEditorPage() {
                 setTimeline(t => t ? { ...t, revision: updated.d.revision, displayName: editTitle, description: editDescription, sort_order: editSortOrder } : t);
                 setEditMode(false);
               } catch (error) {
+                if (error instanceof UnconfirmedWrite) setUnconfirmed(true);
                 setEditError(error instanceof Error ? error.message : 'Failed to update timeline.');
               } finally {
                 setEditLoading(false);
@@ -653,6 +677,7 @@ export default function TimelineEditorPage() {
               <input
                 type="text"
                 value={editTitle}
+                disabled={editLoading}
                 onChange={e => setEditTitle(e.target.value)}
                 required
                 style={{
@@ -668,7 +693,8 @@ export default function TimelineEditorPage() {
               <label style={{ fontWeight: 500, color: '#333', display: 'block', marginBottom: 4 }}>Description (HTML supported)</label>
               <ReactQuill
                 value={editDescription}
-                onChange={setEditDescription}
+                readOnly={editLoading}
+                onChange={(value, _, source) => { if (source === 'user') setEditDescription(value); }}
                 theme="snow"
                 style={{
                   width: '100%',
@@ -686,6 +712,7 @@ export default function TimelineEditorPage() {
               <label style={{ fontWeight: 500, color: '#333', display: 'block', marginBottom: 4 }}>Sort Order</label>
               <select
                 value={editSortOrder}
+                disabled={editLoading}
                 onChange={e => setEditSortOrder(e.target.value as 'chronological' | 'release')}
                 style={{
                   width: '100%',
@@ -700,7 +727,7 @@ export default function TimelineEditorPage() {
               </select>
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
-              <button type="submit" disabled={editLoading} style={{
+              <button type="submit" disabled={editLoading || unconfirmed} style={{
                 background: '#007bff',
                 color: '#fff',
                 border: 'none',
@@ -711,7 +738,7 @@ export default function TimelineEditorPage() {
               }}>
                 {editLoading ? 'Saving...' : 'Save'}
               </button>
-              <button type="button" onClick={() => setEditMode(false)} style={{
+              <button type="button" disabled={editLoading} onClick={() => setEditMode(false)} style={{
                 background: '#6c757d',
                 color: '#fff',
                 border: 'none',
@@ -730,7 +757,8 @@ export default function TimelineEditorPage() {
           </form>
         </PermissionContent>)}
 
-        {editMode && <PermissionContent operations={[{ target: timeline.id, action: 'update' }]} fallback={null}>
+        {editMode && directEditor() && !showImageTools && <button type="button" onClick={() => setShowImageTools(true)}>Edit images</button>}
+        {editMode && (!directEditor() || showImageTools) && <PermissionContent operations={[{ target: timeline.id, action: 'update' }]} fallback={null}>
           <Suspense fallback={<p role="status">Loading image tools…</p>}><ImagePresentationEditor ownerId={Number(timeline.id)} kind="timeline-composite" candidates={entries.flatMap(entry => entry.mediaItem && ['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'].includes(entry.mediaItem.CoverImageBin?.__mediaresource?.content_type || '') ? [{ id: entry.mediaItem.Id, title: entry.mediaItem.DisplayName || entry.displayName, url: `/api/v1/content/${entry.mediaItem.Id}/cover`, image: entry.mediaItem.image }] : [])} onSaved={owner => {
             setTimeline(previous => previous ? { ...previous, revision: owner.revision, image: owner.image as Timeline['image'] } : previous);
           }} /></Suspense>
@@ -1003,6 +1031,7 @@ export default function TimelineEditorPage() {
                   <PermissionContent operations={[{ target: entry.id, action: 'delete' }]} fallback={null}>
                     <button
                       title="Delete Entry"
+                      disabled={deletingEntry}
                       style={{
                         position: 'absolute',
                         top: 12,
@@ -1018,15 +1047,13 @@ export default function TimelineEditorPage() {
                       }}
                       onClick={async (e) => {
                         e.stopPropagation();
-                        const checkContext = captureOperationContext();
-                        if (window.confirm('Delete this timeline entry? This cannot be undone.')) {
-                          try {
-                            await assertOperations([{ target: entry.id, action: 'delete' }]);
-                            await import('../services/timelineEntryService').then(({ TimelineEntryService }) => { checkContext(); return TimelineEntryService.deleteTimelineEntry(entry.id); });
-                            window.location.reload();
-                          } catch {
-                            alert('Failed to delete entry.');
-                          }
+                        if (deletingEntry || !window.confirm('Delete this timeline entry?')) return;
+                        setDeletingEntry(true);
+                        try {
+                          await TimelineEntryService.deleteTimelineEntry(entry);
+                          window.location.reload();
+                        } catch {
+                          alert('Could not confirm deletion. Reload the timeline before trying again.');
                         }
                       }}
                     >
@@ -1078,9 +1105,18 @@ export default function TimelineEditorPage() {
       {/* Timeline Entry Edit Modal */}
       {showEntryEditModal && editingEntry && <PermissionContent operations={entryReadOperations(editingEntry)} fallback={null}><TimelineEntryEditModal
         entry={editingEntry}
+        timelineName={timeline.name}
         isOpen={showEntryEditModal}
         onClose={() => setShowEntryEditModal(false)}
-        onSave={async () => {
+        onSave={async updated => {
+          if (updated) {
+            setEntries(current => {
+              const next = current.map(item => item.id === updated.id ? updated : item);
+              return timeline.timelineType === 'publisher-series' ? next :
+                next.sort((a, b) => a.position - b.position || Number(a.id) - Number(b.id));
+            });
+            return;
+          }
           const checkContext = captureOperationContext();
           setEntriesLoading(true);
           try {

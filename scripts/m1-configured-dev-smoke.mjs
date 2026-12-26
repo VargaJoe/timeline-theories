@@ -15,7 +15,7 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const app='https://localhost:8080';
 let phase='discovery';
 export async function smoke() {
-  const caFile=path.join(root,'deployment/.local/certificates/localhost.pem');
+  const caFile=path.join(root,'deployment/.local/stock/certificates/localhost.pem');
   const clientRoot=path.join(root,'client'),profile=readProfile('production-readonly',clientRoot,loadEnv('production-readonly',clientRoot,'VITE_'));
   const {repositoryUrl:repository,authority,projectRoot:project}=profile;
   const client=createClient({baseUrl:app+'/api/v1',repository,authority,project,caFile});

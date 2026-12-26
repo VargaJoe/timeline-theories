@@ -1,7 +1,7 @@
 param([switch]$Capture)
 $ErrorActionPreference='Stop'
 $repositoryRoot=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-$baselinePath=Join-Path $repositoryRoot 'deployment/.local/preservation-baseline.json'
+$baselinePath=Join-Path $repositoryRoot 'deployment/.local/stock/preservation-baseline.json'
 if($Capture) {
   if(Test-Path -LiteralPath $baselinePath) { throw 'Preservation baseline already exists; refusing to replace it.' }
   New-Item -ItemType Directory -Force -Path (Split-Path $baselinePath -Parent) | Out-Null

@@ -12,7 +12,7 @@ const { permissions, READ_PERMISSIONS, WRITE_PERMISSIONS } = require('./m0-acl.c
 const { png, sha256 } = require('./helpers/image-variant-fixture.cjs');
 const playwright = require(process.env.M0_PLAYWRIGHT_MODULE_PATH || path.join(os.homedir(), '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright'));
 const executablePath = process.env.M0_CHROMIUM_EXECUTABLE_PATH || path.join(process.env.LOCALAPPDATA, 'ms-playwright/chromium-1234/chrome-win64/chrome.exe');
-const FRONTEND = 'https://localhost:8080', ROOT = '/Root/Content/timelines', CONTAINER = 'timeline-local-app-1';
+const FRONTEND = 'https://localhost:8080', ROOT = '/Root/Content/timelines', CONTAINER = 'timeline-stock-app-app-1';
 const transientReads = process.argv.includes('--transient-image-reads');
 const foreignDraftIsolation = process.argv.includes('--foreign-draft-isolation');
 const transientJobReads = process.argv.includes('--transient-job-reads');
@@ -25,8 +25,8 @@ const directory = path.join(local.ROOT, 'pending-image-recovery', uuid);
 fs.mkdirSync(directory, { recursive: true });
 const report = { version: 2, startedAt: new Date().toISOString(), passed: false, prefix, accountBoundRecovery, foreignDraftIsolation, heldConflictingWriter, transientJobReads, injectedJobReads: [], jobOutcomes: [],
   limitations: heldConflictingWriter
-    ? 'A synthetic stopped old-session invocation with its scoped writer deliberately retained, not a real interrupted cloud write. Synchronous seed-process exit proves the fixture invocation stopped; no timer is used. Real Docker gateway, OIDC, current SenseNet ACL, recovery and publication.'
-    : 'A synthetic stopped old-session journal fixture with its writer released, not a real interrupted cloud write. Real Docker gateway, OIDC, current SenseNet ACL, recovery and publication.', checks: [] };
+    ? 'A synthetic stopped old-session invocation with its scoped writer deliberately retained, not a real interrupted cloud write. Synchronous seed-process exit proves the fixture invocation stopped; no timer is used. Real Docker gateway, SNAuth, current SenseNet ACL, recovery and publication.'
+    : 'A synthetic stopped old-session journal fixture with its writer released, not a real interrupted cloud write. Real Docker gateway, SNAuth, current SenseNet ACL, recovery and publication.', checks: [] };
 const fixtures = [], accounts = local.readAccounts();
 let browser, page, seeded = false, recovered = false;
 let storeDirectory;
@@ -101,9 +101,9 @@ async function signIn(account, observeRequest) {
     if (value?.status >= 400) { try { errorCode = JSON.parse(Buffer.from(value.bodyBase64, 'base64').toString('utf8')).error?.code; } catch { /* The protocol assertions below reject an invalid outcome. */ } }
     if (value) report.jobOutcomes.push({ protocol: value.protocol, jobId: value.jobId, status: value.status, transportStatus: response.status(), ...(errorCode ? { errorCode } : {}) });
   });
-  await page.goto(FRONTEND + '/timelines'); await page.getByRole('button', { name: /Login with/ }).click();
+  await page.goto(FRONTEND + '/timelines'); await page.getByRole('button', { name: /Login with SNAuth/ }).click();
   await page.waitForURL(url => url.origin === local.AUTHORITY);
-  await page.locator('input[name="Username"],input[type="email"]').first().fill(account.loginUsername || account.username);
+  await page.locator('#LoginName').first().fill(account.loginUsername || account.username);
   await page.locator('input[type="password"]').fill(account.password); await page.getByRole('button', { name: /^Login$|^Log in$|^Sign in$/i }).click();
   await page.waitForURL(url => url.origin === FRONTEND); await page.getByRole('button', { name: /Logout/ }).waitFor();
   return context;
@@ -151,7 +151,7 @@ async function nativeTree(timeline) {
 async function run() {
   local.assertLocal(local.REPOSITORY);
   const inspect = JSON.parse(docker(['inspect', '--format', '{"project":"{{index .Config.Labels "com.docker.compose.project"}}","service":"{{index .Config.Labels "com.docker.compose.service"}}","image":"{{.Config.Image}}","running":{{.State.Running}}}', CONTAINER]));
-  assert.deepEqual(inspect, { project: 'timeline-local', service: 'app', image: 'timeline-theories-app:local', running: true });
+  assert.deepEqual(inspect, { project: 'timeline-stock-app', service: 'app', image: 'timeline-theories-app:stock', running: true });
   const { appBinding } = await import('../client/api/store.mjs');
   storeDirectory = path.join(local.ROOT, 'netlify-app-blobs', 'entries', 'timeline-theories-m0-local', process.platform === 'win32' ? 'site\uF03Atimeline-app-state-v1' : 'site:timeline-app-state-v1', 'v1', appBinding({ repositoryUrl: local.REPOSITORY, authority: local.AUTHORITY, projectRoot: ROOT }));
   assert.ok(fs.statSync(storeDirectory).isDirectory()); assert.ok(localStateIsIdle(), 'Preserve a pre-existing held or uncertain application write.');
@@ -363,7 +363,7 @@ console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrit
         report.checks.push('Different real Admin with current owner Save publishes its own new UUID generation on the SAME timeline while the original legacy pending row and raw held scope/nonce remain unchanged');
       }
       await panel.screenshot({ path: path.join(directory, 'foreign-account.png') });
-      report.checks.push('Different real OIDC account with owner Save sees no foreign draft or references; exact guessed recovery is 404');
+      report.checks.push('Different real SNAuth account with owner Save sees no foreign draft or references; exact guessed recovery is 404');
       await context.close(); context = await signIn(accounts.editor, observeRequest); panel = await openEditor(newTimeline);
       assert.notEqual(sessionHash, oldSessionHash, 'Recovery must use a genuinely renewed backend credential');
       report.renewedCredentialVerified = true;
@@ -374,7 +374,7 @@ console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrit
       assert.equal((await recoveryApi('/images/recovery', { operationId: report.seed.operationId }, seedInput.generationId + ':draft')).status, 403);
       assertOriginalPending('Renewed original account without current Save cannot discover or recover the original pending intent');
       await permissions(oldTimeline.Id, [{ identity: accounts.editor.path, ...WRITE_PERMISSIONS }]);
-      report.checks.push('Original account in a separate renewed OIDC session cannot discover/recover after Save revocation; restored own fixture ACL enables discovery');
+      report.checks.push('Original account in a separate renewed SNAuth session cannot discover/recover after Save revocation; restored own fixture ACL enables discovery');
     }
     panel = await openEditor(oldTimeline);
     await expectConflict(panel, 'Original account cannot publish conflicting changes to its pending timeline before exact original-operation recovery');

@@ -1,4 +1,4 @@
-<ContentType name="BookMediaItem" parentType="MediaItem" handler="Timeline.Theories.M0.Security.MediaItemSecurityHandler" xmlns="http://schemas.sensenet.com/SenseNet/ContentRepository/ContentTypeDefinition">
+﻿<ContentType name="BookMediaItem" parentType="MediaItem" handler="SenseNet.ContentRepository.GenericContent" xmlns="http://schemas.sensenet.com/SenseNet/ContentRepository/ContentTypeDefinition">
   <DisplayName>BookMediaItem</DisplayName>
   <Description>A book media item with book-specific metadata.</Description>
   <Icon>Content</Icon>

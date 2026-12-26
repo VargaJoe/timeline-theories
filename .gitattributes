@@ -1,3 +1,9 @@
 # Preserve the exact reviewed upstream artifact and license bytes.
 client/public/vendor/delayed-scroll-restoration-polyfill/0.1.1/index.js -text
 client/public/vendor/delayed-scroll-restoration-polyfill/0.1.1/MIT-LICENSE -text
+
+# Preserve deployed XML bytes, including whitespace, across Windows checkouts.
+deployment/contenttypes/Timeline.xml -text
+deployment/contenttypes/TimelineEntry.xml -text
+deployment/contenttypes/MediaItem.xml -text
+deployment/contenttypes/BookMediaItem.xml -text

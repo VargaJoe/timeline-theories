@@ -14,18 +14,20 @@ export async function checkLocalRuntime(environment = process.env, probe = probe
   const targets = [
     { name: 'App/API', url: 'https://localhost:8080/api/v1/capabilities', valid: value => value?.version === '1' && value.basePath === '/api/v1' && Array.isArray(value.operations) && value.repository === repository && value.authority === authority && value.project === project },
     { name: 'SenseNet content', url: repository + "/OData.svc/Root/Content('timelines')?$select=Id&metadata=no", valid: value => Number.isSafeInteger(value?.d?.Id) && value.d.Id > 0 },
-    { name: 'Identity discovery', url: authority + '/.well-known/openid-configuration', valid: value => value?.issuer?.replace(/\/$/, '') === authority },
+    // SNAuth rejects a missing bearer token with its own JSON error envelope.
+    { name: 'SNAuth', url: authority + '/api/auth/validate-token', status: 401,
+      valid: value => value?.errorResponse?.StatusCode === 401 && value.errorResponse.ErrorMessage === 'UNAUTHORIZED' },
   ];
   return Promise.all(targets.map(async target => {
     try {
       const { status, value } = await probe(target.url);
-      return { name: target.name, ok: status === 200 && target.valid(value), status };
+      return { name: target.name, ok: status === (target.status ?? 200) && target.valid(value), status };
     } catch { return { name: target.name, ok: false, error: 'Unreachable, TLS error or 6s deadline exceeded' }; }
   }));
 }
 
 async function probeJson(url) {
-  const ca = await fs.readFile(new URL('../deployment/.local/certificates/localhost.pem', import.meta.url));
+  const ca = await fs.readFile(new URL('../deployment/.local/stock/certificates/localhost.pem', import.meta.url));
   return new Promise((resolve, reject) => {
     const request = https.get(url, { ca }, response => {
       const chunks = []; let bytes = 0;
@@ -50,7 +52,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   try {
     const results = await checkLocalRuntime();
     for (const row of results) console.log(`${row.ok ? 'OK' : 'FAIL'} ${row.name}${row.status ? ' (HTTP ' + row.status + ')' : ': ' + row.error}`);
-    console.log('Identity discovery does not verify login/client registration. Check login in the app separately.');
+    console.log('SNAuth should reject an anonymous token check with HTTP 401. Run node scripts/m0-snauth-smoke.cjs to verify login.');
     if (results.some(row => !row.ok)) process.exitCode = 1;
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

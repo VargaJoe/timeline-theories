@@ -7,7 +7,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 /** The only public app origin is Netlify Dev. Vite is its internal UI server;
  * the same CLI serves Functions, background work, redirects and app Blobs. */
 export function devOptions({ local = false, readOnly = false, environment = process.env } = {}, { certificateExists = fs.existsSync } = {}) {
-  const client = path.join(root, 'client'), certificate = path.join(root, 'deployment/.local/certificates/localhost.pem');
+  const client = path.join(root, 'client'), certificate = path.join(root, 'deployment/.local/stock/certificates/localhost.pem');
   if (!certificateExists(certificate)) throw new Error('Netlify app development requires its existing local HTTPS certificate.');
   const cliState = path.join(client, '.netlify/cli');
   const env = { ...environment, TIMELINE_NETLIFY_DEV: 'true', TIMELINE_APP_DEV_CA_FILE: certificate, NETLIFY_TELEMETRY_DISABLED: '1', NO_UPDATE_NOTIFIER: '1',
@@ -35,7 +35,7 @@ export async function startDev(options = {}, { openBlobs, spawnProcess = spawn, 
   const startBlobs = openBlobs || (await import('./lib/netlify-blobs-local.mjs')).startLocalBlobs;
   // App-local persistence is independent of repository selection. Binding
   // prefixes keep configured targets isolated inside this same private store.
-  const blobs = await startBlobs({ directory: path.join(root, 'deployment/.local/netlify-app-blobs'), siteID: 'timeline-theories-m0-local' });
+  const blobs = await startBlobs({ directory: path.join(root, 'deployment/.local/stock/netlify-app-blobs'), siteID: 'timeline-theories-m0-local' });
   Object.assign(launch.options.env, { TIMELINE_LOCAL_BLOB_ENDPOINT: blobs.url, TIMELINE_LOCAL_BLOB_SITE_ID: blobs.siteID, TIMELINE_LOCAL_BLOB_TOKEN: blobs.token });
   let child;
   try { child = spawnProcess(launch.command, launch.args, launch.options); }

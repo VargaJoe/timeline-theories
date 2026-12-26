@@ -4,22 +4,25 @@ import type { TimelineEntry } from '../services/timelineEntryService';
 import { MediaLibraryService, type CreateMediaItemRequest } from '../services/mediaLibraryService';
 import { assertOperations, captureOperationContext, type Operation } from '../services/sensenet';
 import { usePermissions } from '../hooks/usePermissions';
+import { directEditor, entryDateInput, saveEntry, UnconfirmedWrite } from '../services/snEditor';
 
 interface TimelineEntryEditModalProps {
   entry: TimelineEntry | null;
   isOpen: boolean;
   onClose: () => void;
-  onSave: () => void | Promise<void>;
+  timelineName: string;
+  onSave: (updated?: TimelineEntry) => void | Promise<void>;
 }
 
 type EditMode = 'entry' | 'media';
 
-export function TimelineEntryEditModal({ entry, isOpen, onClose, onSave }: TimelineEntryEditModalProps) {
+export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, onSave }: TimelineEntryEditModalProps) {
   const canUpdateEntry = usePermissions(entry ? [{ target: entry.id, action: 'update' }] : []);
   const canUpdateMedia = usePermissions(entry?.mediaItem ? [{ target: entry.mediaItem.Id, action: 'update' }] : []);
   const canUploadMedia = usePermissions(entry?.mediaItem ? [{ target: entry.mediaItem.Id, action: 'upload' }] : []);
   const [editMode, setEditMode] = useState<EditMode>('entry');
   const [loading, setLoading] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [error, setError] = useState('');
   const entryRevision = useRef<string>();
   const mediaRevision = useRef<string>();
@@ -54,7 +57,7 @@ export function TimelineEntryEditModal({ entry, isOpen, onClose, onSave }: Timel
       mediaRevision.current = entry.mediaItem?.revision;
       // Initialize entry form
       setPosition(entry.position);
-      setChronologicalDate(entry.chronologicalDate || '');
+      setChronologicalDate(entryDateInput(entry.chronologicalDate));
       setChronologicalDescription(entry.chronologicalDescription || '');
       setNotes(entry.notes || '');
       setEntryLabel(entry.entryLabel || 'mainstory');
@@ -77,13 +80,20 @@ export function TimelineEntryEditModal({ entry, isOpen, onClose, onSave }: Timel
   }, [entry, isOpen]);
 
   const handleSaveEntry = async () => {
-    if (!entry) return;
+    if (!entry || !canUpdateEntry || loading || unconfirmed) return;
     const checkContext = captureOperationContext();
 
     setLoading(true);
     setError('');
 
     try {
+      if (directEditor()) {
+        const saved = await saveEntry(timelineName, entry, { position, chronologicalDate, chronologicalDescription, notes, entryLabel, importance });
+        checkContext();
+        await onSave(saved);
+        onClose();
+        return;
+      }
       if (!entryRevision.current) throw new Error('Reload this entry before editing; its content revision is unavailable.');
       await assertOperations([{ target: entry.id, action: 'update' }]);
       checkContext();
@@ -100,6 +110,7 @@ export function TimelineEntryEditModal({ entry, isOpen, onClose, onSave }: Timel
       await onSave();
       onClose();
     } catch (error) {
+      if (error instanceof UnconfirmedWrite) setUnconfirmed(true);
       setError(error instanceof Error ? error.message : 'Failed to update timeline entry');
     } finally {
       setLoading(false);
@@ -195,7 +206,7 @@ export function TimelineEntryEditModal({ entry, isOpen, onClose, onSave }: Timel
           <div style={{ display: 'flex', gap: 4, background: '#f3f4f6', borderRadius: 8, padding: 4 }}>
             <button
               onClick={() => setEditMode('entry')}
-              disabled={!canUpdateEntry}
+              disabled={loading || unconfirmed || !canUpdateEntry}
               style={{
                 flex: 1,
                 padding: '8px 16px',
@@ -213,7 +224,7 @@ export function TimelineEntryEditModal({ entry, isOpen, onClose, onSave }: Timel
             </button>
             <button
               onClick={() => setEditMode('media')}
-              disabled={!canUpdateMedia && !canUploadMedia}
+              disabled={loading || unconfirmed || (!canUpdateMedia && !canUploadMedia)}
               style={{
                 flex: 1,
                 padding: '8px 16px',
@@ -541,6 +552,7 @@ export function TimelineEntryEditModal({ entry, isOpen, onClose, onSave }: Timel
         <div style={{ marginTop: 24, display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
           <button
             onClick={onClose}
+            disabled={loading}
             style={{
               padding: '8px 16px',
               border: '1px solid #d1d5db',
@@ -555,7 +567,7 @@ export function TimelineEntryEditModal({ entry, isOpen, onClose, onSave }: Timel
           </button>
           <button
             onClick={editMode === 'entry' ? handleSaveEntry : handleSaveMedia}
-            disabled={loading || (editMode === 'entry' ? !canUpdateEntry : (!canUpdateMedia && mediaMetadataChanged) || (!canUpdateMedia && !canUploadMedia) || (coverImageMode === 'binary' && !!coverImageFile && !canUploadMedia))}
+            disabled={loading || unconfirmed || (editMode === 'entry' ? !canUpdateEntry : (!canUpdateMedia && mediaMetadataChanged) || (!canUpdateMedia && !canUploadMedia) || (coverImageMode === 'binary' && !!coverImageFile && !canUploadMedia))}
             style={{
               padding: '8px 16px',
               border: 'none',

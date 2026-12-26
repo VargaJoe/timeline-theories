@@ -5,9 +5,9 @@ import path from 'node:path';
 import { readProfile, publicEnvDefines } from './profile.mjs';
 
 export default defineConfig(({ mode, command }) => {
-  const env = mode === 'm0-local' ? {} : loadEnv(mode, __dirname, 'VITE_');
+  const env = mode === 'm0-local' ? { VITE_SN_CLIENT_EDITOR: process.env.VITE_SN_CLIENT_EDITOR ?? '' } : loadEnv(mode, __dirname, 'VITE_');
   const profile = readProfile(mode, __dirname, env);
-  const certDir = path.resolve(__dirname, '../deployment/.local/certificates');
+  const certDir = path.resolve(__dirname, '../deployment/.local/stock/certificates');
   const key = path.join(certDir, 'localhost.key');
   const cert = path.join(certDir, 'localhost.crt');
   const netlifyDev = process.env.TIMELINE_NETLIFY_DEV === 'true';

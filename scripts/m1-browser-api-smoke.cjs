@@ -1,5 +1,5 @@
 'use strict';
-// Real scoped HTTPS client + independent Chromium/OIDC UI. Only isolated local UUID fixtures may change.
+// Real scoped HTTPS client + independent Chromium/SNAuth UI. Only isolated local UUID fixtures may change.
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -49,7 +49,7 @@ async function smoke() {
   const id = crypto.randomUUID(), prefix = 'm1-browser-api-' + id;
   const directory = path.join(local.ROOT, 'm1-browser-api-smoke', id); fs.mkdirSync(directory, { recursive: true });
   const report = { version: 1, ranAt: new Date().toISOString(), frontend: FRONTEND, gateway: GATEWAY, repository: local.REPOSITORY,
-    project: PROJECT, fixturePrefix: prefix, client: 'Independent node:https scoped native client plus actual Chromium/OIDC Editor', checks: [], cleanup: [], passed: false };
+    project: PROJECT, fixturePrefix: prefix, client: 'Independent node:https scoped native client plus actual Chromium/SNAuth Editor', checks: [], cleanup: [], passed: false };
   const secrets = Object.values(accounts).flatMap(account => [account.password, account.apiKey, account.token]).filter(value => typeof value === 'string' && value.length > 7);
   secrets.push(inventory.credential.value);
   const redact = value => secrets.reduce((text, secret) => text.replaceAll(secret, '[redacted]'), String(value))
@@ -142,9 +142,9 @@ async function smoke() {
     });
     page.on('dialog', dialog => dialog.accept());
     await page.goto(FRONTEND + '/timelines');
-    await page.getByRole('button', { name: /Login with/ }).click();
+    await page.getByRole('button', { name: /Login with SNAuth/ }).click();
     await page.waitForURL(url => url.origin === local.AUTHORITY);
-    await page.locator('input[name="Username"], input[type="email"]').first().fill(editor.loginUsername || editor.username);
+    await page.locator('#LoginName').first().fill(editor.loginUsername || editor.username);
     await page.locator('input[type="password"]').fill(editor.password);
     await page.getByRole('button', { name: /^Login$|^Log in$|^Sign in$/i }).click();
     await page.waitForURL(url => url.origin === FRONTEND, { timeout: 60000 });
@@ -152,7 +152,7 @@ async function smoke() {
     assert.equal(rawMutations.length, 0, 'Login sent raw repository mutation requests'); assert.equal(externalOrigins.length, 0, 'Login requested a blocked external origin');
     await reloadTimeline(); await page.reload();
     await page.getByTitle('Edit Entry', { exact: true }).nth(1).waitFor({ timeout: 60000 });
-    record('Actual Chromium Editor authenticates through OIDC and reloads the exact native-created occurrences', { rawRepositoryMutations: rawMutations.length });
+    record('Actual Chromium Editor authenticates through SNAuth and reloads the exact native-created occurrences', { rawRepositoryMutations: rawMutations.length });
 
     const nativeModule = await page.evaluate(() => performance.getEntriesByType('resource').map(entry => entry.name).reverse().find(url => new URL(url).pathname === '/services/nativeApi.ts'));
     assert.ok(nativeModule, 'The actual loaded native API module is required for browser GET proof');

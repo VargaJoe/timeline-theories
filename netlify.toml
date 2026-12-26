@@ -15,8 +15,8 @@
   autoLaunch = false
 
 [dev.https]
-  certFile = "deployment/.local/certificates/localhost.crt"
-  keyFile = "deployment/.local/certificates/localhost.key"
+  certFile = "deployment/.local/stock/certificates/localhost.crt"
+  keyFile = "deployment/.local/stock/certificates/localhost.key"
 
 [[redirects]]
   from = "/api/v1/*"

@@ -186,19 +186,18 @@ async function smoke() {
   const login = async (session, role,allowExistingSession=false) => {
     const {page} = session;
     await gotoStable(page,FRONTEND + '/timelines');
-    await page.getByRole('button', {name:/Login with/}).waitFor();
-    await page.getByRole('button', {name:/Login with/}).click();
+    await page.getByRole('button', {name:/Login with SNAuth/}).waitFor();
+    await page.getByRole('button', {name:/Login with SNAuth/}).click();
     if(allowExistingSession){
       // This follows an explicit Login click after the first form-authenticated session.
       const restored=await Promise.race([
-        page.locator('input[name="Username"], input[type="email"]').first().waitFor({timeout:60_000}).then(()=>false),
+        page.locator('#LoginName').first().waitFor({timeout:60_000}).then(()=>false),
         page.getByRole('button',{name:/Logout/}).waitFor({timeout:60_000}).then(()=>true),
       ]);
       if(restored){assert.equal(session.forbidden.length,0);return;}
     }
     await page.waitForURL(url => url.origin === local.AUTHORITY);
-    // The official local IdentityServer uses repository LoginName despite its email placeholder.
-    await page.locator('input[name="Username"], input[type="email"]').first().fill(accounts[role].loginUsername||accounts[role].username);
+    await page.locator('#LoginName').first().fill(accounts[role].loginUsername||accounts[role].username);
     await page.locator('input[type="password"]').fill(accounts[role].password);
     await page.getByRole('button', {name:/^Login$|^Log in$|^Sign in$/i}).click();
     await page.waitForURL(url => url.origin === FRONTEND, {timeout:60_000});
@@ -243,7 +242,7 @@ async function smoke() {
     const visitor = await session();
     await checked('Visitor startup uses trusted HTTPS and sends no repository mutations', async () => {
       await gotoStable(visitor.page,FRONTEND + '/timelines');
-      await visitor.page.getByRole('button', {name:/Login with/}).waitFor();
+      await visitor.page.getByRole('button', {name:/Login with SNAuth/}).waitFor();
       await visitor.page.getByRole('status').filter({hasText:'Writes enabled'}).waitFor();
       await visitor.page.getByText('Timeline Theories',{exact:true}).first().waitFor();
       await wait(1500);
@@ -304,7 +303,7 @@ async function smoke() {
       await isolated.context.close();
     },'browser GET fault injection; does not replace backend success tests');
     const reader = await session();
-    await checked('Reader signs in through the actual local OIDC LoginName/password form', async () => {await login(reader,'reader');expectNoWrites(reader);});
+    await checked('Reader signs in through the actual local SNAuth LoginName/password form', async () => {await login(reader,'reader');expectNoWrites(reader);});
     await checked('Authenticated reader has no write controls and direct routes deny', async () => {
       await editorGoto(reader,'/timelines/'+publicTimeline.Name);
       await reader.page.getByText(publicTimeline.DisplayName,{exact:true}).waitFor();
@@ -318,7 +317,7 @@ async function smoke() {
       await reader.page.screenshot({path:path.join(output,'reader-denied.png')});
     });
     const editor = await session();
-    await checked('Editor signs in through the actual local OIDC flow', () => login(editor,'editor'));
+    await checked('Editor signs in through the actual local SNAuth flow', () => login(editor,'editor'));
     let uiTimeline;
     let uiMedia;
     let archive;
@@ -636,12 +635,12 @@ async function smoke() {
       await until(()=>editor.page.getByRole('img',{name:privateMedia.DisplayName,exact:true}).evaluate(img=>img.naturalWidth>0).catch(()=>false),'Private binary image did not decode.');
       const previousDocument=await editor.page.evaluate(()=>performance.timeOrigin);
       await editor.page.getByRole('button',{name:/Logout/}).click();
-      // Login can render before OIDC signoutRedirect and LoginButton's final reload.
+      // Login can render before SNAuth signoutRedirect and LoginButton's final reload.
       // Wait for a new, fully loaded frontend document before sending the direct-route GET.
       await editor.page.waitForFunction(({previousDocument,frontend})=>location.origin===frontend&&performance.timeOrigin!==previousDocument&&document.readyState==='complete',{previousDocument,frontend:FRONTEND},{timeout:60_000});
       report.logoutDocumentNavigationCompleted=true;
       await editor.page.waitForURL(url=>url.origin===FRONTEND,{timeout:60_000});
-      await editor.page.getByRole('button',{name:/Login with/}).waitFor();
+      await editor.page.getByRole('button',{name:/Login with SNAuth/}).waitFor();
       assert.equal(await editor.page.getByText('M0_PRIVATE_METADATA_'+id,{exact:true}).count(),0);
       assert.equal(await editor.page.getByRole('img',{name:privateMedia.DisplayName,exact:true}).count(),0);
       const mark=editor.writes.length;

@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const https = require('node:https');
-const ROOT = path.resolve(__dirname, '../deployment/.local');
+const ROOT = path.resolve(__dirname, '../deployment/.local/stock');
 const REPOSITORY = 'https://localhost:41016';
 const AUTHORITY = 'https://localhost:41017';
 function assertLocal(url) {
@@ -54,11 +54,17 @@ async function upload(parentPath, {name, bytes, contentType = 'File', field = 'B
   if(result.status<200 || result.status>=300) throw new Error(`Local upload ${contentType}/${field}: HTTP ${result.status}: ${result.value?.error?.message?.value || ''}`);
   return result.value;
 }
-module.exports = {ROOT, REPOSITORY, AUTHORITY, assertLocal, request, endpoint, api, upload, readAccounts};
+function protectedIds() {
+  const restore = path.join(ROOT, 'restore-journal.json');
+  const journal = JSON.parse(fs.readFileSync(fs.existsSync(restore) ? restore : path.join(ROOT, 'sample.json'), 'utf8'));
+  if (!journal.completed || !Object.keys(journal.idMap).length) throw new Error('Expected a verified local project.');
+  return new Set(Object.values(journal.idMap));
+}
+module.exports = {protectedIds, ROOT, REPOSITORY, AUTHORITY, assertLocal, request, endpoint, api, upload, readAccounts};
 if(require.main === module) {
   (async () => {
-    const deadline=Date.now()+120000;
-    while(Date.now()<deadline){try{const result=await api('/Root',{account:readAccounts().admin,query:{$select:'Id',metadata:'no'}});if(Number.isInteger(result.Id)){console.log('Local repository is ready.');return;}}catch{}await new Promise(resolve=>setTimeout(resolve,1000));}
+    const deadline=Date.now()+300000;
+    while(Date.now()<deadline){try{const result=await api('/Root',{account:readAccounts().admin,operation:'GetCurrentUser'});if(result.Id===1){console.log('Local repository is ready.');return;}}catch{}await new Promise(resolve=>setTimeout(resolve,1000));}
     throw new Error('Local repository readiness timed out.');
   })().catch(error => {console.error(error.message); process.exitCode=1;});
 }
