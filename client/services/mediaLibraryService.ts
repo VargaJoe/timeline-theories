@@ -50,6 +50,7 @@ import type { ImageDescriptor } from '../utils/imageVariants';
 
 export interface MediaItem {
   Id: number;
+  Type?: string;
   Path?: string;
   image?: ImageDescriptor;
   revision?: string;
@@ -91,6 +92,7 @@ export interface MediaItem {
 
 interface SenseNetContent {
   Id: number;
+  Type?: string;
   Path?: string;
   image?: ImageDescriptor;
   revision?: string;
@@ -463,6 +465,7 @@ export class MediaLibraryService {
   private static mapMemoToMediaItem(memo: SenseNetContent): MediaItem {
     return {
       Id: memo.Id,
+      Type: memo.Type,
       Path: memo.Path,
       revision: memo.revision,
       image: memo.image,

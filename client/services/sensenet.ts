@@ -1,3 +1,4 @@
+import { directEditor } from './snEditor';
 import { Repository } from '@sensenet/client-core';
 import { reader, sessionToken, subscribePermissions } from './displayRepository';
 export { reader, loadBackgroundImage, setRepositoryAccessToken, invalidatePermissions, subscribePermissions } from './displayRepository';
@@ -252,7 +253,7 @@ const displayPermissions = createDisplayPermissions({
   // All queued descriptors become one compound HTTP request; this is not
   // permission-by-permission or target-by-target network concurrency.
   concurrency: 1000,
-  ready: async (target, parent) => { await requireNativeWriteReadiness(target, parent); return true; },
+  ready: async (target, parent) => { if (!directEditor()) await requireNativeWriteReadiness(target, parent); return true; },
 });
 export const repository = guardRepository(rawRepository, permissionGuard, {
   writesCheckedByTransport: true,

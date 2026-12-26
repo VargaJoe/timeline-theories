@@ -3,7 +3,7 @@ import { BOOK_CONTENT_TYPE, MEDIA_ITEM_CONTENT_TYPE } from '../contentTypes';
 import { safeName } from '../domain/content.mjs';
 import { mediaLibraryPath } from '../projectPaths';
 import { readCardPage } from './cardReader';
-import { singleChoice } from './contentValues';
+import { readEntryDate, singleChoice } from './contentValues';
 import type { MediaItem } from './mediaLibraryService';
 
 const cardFields = [
@@ -13,7 +13,7 @@ const cardFields = [
 const detailFields = [...cardFields, 'Subtitle', 'ReleaseDate', 'Tags'] as const;
 const mediaTypes = `+(TypeIs:${MEDIA_ITEM_CONTENT_TYPE} OR TypeIs:${BOOK_CONTENT_TYPE})`;
 
-export type MediaCard = Pick<MediaItem, Exclude<typeof cardFields[number], 'Type' | 'Path'> | 'image'>;
+export type MediaCard = Pick<MediaItem, typeof cardFields[number] | 'image'>;
 export type MediaDetail = MediaCard & Pick<MediaItem, 'Subtitle' | 'ReleaseDate' | 'Tags'>;
 
 function mediaForDisplay(row: Record<string, unknown>): MediaDetail {
@@ -26,6 +26,8 @@ function mediaForDisplay(row: Record<string, unknown>): MediaDetail {
   const item = row as Partial<MediaDetail>;
   return {
     Id: row.Id,
+    Path: row.Path,
+    Type: row.Type,
     Name: row.Name,
     DisplayName: item.DisplayName || row.Name,
     Title: item.Title,
@@ -34,7 +36,7 @@ function mediaForDisplay(row: Record<string, unknown>): MediaDetail {
     MediaType: singleChoice(item.MediaType) || 'other',
     Genre: singleChoice(item.Genre),
     Year: item.Year,
-    ReleaseDate: item.ReleaseDate,
+    ReleaseDate: readEntryDate(item.ReleaseDate),
     CoverImageBin: item.CoverImageBin,
     CoverImageUrl: item.CoverImageUrl,
     image: item.image,

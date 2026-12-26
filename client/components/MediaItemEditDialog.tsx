@@ -3,6 +3,9 @@ import { MediaLibraryService, type MediaItem, type CreateMediaItemRequest } from
 import { BookImportService, type BookSearchResult } from '../services/bookImportService';
 import { assertOperations, captureOperationContext } from '../services/sensenet';
 import { usePermissions } from '../hooks/usePermissions';
+import { BOOK_CONTENT_TYPE } from '../contentTypes';
+import { directEditor, UnconfirmedWrite } from '../services/snEditor';
+import { saveMedia } from '../services/snMediaEditor';
 
 interface MediaItemEditDialogProps {
   isOpen: boolean;
@@ -23,7 +26,7 @@ interface ImportData {
 }
 
 const MEDIA_TYPES = [
-  'Movie', 'Show', 'Season', 'Episode', 'TVEpisode', 'TVSeason', 'TVSeries', 'Book', 'Comic', 'VideoGame', 'Podcast', 'Documentary', 'Other'
+  'Movie', 'TVEpisode', 'TVSeason', 'TVSeries', 'Book', 'Comic', 'VideoGame', 'Podcast', 'Documentary', 'Other'
 ];
 
 const GENRES = [
@@ -62,7 +65,9 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const direct = directEditor();
+  const showBookFields = formData.MediaType.toLowerCase() === 'book' && (!direct || mediaItem?.Type === BOOK_CONTENT_TYPE);
   const [showImportSection, setShowImportSection] = useState(false);
   const [importSearchQuery, setImportSearchQuery] = useState('');
   const [importResults, setImportResults] = useState<BookSearchResult[]>([]);
@@ -78,13 +83,13 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
         Title: mediaItem.Title || '',
         Subtitle: mediaItem.Subtitle || '',
         Description: mediaItem.Description || '',
-        MediaType: mediaItem.MediaType || 'Movie',
+        MediaType: MEDIA_TYPES.find(type => type.toLowerCase() === mediaItem.MediaType) || mediaItem.MediaType || 'Movie',
         ReleaseDate: mediaItem.ReleaseDate ? mediaItem.ReleaseDate.split('T')[0] : '',
         Year: mediaItem.Year,
         ChronologicalDate: mediaItem.ChronologicalDate ? mediaItem.ChronologicalDate.split('T')[0] : '',
         CoverImageUrl: mediaItem.CoverImageUrl || '',
         Duration: mediaItem.Duration,
-        Genre: mediaItem.Genre || 'Action',
+        Genre: GENRES.find(genre => genre.toLowerCase() === mediaItem.Genre) || mediaItem.Genre || 'Action',
         Rating: mediaItem.Rating,
         ExternalLinks: mediaItem.ExternalLinks || '',
         Tags: mediaItem.Tags || '',
@@ -98,7 +103,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
       originalFormData.current = initialData;
       setFormData(initialData);
       setError(null);
-      setSuccess(false);
+      setUnconfirmed(false);
       setImportSearchQuery(mediaItem.DisplayName || '');
       setSelectedImportData(null);
       setShowImportSection(false);
@@ -158,7 +163,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!mediaItem) return;
+    if (!mediaItem || isSubmitting || unconfirmed || !canUpdate) return;
     const checkContext = captureOperationContext();
 
     setIsSubmitting(true);
@@ -167,17 +172,19 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
     try {
       const changedFields = Object.fromEntries(Object.entries(formData).filter(([key, value]) => value !== originalFormData.current[key as keyof CreateMediaItemRequest])) as Partial<CreateMediaItemRequest>;
       if (Object.keys(changedFields).length === 0) { onClose(); return; }
-      if (!originalRevision.current) throw new Error('Reload this media item before editing; its content revision is unavailable.');
-      await assertOperations([{ target: mediaItem.Id, action: 'update' }]);
+      if (!direct) {
+        if (!originalRevision.current) throw new Error('Reload this media item before editing; its content revision is unavailable.');
+        await assertOperations([{ target: mediaItem.Id, action: 'update' }]);
+      }
       checkContext();
-      const updatedItem = await MediaLibraryService.updateMediaItem(mediaItem.Id, changedFields, originalRevision.current);
-
-      setSuccess(true);
-      setTimeout(() => {
-        onSave(updatedItem);
-        onClose();
-      }, 1500);
+      const updatedItem = direct
+        ? await saveMedia(mediaItem, changedFields)
+        : await MediaLibraryService.updateMediaItem(mediaItem.Id, changedFields, originalRevision.current);
+      checkContext();
+      onSave(updatedItem);
+      onClose();
     } catch (err) {
+      if (err instanceof UnconfirmedWrite) setUnconfirmed(true);
       console.error('Error updating media item:', err);
       setError(err instanceof Error ? err.message : 'Failed to update media item');
     } finally {
@@ -275,19 +282,6 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
           </div>
         )}
 
-        {success && (
-          <div style={{
-            background: '#f0f9ff',
-            border: '1px solid #bae6fd',
-            borderRadius: 6,
-            padding: 16,
-            marginBottom: 24,
-            color: '#0369a1'
-          }}>
-            Media item updated successfully!
-          </div>
-        )}
-
         <form onSubmit={handleSubmit}>
           <div style={{ display: 'grid', gap: 20 }}>
             {/* Title */}
@@ -316,7 +310,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
             </div>
 
             {/* Year */}
-            <div>
+            {!direct && <div>
               <label style={labelStyle}>Year</label>
               <input
                 type="number"
@@ -327,7 +321,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
                 style={inputStyle}
                 placeholder="2023"
               />
-            </div>
+            </div>}
 
             {/* Description */}
             <div>
@@ -384,7 +378,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
             </div>
 
             {/* Book-specific fields */}
-            {formData.MediaType.toLowerCase() === 'book' && (
+            {showBookFields && (
               <div style={{
                 background: '#f8f9fa',
                 border: '1px solid #e9ecef',
@@ -433,6 +427,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
                       <label style={labelStyle}>Publication Year</label>
                       <input
                         type="number"
+                        required={direct}
                         value={formData.PublicationYear || ''}
                         onChange={(e) => handleInputChange('PublicationYear', e.target.value ? parseInt(e.target.value) : undefined)}
                         style={inputStyle}
@@ -445,6 +440,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
                       <label style={labelStyle}>Series Number</label>
                       <input
                         type="number"
+                        required={direct}
                         value={formData.BookSeriesNumber || ''}
                         onChange={(e) => handleInputChange('BookSeriesNumber', e.target.value ? parseInt(e.target.value) : undefined)}
                         style={inputStyle}
@@ -453,7 +449,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
                       />
                     </div>
                   </div>
-                  <div>
+                  {!direct && <div>
                     <label style={labelStyle}>Series Name</label>
                     <input
                       type="text"
@@ -462,13 +458,13 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
                       style={inputStyle}
                       placeholder="Series name (auto-detected if available)"
                     />
-                  </div>
+                  </div>}
                 </div>
               </div>
             )}
 
             {/* Import Data Section */}
-            {formData.MediaType === 'Book' && (
+            {showBookFields && (
               <div style={{
                 background: '#e3f2fd',
                 border: '1px solid #bbdefb',
@@ -583,7 +579,7 @@ export const MediaItemEditDialog: React.FC<MediaItemEditDialogProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={isSubmitting || !canUpdate}
+                disabled={isSubmitting || unconfirmed || !canUpdate}
                 style={isSubmitting ? buttonDisabledStyle : buttonPrimaryStyle}
               >
                 {isSubmitting ? 'Updating...' : 'Update Media Item'}

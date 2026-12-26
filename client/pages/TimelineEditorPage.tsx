@@ -11,13 +11,13 @@ import { DragDropContext, Droppable, Draggable } from 'react-beautiful-dnd';
 import { useParams, Link } from 'react-router-dom';
 import { LazyImage } from '../components/LazyImage';
 import { mediaLibraryPath, timelinesPath } from '../projectPaths';
-import { repository, assertOperations, captureOperationContext, patchContentWithRevision, type Operation } from '../services/sensenet';
+import { reader, repository, assertOperations, captureOperationContext, patchContentWithRevision, type Operation } from '../services/sensenet';
 import { usePermissions, usePermissionState } from '../hooks/usePermissions';
 import { PermissionContent } from '../components/PermissionContent';
 import { PermissionUnavailable } from '../components/PermissionUnavailable';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { TimelineEntryService } from '../services/timelineEntryService';
-import { directEditor, saveTimeline, UnconfirmedWrite } from '../services/snEditor';
+import { deleteEditorContent, saveEditorOrder, directEditor, saveTimeline, UnconfirmedWrite } from '../services/snEditor';
 import { singleChoice } from '../services/contentValues';
 import { siteConfig } from '../configuration';
 import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata } from './TimelineDetail';
@@ -158,6 +158,8 @@ export default function TimelineEditorPage() {
   const [editDescription, setEditDescription] = useState('');
   const [editSortOrder, setEditSortOrder] = useState<'chronological' | 'release'>('chronological');
   const [editLoading, setEditLoading] = useState(false);
+  const [savingOrder, setSavingOrder] = useState(false);
+  const [deletingTimeline, setDeletingTimeline] = useState(false);
   const [deletingEntry, setDeletingEntry] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [showImageTools, setShowImageTools] = useState(false);
@@ -166,6 +168,7 @@ export default function TimelineEditorPage() {
   const [editingEntry, setEditingEntry] = useState<TimelineEntry | null>(null);
   const [loadedContext, setLoadedContext] = useState('');
 
+  const editorReader = directEditor() ? reader : repository;
   const timelinePath = timelineName ? `${timelinesPath}/${timelineName}` : '';
   const readContext = JSON.stringify([timelinePath, auth.accessToken, auth.user?.Id, auth.user?.sub]);
   const readPermission = usePermissionState(timelinePath ? [{ target: timelinePath, action: 'read' }] : []);
@@ -193,9 +196,10 @@ export default function TimelineEditorPage() {
         setError(null);
         setEntries([]);
         const parentPath = timelinePath;
-        const result = await repository.load({
+        const result = await editorReader.load({
           idOrPath: parentPath,
           oDataOptions: {
+            metadata: 'no',
             select: ['Id', 'Name', 'DisplayName', 'Description', 'SortOrder', 'CreationDate', 'IsVisible', 'TimelineType'],
           },
         });
@@ -222,7 +226,7 @@ export default function TimelineEditorPage() {
         // Load timeline entries and media items
         setEntriesLoading(true);
         try {
-          const entries = await TimelineEntryService.listTimelineEntries(Number(result.d.Id), parentPath, timelineData.timelineType === 'publisher-series' ? 'publication-date' : 'position');
+          const entries = await TimelineEntryService.listTimelineEntries(Number(result.d.Id), parentPath, timelineData.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader);
           if (cancelled) return;
           setEntries(entries);
           console.log(`[TimelineEditorPage] Successfully loaded ${entries.length} entries`);
@@ -255,21 +259,29 @@ export default function TimelineEditorPage() {
     };
     loadTimeline();
     return () => { cancelled = true; };
-  }, [timelineName, timelinePath, canRead, readContext]);
+  }, [timelineName, timelinePath, canRead, readContext, editorReader]);
 
   const toggleReorderMode = async () => {
+    if (!timeline || savingOrder || deletingEntry || deletingTimeline) return;
     const checkContext = captureOperationContext();
     if (reorderMode && pendingOrder) {
       try {
-        await TimelineEntryService.updateEntryPositions(pendingOrder);
+        setSavingOrder(true);
+        let saved = pendingOrder;
+        if (directEditor()) {
+          if (pendingOrder.some((entry, index) => entry.id !== entries[index]?.id)) {
+            saved = await saveEditorOrder(timeline.name, pendingOrder);
+          }
+        } else await TimelineEntryService.updateEntryPositions(pendingOrder);
         checkContext();
-        setEntries(pendingOrder);
+        setEntries(saved);
         setPendingOrder(null);
       } catch (error) {
         console.error('Error saving display order:', error);
-        setError(error instanceof Error ? error.message : 'Failed to save display order.');
+        setError(error instanceof UnconfirmedWrite ? 'Some positions may have been saved. Reload the timeline to check the order.' :
+          error instanceof Error ? error.message : 'Failed to save display order.');
         return;
-      }
+      } finally { setSavingOrder(false); }
     } else {
       setPendingOrder([...entries]);
     }
@@ -277,7 +289,7 @@ export default function TimelineEditorPage() {
   };
 
   const onDragEnd = (result: DropResult) => {
-    if (!result.destination || !pendingOrder) return;
+    if (savingOrder || !result.destination || !pendingOrder) return;
 
     const newEntries = Array.from(pendingOrder);
     const [reorderedEntry] = newEntries.splice(result.source.index, 1);
@@ -392,17 +404,24 @@ export default function TimelineEditorPage() {
             <PermissionContent operations={[{ target: timeline.id, action: 'delete' }]} fallback={null}><button
               onClick={async () => {
                 const checkContext = captureOperationContext();
-                if (window.confirm('Are you sure you want to delete this timeline? This action cannot be undone.')) {
+                if (!deletingTimeline && window.confirm('Are you sure you want to delete this timeline and its entries?')) {
+                  setDeletingTimeline(true);
                   try {
-                    await assertOperations([{ target: timeline.id, action: 'delete' }]);
-                    await import('../services/timelineService').then(({ deleteTimeline }) => { checkContext(); return deleteTimeline(timeline.id); });
+                    if (directEditor()) {
+                      await deleteEditorContent({ id: Number(timeline.id), type: 'Timeline', path: timelinePath });
+                    } else {
+                      await assertOperations([{ target: timeline.id, action: 'delete' }]);
+                      await import('../services/timelineService').then(({ deleteTimeline }) => { checkContext(); return deleteTimeline(timeline.id); });
+                    }
+                    checkContext();
                     window.location.href = '/timelines';
-                  } catch {
-                    alert('Failed to delete timeline.');
+                  } catch (error) {
+                    alert(error instanceof Error ? error.message : 'Failed to delete timeline.');
+                    setDeletingTimeline(false);
                   }
                 }
               }}
-              title="Delete Timeline"
+              disabled={deletingTimeline || savingOrder || deletingEntry} title="Delete Timeline"
               style={{
                 background: '#dc3545',
                 color: '#fff',
@@ -459,7 +478,7 @@ export default function TimelineEditorPage() {
               </svg>
             </Link></PermissionContent>
             <PermissionContent operations={reorderOperations} fallback={null}><button
-              onClick={toggleReorderMode}
+              disabled={savingOrder || deletingEntry || deletingTimeline} onClick={toggleReorderMode}
               title={reorderMode ? 'Save New Order' : 'Reorder Entries'}
               style={{
                 background: reorderMode ? '#dc3545' : '#6c757d',
@@ -626,7 +645,7 @@ export default function TimelineEditorPage() {
                 timelineName={timeline.name}
                 onImportComplete={() => {
                   setEntriesLoading(true);
-                  TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`)
+                  TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`, timeline.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader)
                     .then(setEntries)
                     .finally(() => setEntriesLoading(false));
                 }}
@@ -1050,6 +1069,12 @@ export default function TimelineEditorPage() {
                         if (deletingEntry || !window.confirm('Delete this timeline entry?')) return;
                         setDeletingEntry(true);
                         try {
+                          if (directEditor()) {
+                            await deleteEditorContent({ id: Number(entry.id), type: 'TimelineEntry', path: entry.path });
+                            setEntries(current => current.filter(item => item.id !== entry.id));
+                            setDeletingEntry(false);
+                            return;
+                          }
                           await TimelineEntryService.deleteTimelineEntry(entry);
                           window.location.reload();
                         } catch {
@@ -1094,7 +1119,7 @@ export default function TimelineEditorPage() {
           if (updatedCount > 0) {
             setEntriesLoading(true);
             if (timeline) {
-              TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`)
+              TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`, timeline.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader)
                 .then(setEntries)
                 .finally(() => setEntriesLoading(false));
             }
@@ -1121,7 +1146,7 @@ export default function TimelineEditorPage() {
           setEntriesLoading(true);
           try {
             if (timeline) {
-              const refreshed = await TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`);
+              const refreshed = await TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`, timeline.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader);
               checkContext();
               setEntries(refreshed);
             }
