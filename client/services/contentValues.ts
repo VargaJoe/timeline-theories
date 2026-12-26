@@ -9,5 +9,7 @@ export function singleChoice(value: string | string[] | undefined): string | und
 // values as StorageSchema.DateTimeMinValue. Reserve that instant for empty dates.
 export const emptyEntryDate = '0001-01-01T00:00:00Z';
 export function readEntryDate(value: unknown): string | undefined {
-  return typeof value === 'string' && value && Date.parse(value) !== Date.parse(emptyEntryDate) ? value : undefined;
+  // Unset fields can also arrive without a timezone. Avoid local timezone conversion.
+  if (typeof value !== 'string' || !value || /^0001-01-01T00:00:00(?:\.0+)?$/.test(value)) return undefined;
+  return Date.parse(value) === Date.parse(emptyEntryDate) ? undefined : value;
 }

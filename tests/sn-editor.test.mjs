@@ -155,6 +155,16 @@ test('create operations send a single POST each and keep the selected media id',
 const mediaRow = { Id: 57, Name: 'media', Type: 'MediaItem', Path: base + '/MediaLibrary/media',
   DisplayName: 'Media', MediaType: ['movie'], Genre: ['drama'], Description: 'Existing' };
 
+test('media dates distinguish unset fields from historical values', async () => {
+  const editor = await setup();
+  for (const ReleaseDate of ['0001-01-01T00:00:00', '0001-01-01T00:00:00.000', '0001-01-01T00:00:00Z']) {
+    dispatch = () => ({ ...mediaRow, ReleaseDate, ChronologicalDate: '0001-01-02T00:00:00' });
+    const saved = await editor.readMediaForEdit(mediaRow);
+    assert.equal(saved.ReleaseDate, undefined);
+    assert.equal(saved.ChronologicalDate, '0001-01-02T00:00:00');
+  }
+});
+
 test('one projected SDK read and one sparse patch retain media identity and cover presentation', async () => {
   const editor = await setup();
   const original = { ...mediaRow, image: { state: 'blocked' } };
