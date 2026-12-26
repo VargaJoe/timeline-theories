@@ -1,9 +1,9 @@
 import { Repository } from '@sensenet/client-core';
 import type { Repository as SnRepository } from '@sensenet/client-core/types';
 import { environment, repositoryUrl } from '../configuration';
-import { assertId, safeName, validateFields } from '../domain/content.mjs';
+import { assertId, assertMembership, projectPaths, safeName, validateFields } from '../domain/content.mjs';
 import { mediaLibraryPath, timelinesPath } from '../projectPaths';
-import { captureOperationContext, sessionToken } from './displayRepository';
+import { captureOperationContext, reader, sessionToken } from './displayRepository';
 import { resolvedAuthType } from './authConfigService';
 import { forgetNativeSnapshot } from './nativeApi';
 import { emptyEntryDate, readEntryDate, singleChoice } from './contentValues';
@@ -30,7 +30,7 @@ type EntryRow = Row & {
 const identity: (keyof Row)[] = ['Id', 'Name', 'Path', 'Type', 'DisplayName'];
 const requestInit: RequestInit = { redirect: 'error' };
 
-async function write<T>(perform: (client: SnRepository) => Promise<T>, id?: number): Promise<T> {
+export async function withEditorClient<T>(perform: (client: SnRepository) => Promise<T>, id?: number): Promise<T> {
   const token = sessionToken();
   if (!directEditor() || !token) throw new Error('Sign in to a writable SNAuth repository first.');
   const check = captureOperationContext();
@@ -65,10 +65,10 @@ function verify(row: Row, type: string, parent: string, name: string, id?: numbe
       row.Path !== parent + '/' + name || !row.DisplayName) throw new UnconfirmedWrite();
 }
 
-function verifyChanges(row: TimelineRow | EntryRow, content: Record<string, unknown>) {
+export function verifyChanges(row: Row, content: Record<string, unknown>) {
   for (const [field, expected] of Object.entries(content)) {
     const actual: unknown = Reflect.get(row, field);
-    if (field === 'ChronologicalDate') {
+    if (field === 'ChronologicalDate' || field === 'ReleaseDate') {
       if (entryDateInput(readEntryDate(actual)) !== entryDateInput(readEntryDate(expected))) throw new UnconfirmedWrite();
       continue;
     }
@@ -88,7 +88,7 @@ export async function saveTimeline(timeline: Timeline, title: string, descriptio
   };
   if (Object.values(changes).every(value => value === undefined)) return timeline;
   const content = validateFields('Timeline', changes);
-  return write(async client => {
+  return withEditorClient(async client => {
     const { d } = await client.patch<TimelineRow>({ idOrPath: id, content, requestInit,
       oDataOptions: { metadata: 'no', select: [...identity, 'Description', 'SortOrder'] } });
     verify(d, 'Timeline', timelinesPath, name, id);
@@ -127,7 +127,7 @@ export async function saveEntry(timelineName: string, entry: TimelineEntry, draf
   const changes = entryFields(draft, entry);
   if (Object.values(changes).every(value => value === undefined)) return entry;
   const content = validateFields('TimelineEntry', changes);
-  return write(async client => {
+  return withEditorClient(async client => {
     const { d } = await client.patch<EntryRow>({ idOrPath: id, content, requestInit,
       oDataOptions: { metadata: 'no', select: [...identity, 'Position', 'ChronologicalDate',
         'ChronologicalDescription', 'Notes', 'EntryLabel', 'Importance'] } });
@@ -135,7 +135,7 @@ export async function saveEntry(timelineName: string, entry: TimelineEntry, draf
     const date = readEntryDate(d.ChronologicalDate);
     if (!Number.isInteger(d.Position)) throw new UnconfirmedWrite();
     verifyChanges(d, content);
-    return { ...entry, revision: undefined, needsOrderBaseline: true, displayName: d.DisplayName, position: d.Position,
+    return { ...entry, revision: undefined, displayName: d.DisplayName, position: d.Position,
       chronologicalDate: date, chronologicalDescription: d.ChronologicalDescription || '',
       notes: d.Notes || '', entryLabel: singleChoice(d.EntryLabel), importance: singleChoice(d.Importance) };
   }, id);
@@ -144,7 +144,7 @@ export async function saveEntry(timelineName: string, entry: TimelineEntry, draf
 function create(contentType: 'Timeline' | 'TimelineEntry', parentPath: string, fields: Record<string, unknown>) {
   const content = validateFields(contentType, fields, { create: true });
   const name = safeName(content.Name);
-  return write(async client => {
+  return withEditorClient(async client => {
     const { d } = await client.post<Row>({ parentPath, contentType, content, requestInit,
       oDataOptions: { metadata: 'no', select: identity } });
     verify(d, contentType, parentPath, name);
@@ -162,4 +162,55 @@ export function addEntry(timelineName: string, media: MediaItem, draft: EntryDra
   return create('TimelineEntry', timelinesPath + '/' + safeName(timelineName), {
     Name: 'entry-' + crypto.randomUUID(), DisplayName: media.DisplayName, MediaItem: assertId(media.Id), ...entryFields(draft),
   });
+}
+
+export async function saveEditorOrder(timelineName: string, entries: TimelineEntry[]): Promise<TimelineEntry[]> {
+  const parent = timelinesPath + '/' + safeName(timelineName);
+  const seen = new Set<number>();
+  const changed = entries.flatMap((entry, index) => {
+    const id = assertId(Number(entry.id));
+    if (seen.has(id) || entry.timelineId !== entries[0].timelineId || entry.path !== parent + '/' + safeName(entry.name)) {
+      throw new Error('Reload the timeline before saving this order.');
+    }
+    seen.add(id);
+    return entry.position === index + 1 ? [] : [{ id, Position: index + 1 }];
+  });
+  if (!changed.length) return entries;
+  const check = captureOperationContext();
+  await withEditorClient(async client => {
+    // Position is a custom field. Finish the current group before reporting a partial save.
+    for (let i = 0; i < changed.length; i += 4) {
+      check();
+      const results = await Promise.allSettled(changed.slice(i, i + 4).map(async ({ id, Position }) => {
+        forgetNativeSnapshot(id);
+        const { d } = await client.patch<EntryRow>({ idOrPath: id, content: { Position }, requestInit,
+          oDataOptions: { metadata: 'no', select: ['Id', 'Position'] } });
+        if (d.Id !== id || d.Position !== Position) throw new UnconfirmedWrite();
+      }));
+      if (results.some(result => result.status === 'rejected')) throw new UnconfirmedWrite();
+    }
+  });
+  return entries.map((entry, i) => entry.position === i + 1 ? entry : { ...entry, position: i + 1, revision: undefined });
+}
+
+export async function deleteEditorContent(target: { id: number; type?: string; path?: string }) {
+  const id = assertId(target.id);
+  const check = captureOperationContext();
+  const { d } = await reader.load<Row>({ idOrPath: id, requestInit: { cache: 'no-store' },
+    oDataOptions: { metadata: 'no', select: ['Id', 'Type', 'Path'] } });
+  assertMembership(d, projectPaths(environment.projectRoot));
+  if (d.Id !== id || d.Path !== target.path || d.Type !== target.type) {
+    throw new Error('The selected item changed. Reload before deleting it.');
+  }
+  if (d.Type === 'MediaItem' || d.Type === 'BookMediaItem') {
+    const references = await reader.loadCollection({ path: environment.projectRoot,
+      oDataOptions: { metadata: 'no', query: '+TypeIs:TimelineEntry +MediaItem:' + id + ' .AUTOFILTERS:OFF .LIFESPAN:OFF',
+        top: 1, select: ['Id'] }, requestInit: { cache: 'no-store' } });
+    if (references.d.results.length) throw new Error('Remove the item from its timelines before deleting it.');
+  }
+  check();
+  await withEditorClient(async client => {
+    const { d } = await client.delete({ idOrPath: id, permanent: false, requestInit });
+    if (d.errors?.length || d.results.length !== 1 || d.results[0].Id !== id) throw new UnconfirmedWrite();
+  }, id);
 }

@@ -1,3 +1,5 @@
+import { saveMedia } from '../services/snMediaEditor';
+import { uploadMediaCover } from '../services/snCover';
 import { useState, useEffect, useRef } from 'react';
 import { TimelineEntryService } from '../services/timelineEntryService';
 import type { TimelineEntry } from '../services/timelineEntryService';
@@ -118,7 +120,7 @@ export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, o
   };
 
   const handleSaveMedia = async () => {
-    if (!entry?.mediaItem) return;
+    if (!entry?.mediaItem || loading || unconfirmed) return;
     const checkContext = captureOperationContext();
 
     setLoading(true);
@@ -140,6 +142,15 @@ export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, o
       }
       const hasChanges = Object.keys(mediaItemData).length > 0;
       const hasUpload = coverImageMode === 'binary' && coverImageFile !== null;
+      if (directEditor()) {
+        if (hasChanges) await saveMedia(entry.mediaItem, mediaItemData);
+        checkContext();
+        if (hasUpload && coverImageFile) await uploadMediaCover(entry.mediaItem, coverImageFile);
+        checkContext();
+        if (hasChanges || hasUpload) await onSave();
+        onClose();
+        return;
+      }
       if ((hasChanges || hasUpload) && !mediaRevision.current) throw new Error('Reload this media item before editing; its content revision is unavailable.');
       const operations: Operation[] = [];
       if (hasChanges) operations.push({ target: entry.mediaItem.Id, action: 'update' });
@@ -159,6 +170,7 @@ export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, o
       await onSave();
       onClose();
     } catch (error) {
+      if (error instanceof UnconfirmedWrite) setUnconfirmed(true);
       setError(error instanceof Error ? error.message : 'Failed to update media item');
     } finally {
       setLoading(false);

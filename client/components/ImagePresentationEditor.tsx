@@ -13,18 +13,18 @@ import { NativeApiError, type NativeSnapshot } from '../services/nativeApi';
 import './ImagePresentationEditor.css';
 
 export interface ImageCandidate { id: number; title: string; url: string; image?: ImageDescriptor; }
-interface Props { ownerId: number; kind: 'timeline-composite' | 'media-sizes'; candidates: ImageCandidate[]; originalStored?: boolean; onSaved: (owner: NativeSnapshot) => void | Promise<void>; }
+interface Props { allowOriginalUpload?: boolean; ownerId: number; kind: 'timeline-composite' | 'media-sizes'; candidates: ImageCandidate[]; originalStored?: boolean; onSaved: (owner: NativeSnapshot) => void | Promise<void>; }
 const size = (bytes: number) => `${(bytes / 1024).toFixed(1)} KB`;
 
-export function ImagePresentationEditor({ ownerId, kind, candidates, originalStored, onSaved }: Props) {
+export function ImagePresentationEditor({ allowOriginalUpload, ownerId, kind, candidates, originalStored, onSaved }: Props) {
   const auth = useSharedAuth();
   const [permissionEpoch, setPermissionEpoch] = useState(0);
   useEffect(() => subscribePermissions(() => setPermissionEpoch(value => value + 1)), []);
   const subject = JSON.stringify([ownerId, kind, auth.accessToken, auth.user?.Id, auth.user?.sub, auth.isLoading, permissionEpoch]);
-  return <ImagePresentationEditorSession key={subject} ownerId={ownerId} kind={kind} candidates={candidates} originalStored={originalStored} onSaved={onSaved} />;
+  return <ImagePresentationEditorSession key={subject} allowOriginalUpload={allowOriginalUpload} ownerId={ownerId} kind={kind} candidates={candidates} originalStored={originalStored} onSaved={onSaved} />;
 }
 
-function ImagePresentationEditorSession({ ownerId, kind, candidates, originalStored = true, onSaved }: Props) {
+function ImagePresentationEditorSession({ allowOriginalUpload = true, ownerId, kind, candidates, originalStored = true, onSaved }: Props) {
   const media = kind === 'media-sizes';
   const [ready, setReady] = useState(false), [unavailable, setUnavailable] = useState(false);
   const [current, setCurrent] = useState<ImagePresentation>();
@@ -204,7 +204,7 @@ function ImagePresentationEditorSession({ ownerId, kind, candidates, originalSto
         {!!selected.length && <ol className="image-editor-order">{selected.map((id, index) => <li key={id}>{unique.find(candidate => candidate.id === id)?.title || `Media #${id}`}<button type="button" aria-label="Move poster left" disabled={busy || !!intent.current || index === 0} onClick={() => { const ids = [...selected]; [ids[index - 1], ids[index]] = [ids[index], ids[index - 1]]; changeSelection(ids); }}>←</button><button type="button" aria-label="Move poster right" disabled={busy || !!intent.current || index === selected.length - 1} onClick={() => { const ids = [...selected]; [ids[index + 1], ids[index]] = [ids[index], ids[index + 1]]; changeSelection(ids); }}>→</button><button type="button" aria-label="Remove poster" disabled={busy || !!intent.current} onClick={() => changeSelection(selected.filter(value => value !== id))}>Remove</button></li>)}</ol>}
       </>}
       {!generated && (!pool.length || media && !originalStored) && <p>Upload a PNG, JPEG or WebP original first. Linked images are preserved, but sizes are generated from originals stored in this repository.</p>}
-      {media && !originalStored && <div className="image-editor-toolbar"><label>Upload original <input type="file" accept="image/png,image/jpeg,image/webp" disabled={busy || originalPending} onChange={event => { const file = event.target.files?.[0]; if (file) void uploadOriginal(file); }} /></label><span>The selected original is saved immediately, without resizing.</span>{originalPending && <button type="button" disabled={busy} onClick={() => void uploadOriginal()}>Retry original upload</button>}</div>}
+      {media && !originalStored && allowOriginalUpload && <div className="image-editor-toolbar"><label>Upload original <input type="file" accept="image/png,image/jpeg,image/webp" disabled={busy || originalPending} onChange={event => { const file = event.target.files?.[0]; if (file) void uploadOriginal(file); }} /></label><span>The selected original is saved immediately, without resizing.</span>{originalPending && <button type="button" disabled={busy} onClick={() => void uploadOriginal()}>Retry original upload</button>}</div>}
       <div className={'image-editor-preview ' + (media ? 'media' : 'timeline')}>
         {previewUrl ? media ? <img src={previewUrl} alt="Generated image preview" />
           : <PosterFan source={previewUrl} count={preview!.set.recipe.sourceIds.length} label="Generated image preview" />

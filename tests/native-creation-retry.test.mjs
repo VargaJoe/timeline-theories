@@ -29,7 +29,7 @@ const displayUrl = compile('services/displayRepository.ts', {
   '@sensenet/client-core': file('node_modules/@sensenet/client-core/dist/cjs/index.js'), '../configuration': config,
 });
 const checkedUrl = compile('services/sensenet.ts', {
-  './displayRepository': displayUrl,
+  './displayRepository': displayUrl, './snEditor': moduleUrl('export const directEditor = () => false;'),
   '@sensenet/client-core': file('node_modules/@sensenet/client-core/dist/cjs/index.js'), '../configuration': config,
   './operationGuard.mjs': file('services/operationGuard.mjs'), './displayPermissions.mjs': file('services/displayPermissions.mjs'),
   './permissionRequest.mjs': file('services/permissionRequest.mjs'),

@@ -122,6 +122,7 @@ async function fixture({ mode = 'production', discovery = 'html', lookupError, r
     .replace("import { Repository } from '@sensenet/client-core';", 'const Repository=globalThis.__availabilityRepository;')
     .replace("import { repositoryUrl } from '../configuration';", 'const repositoryUrl=globalThis.__availabilityEnvironment.repositoryUrl;') + nonce);
   const senseSource = read('client/services/sensenet.ts')
+    .replace("import { directEditor } from './snEditor';", 'const directEditor = () => false;')
     .replaceAll("from './displayRepository'", 'from ' + JSON.stringify(displayUrl))
     .replace("import { Repository } from '@sensenet/client-core';", 'const Repository=globalThis.__availabilityRepository;')
     .replace("import { repositoryUrl, environment } from '../configuration';", 'const environment=globalThis.__availabilityEnvironment;const repositoryUrl=environment.repositoryUrl;')

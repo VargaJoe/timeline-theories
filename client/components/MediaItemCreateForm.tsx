@@ -1,10 +1,12 @@
 // src/client/components/MediaItemCreateForm.tsx
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { NativeCreationIntent } from '../services/nativeApi';
 import { MediaLibraryService, type CreateMediaItemRequest, type MediaItem } from '../services/mediaLibraryService';
 import { assertOperations, captureOperationContext, type Operation } from '../services/sensenet';
 import { mediaLibraryPath } from '../projectPaths';
-import { MEDIA_ITEM_CONTENT_TYPE } from '../contentTypes';
+import { BOOK_CONTENT_TYPE, MEDIA_ITEM_CONTENT_TYPE } from '../contentTypes';
+import { directEditor, UnconfirmedWrite } from '../services/snEditor';
+import { createMedia } from '../services/snMediaEditor';
 import { usePermissions } from '../hooks/usePermissions';
 
 interface MediaItemCreateFormProps {
@@ -15,7 +17,8 @@ interface MediaItemCreateFormProps {
 
 const MEDIA_TYPES = [
   'Movie',
-  'TVEpisode', 
+  'TVEpisode',
+  'TVSeason',
   'TVSeries',
   'Book',
   'Comic',
@@ -44,7 +47,11 @@ const GENRES = [
 const saveSeriesMetadata = (publisher: string, author?: string) => {
   if (publisher.trim()) {
     const seriesData = { publisher: publisher.trim(), author: author?.trim() || '', timestamp: Date.now() };
-    localStorage.setItem('timeline-theories-series-metadata', JSON.stringify(seriesData));
+    try {
+      localStorage.setItem('timeline-theories-series-metadata', JSON.stringify(seriesData));
+    } catch {
+      // Remembering defaults is optional after a confirmed create.
+    }
   }
 };
 
@@ -143,9 +150,8 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
   onCancel,
   requiredOperations = [],
 }) => {
-  const operations: Operation[] = [...requiredOperations, { target: mediaLibraryPath, action: 'create', contentType: MEDIA_ITEM_CONTENT_TYPE }];
-  const canCreate = usePermissions(operations);
-  const creation = useRef(new NativeCreationIntent());
+  const direct = directEditor();
+  const [creation] = useState(() => new NativeCreationIntent());
   const [formData, setFormData] = useState<CreateMediaItemRequest>({
     DisplayName: '',
     Description: '',
@@ -168,7 +174,11 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
     SeriesName: ''
   });
   
+  const contentType = formData.MediaType === 'Book' ? BOOK_CONTENT_TYPE : MEDIA_ITEM_CONTENT_TYPE;
+  const operations: Operation[] = [...requiredOperations, { target: mediaLibraryPath, action: 'create', contentType }];
+  const canCreate = usePermissions(operations);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
   const [validationErrors, setValidationErrors] = useState<Record<string, string>>({});
@@ -221,7 +231,7 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     
-    if (!validateForm()) {
+    if (!canCreate || isSubmitting || unconfirmed || success || !validateForm()) {
       return;
     }
     const checkContext = captureOperationContext();
@@ -230,9 +240,12 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
     setError(null);
 
     try {
-      await assertOperations(operations);
+      if (!direct) await assertOperations(operations);
       checkContext();
-      const mediaItem = await MediaLibraryService.createMediaItem(formData, creation.current);
+      const mediaItem = direct
+        ? await createMedia(formData, creation.name)
+        : await MediaLibraryService.createMediaItem(formData, creation);
+      checkContext();
       setSuccess(true);
       
       // Save series metadata for future book creation
@@ -240,11 +253,9 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
         saveSeriesMetadata(formData.Publisher, formData.Author);
       }
       
-      // Call success callback after a short delay to show success message
-      setTimeout(() => {
-        onSuccess?.(mediaItem);
-      }, 1500);
+      onSuccess?.(mediaItem);
     } catch (err) {
+      if (err instanceof UnconfirmedWrite) setUnconfirmed(true);
       console.error('Error creating media item:', err);
       setError(err instanceof Error ? err.message : 'An unexpected error occurred');
     } finally {
@@ -383,8 +394,8 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
           </div>
 
           {/* Dates */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 16 }}>
-            <div>
+          <div style={{ display: 'grid', gridTemplateColumns: direct ? '1fr 1fr' : '1fr 1fr 1fr', gap: 16 }}>
+            {!direct && <div>
               <label style={labelStyle}>Year</label>
               <input
                 type="number"
@@ -395,7 +406,7 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
                 style={inputStyle}
                 placeholder="2023"
               />
-            </div>
+            </div>}
 
             <div>
               <label style={labelStyle}>Release Date</label>
@@ -460,7 +471,7 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
                 placeholder="8"
                 min="0"
                 max="10"
-                step="0.1"
+                step="1"
               />
               {validationErrors.Rating && (
                 <div style={errorStyle}>{validationErrors.Rating}</div>
@@ -538,11 +549,12 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
                     />
                   </div>
                   <div>
-                    <label style={labelStyle}>Publication Year</label>
+                    <label style={labelStyle}>Publication Year{direct && ' *'}</label>
                     <input
                       type="number"
+                      required={direct}
                       value={formData.PublicationYear || ''}
-                      onChange={(e) => handleInputChange('PublicationYear', e.target.value)}
+                      onChange={(e) => handleInputChange('PublicationYear', e.target.value ? Number(e.target.value) : undefined)}
                       style={inputStyle}
                       placeholder="2024"
                       min="1000"
@@ -550,18 +562,19 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
                     />
                   </div>
                   <div>
-                    <label style={labelStyle}>Series Number</label>
+                    <label style={labelStyle}>Series Number{direct && ' *'}</label>
                     <input
                       type="number"
+                      required={direct}
                       value={formData.BookSeriesNumber || ''}
-                      onChange={(e) => handleInputChange('BookSeriesNumber', e.target.value)}
+                      onChange={(e) => handleInputChange('BookSeriesNumber', e.target.value ? Number(e.target.value) : undefined)}
                       style={inputStyle}
                       placeholder="1"
                       min="1"
                     />
                   </div>
                 </div>
-                <div>
+                {!direct && <div>
                   <label style={labelStyle}>Series Name</label>
                   <input
                     type="text"
@@ -570,7 +583,7 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
                     style={inputStyle}
                     placeholder="Series name (auto-detected if available)"
                   />
-                </div>
+                </div>}
               </div>
             </div>
           )}
@@ -589,7 +602,7 @@ export const MediaItemCreateForm: React.FC<MediaItemCreateFormProps> = ({
             )}
             <button
               type="submit"
-              disabled={isSubmitting || !canCreate}
+              disabled={isSubmitting || unconfirmed || !canCreate}
               style={isSubmitting ? buttonDisabledStyle : buttonPrimaryStyle}
             >
               {isSubmitting ? 'Creating...' : 'Create Media Item'}
