@@ -1,59 +1,57 @@
 import React, { lazy, Suspense, useState, useEffect } from 'react';
 import { PageHeader } from '../components/PageHeader';
 import { siteConfig } from '../configuration';
-import { loadBackgroundImage } from '../services/sensenet';
+import { captureOperationContext, loadBackgroundImage, subscribePermissions } from '../services/displayRepository';
 import { useParams, Link, useNavigate } from 'react-router-dom';
-import type { MediaItem } from '../services/mediaLibraryService';
-import { MediaLibraryService } from '../services/mediaLibraryService';
+import { getMediaCoverUrl, readMediaItemByName, type MediaDetail } from '../services/mediaReader';
+import { useEditorMode } from '../context/EditorMode';
 import { LazyImage } from '../components/LazyImage';
-import { PermissionContent } from '../components/PermissionContent';
 
-const ImagePresentationEditor = lazy(() => import('../components/ImagePresentationEditor').then(module => ({ default: module.ImagePresentationEditor })));
+const MediaImageTools = lazy(() => import('../components/MediaEditorActions').then(module => ({ default: module.MediaImageTools })));
 
 export const MediaItemViewPage: React.FC = () => {
   const [backgroundImageUrl, setBackgroundImageUrl] = useState<string | null>(null);
-  // Load background image (same as timeline pages)
-  useEffect(() => {
-    const loadBackground = async () => {
-      try {
-        const imageUrl = await loadBackgroundImage(siteConfig.headerBackgroundImagePath);
-        if (imageUrl) {
-          // Test if the image can be loaded by creating an Image object
-          const testImage = new window.Image();
-          testImage.onload = () => setBackgroundImageUrl(imageUrl);
-          testImage.onerror = () => setBackgroundImageUrl(null);
-          testImage.src = imageUrl;
-        } else {
-          setBackgroundImageUrl(null);
-        }
-      } catch {
-        setBackgroundImageUrl(null);
-      }
-    };
-    loadBackground();
-  }, []);
+  const editor = useEditorMode();
   const navigate = useNavigate();
   const { id: mediaName } = useParams();
-  const [mediaItem, setMediaItem] = useState<MediaItem | null>(null);
+  const [mediaItem, setMediaItem] = useState<MediaDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [permissionRevision, setPermissionRevision] = useState(0);
+
+  useEffect(() => subscribePermissions(() => {
+    setMediaItem(null);
+    setBackgroundImageUrl(null);
+    setLoading(true);
+    setPermissionRevision(value => value + 1);
+  }), []);
 
   useEffect(() => {
-    if (!mediaName) return;
-    const loadMediaItem = async () => {
-      try {
-        setLoading(true);
-        const item = await MediaLibraryService.getMediaItemByName(mediaName);
-        setMediaItem(item);
-      } catch (err) {
-        console.error('Failed to load media item:', err);
-        setError('This operation is unavailable with your current permissions.');
-      } finally {
-        setLoading(false);
-      }
+    let active = true;
+    void loadBackgroundImage(siteConfig.headerBackgroundImagePath).then(url => {
+      if (active) setBackgroundImageUrl(url);
+    }).catch(() => { if (active) setBackgroundImageUrl(null); });
+    return () => { active = false; };
+  }, [permissionRevision]);
+
+  useEffect(() => {
+    if (!mediaName) { setLoading(false); return; }
+    const controller = new AbortController();
+    const checkContext = captureOperationContext();
+    const active = () => {
+      if (controller.signal.aborted) return false;
+      try { checkContext(); return true; } catch { return false; }
     };
-    loadMediaItem();
-  }, [mediaName]);
+    setError('');
+    void readMediaItemByName(mediaName, controller.signal).then(item => {
+      if (active()) setMediaItem(item);
+    }).catch(() => {
+      if (active()) setError('This media item is unavailable.');
+    }).finally(() => {
+      if (active()) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [mediaName, permissionRevision]);
 
   const formatDate = (dateString: string) => {
     try {
@@ -157,35 +155,13 @@ export const MediaItemViewPage: React.FC = () => {
   }
 
   const externalLinks = getExternalLinks(mediaItem.ExternalLinks);
+  const coverUrl = getMediaCoverUrl(mediaItem);
 
-  // Header formatting logic
-  let headerTitle = mediaItem.Title || mediaItem.DisplayName;
-  let headerSubtitle = '';
-  // Normalize MediaType to string for robust comparison
-  let mediaTypeStr = '';
-  if (Array.isArray(mediaItem.MediaType)) {
-    mediaTypeStr = mediaItem.MediaType[0] || '';
-  } else if (typeof mediaItem.MediaType === 'string') {
-    mediaTypeStr = mediaItem.MediaType;
-  }
-  mediaTypeStr = mediaTypeStr.toLowerCase();
-
-  if (mediaTypeStr === 'tvepisode') {
-    // For episodes, show clean title with year, and subtitle with season/episode info
-    headerTitle = (mediaItem.Title || mediaItem.DisplayName) + (mediaItem.Year ? ` (${mediaItem.Year})` : '');
-    headerSubtitle = mediaItem.Subtitle || '';
-  } else if (mediaTypeStr === 'tvseason') {
-    // For seasons, show clean title with year, and subtitle with season info
-    headerTitle = (mediaItem.Title || mediaItem.DisplayName) + (mediaItem.Year ? ` (${mediaItem.Year})` : '');
-    headerSubtitle = mediaItem.Subtitle || '';
-  } else {
-    // For movies, books, etc., show clean title with year
-    headerTitle = (mediaItem.Title || mediaItem.DisplayName) + (mediaItem.Year ? ` (${mediaItem.Year})` : '');
-    headerSubtitle = '';
-  }
+  const headerTitle = (mediaItem.Title || mediaItem.DisplayName) + (mediaItem.Year ? ` (${mediaItem.Year})` : '');
+  const headerSubtitle = ['tvepisode', 'tvseason'].includes(mediaItem.MediaType.toLowerCase()) ? mediaItem.Subtitle || '' : '';
 
   return (
-    <PermissionContent operations={[{ target: mediaItem.Id, action: 'read' }]}>
+    <>
       <PageHeader
         title={headerTitle}
         subtitle={headerSubtitle}
@@ -249,9 +225,9 @@ export const MediaItemViewPage: React.FC = () => {
             position: 'relative',
             overflow: 'hidden',
           }}>
-            {(mediaItem.image && mediaItem.image.state !== 'legacy') || MediaLibraryService.getCoverImageUrl(mediaItem) ? (
+            {(mediaItem.image && mediaItem.image.state !== 'legacy') || coverUrl ? (
               <LazyImage
-                src={MediaLibraryService.getCoverImageUrl(mediaItem) || ''}
+                src={coverUrl}
                 image={mediaItem.image}
                 alt={mediaItem.DisplayName || 'Media cover'}
                 style={{
@@ -399,11 +375,9 @@ export const MediaItemViewPage: React.FC = () => {
                 </div>
               </div>
             )}
-            <PermissionContent operations={[{ target: mediaItem.Id, action: 'update' }]} fallback={null}>
-              <Suspense fallback={<p role="status">Loading image tools…</p>}><ImagePresentationEditor ownerId={mediaItem.Id} kind="media-sizes" originalStored={['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'].includes(mediaItem.CoverImageBin?.__mediaresource?.content_type || '')} candidates={[{ id: mediaItem.Id, title: mediaItem.DisplayName, url: `/api/v1/content/${mediaItem.Id}/cover`, image: mediaItem.image }]} onSaved={async () => {
-                setMediaItem(await MediaLibraryService.getMediaItem(mediaItem.Id));
-              }} /></Suspense>
-            </PermissionContent>
+            {editor && <Suspense fallback={<p role="status">Loading image tools…</p>}>
+              <MediaImageTools item={mediaItem} />
+            </Suspense>}
             {/* Metadata */}
             <div style={{ borderTop: '1px solid #e9ecef', marginTop: 24, paddingTop: 16, fontSize: 14, color: '#6c757d', display: 'flex', gap: 24 }}>
               <div>Created: {formatDate(mediaItem.CreationDate)}</div>
@@ -412,6 +386,6 @@ export const MediaItemViewPage: React.FC = () => {
           </div>
         </div>
       </div>
-    </PermissionContent>
+    </>
   );
 };

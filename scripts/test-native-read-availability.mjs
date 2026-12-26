@@ -95,15 +95,18 @@ async function fixture({ mode = 'production', discovery = 'html', lookupError, r
       if (this.configuration.token) value.Actions = permissionContent(value.Id).Actions;
       return response({ d: new URL(url).searchParams.has('query') ? { results: coverRows ?? [value] } : value });
     }
-    async json(url, init) { const result = await this.fetch(url, init); if (!result.ok) throw new Error('Permission denied by repository GET'); return result.json(); }
+    async json(url, init) { const result = await this.fetch(url, init); if (!result.ok) throw Object.assign(new Error('Permission denied by repository GET'), { statusCode: result.status }); return result.json(); }
     async load(options) {
-      return this.json(exactUrl(options.idOrPath) + '?$select=' + (options.oDataOptions?.select || []).join(',') + '&$top=1000', { method: 'GET' });
+      return this.json(exactUrl(options.idOrPath) + '?$select=' + (options.oDataOptions?.select || []).join(',') + '&$top=1000', { ...options.requestInit, method: 'GET' });
     }
     async loadCollection(options) {
-      return this.json(environment.repositoryUrl + '/odata.svc' + options.path + '?query=TypeIs%3AMediaItem&$top=100', { method: 'GET' });
+      const o = options.oDataOptions || {};
+      const params = new URLSearchParams({ query: o.query || 'TypeIs:MediaItem', $top: o.top || 100,
+        $select: (o.select || []).join(','), $expand: (o.expand || []).join(','), metadata: o.metadata || 'no' });
+      return this.json(environment.repositoryUrl + '/odata.svc' + options.path + '?' + params, { ...options.requestInit, method: 'GET' });
     }
     async patch(options) {
-      return this.json(environment.repositoryUrl + '/odata.svc/content(' + options.idOrPath + ')', { method: 'PATCH', body: JSON.stringify(options.content) });
+      return this.json(environment.repositoryUrl + '/odata.svc/content(' + options.idOrPath + ')', { ...options.requestInit, method: 'PATCH', body: JSON.stringify(options.content) });
     }
     async post(options) { return this.json(environment.repositoryUrl + '/odata.svc/content(' + options.parentPath + ')', { method: 'POST', body: JSON.stringify({ __ContentType: options.contentType, ...options.content }) }); }
     async delete(options) { return this.json(environment.repositoryUrl + '/odata.svc/Root/Content/DeleteBatch', { method: 'POST', body: JSON.stringify({ paths: [].concat(options.idOrPath), permanent: false }) }); }
@@ -115,7 +118,11 @@ async function fixture({ mode = 'production', discovery = 'html', lookupError, r
     .replace('import.meta.env.VITE_NATIVE_API_URL', 'undefined');
   const nativeUrl = compile(nativeSource + nonce);
   const native = await import(nativeUrl);
+  const displayUrl = compile(read('client/services/displayRepository.ts')
+    .replace("import { Repository } from '@sensenet/client-core';", 'const Repository=globalThis.__availabilityRepository;')
+    .replace("import { repositoryUrl } from '../configuration';", 'const repositoryUrl=globalThis.__availabilityEnvironment.repositoryUrl;') + nonce);
   const senseSource = read('client/services/sensenet.ts')
+    .replaceAll("from './displayRepository'", 'from ' + JSON.stringify(displayUrl))
     .replace("import { Repository } from '@sensenet/client-core';", 'const Repository=globalThis.__availabilityRepository;')
     .replace("import { repositoryUrl, environment } from '../configuration';", 'const environment=globalThis.__availabilityEnvironment;const repositoryUrl=environment.repositoryUrl;')
     .replace("from './operationGuard.mjs'", 'from ' + JSON.stringify(new URL('client/services/operationGuard.mjs', root).href))
@@ -145,59 +152,38 @@ function assertCompound(call, targets) {
   assert.doesNotMatch(url.pathname, /HasPermission/i);
 }
 async function main() {
-  await test('display-only covers use one exact authorized projection without editor snapshots or Open preflight', async () => {
-    const root = '/Root/Content/timelines';
-    const f = await fixture({ discovery: 'ready', token: '', coverRows: [{ Id: 3, Type: 'TimelineEntry', Path: root + '/Timelines/Conan the Barbarian/entry',
-      MediaItem: { Id: 4, Type: 'MediaItem', Path: root + '/MediaLibrary/media', CoverImageUrl: 'https://covers.test/cover.jpg' } }] });
-    const rows = await f.sense.readTimelineCoverReferences(f.environment.projectRoot + '/Timelines/Conan the Barbarian');
-    assert.equal(rows.length, 1);
-    assert.equal(f.rawCalls.length, 1, 'The projection GET itself enforces repository access');
+  const displayOptions = signal => ({
+    path: '/Root/Content/timelines/Timelines', requestInit: { signal },
+    oDataOptions: { query: '+TypeIs:TimelineEntry +Hidden:0', select: ['Id', 'MediaItem/Id'], expand: ['MediaItem'] },
+  });
+  for (const token of ['', 'reader']) await test('visitor collection and header use the SDK without editor enrichment (' + (token || 'anonymous') + ')', async () => {
+    const f = await fixture({ discovery: 'ready', token });
+    const data = await f.sense.reader.loadCollection(displayOptions());
+    assert.equal(data.d.results[0].Title, 'Raw permitted title');
+    assert.equal((await f.sense.reader.load({ idOrPath: 1, oDataOptions: { select: ['DisplayName'] } })).d.Title, 'Raw permitted title');
+    assert.equal(f.rawCalls.length, 2);
     const url = new URL(f.rawCalls[0].url);
-    assert.equal(decodeURIComponent(url.pathname), '/odata.svc' + f.environment.projectRoot + '/Timelines/Conan the Barbarian');
-    assert.equal(url.searchParams.get('$top'), '50');
     assert.equal(url.searchParams.get('$expand'), 'MediaItem');
-    assert.equal(url.searchParams.get('$select'), 'Id,Path,Name,Type,MediaItem/Id,MediaItem/Path,MediaItem/Type,MediaItem/CoverImageUrl,MediaItem/CoverImageBin');
+    assert.equal(url.searchParams.get('$select'), 'Id,MediaItem/Id');
+    assert.ok(f.rawCalls.every(row => row.method === 'GET' && !row.url.includes('Actions') && row.token === (token || undefined)));
     assert.equal(f.nativeCalls.length, 0);
     assert.equal(f.aclCalls.length, 0);
-    assert.equal(f.rawWrites.length, 0);
+    assert.equal(f.native.cachedNativeSnapshot(1), undefined);
   });
-  await test('cover projection rejects cross-project and wrong-type entries or expanded media', async () => {
-    const root = '/Root/Content/timelines';
-    const row = { Id: 3, Type: 'TimelineEntry', Path: root + '/Timelines/example/entry',
-      MediaItem: { Id: 4, Type: 'MediaItem', Path: root + '/MediaLibrary/media' } };
-    for (const entry of [
-      { ...row, Path: root + '/Timelines/other/entry' },
-      { ...row, Type: 'Folder' },
-      { ...row, MediaItem: { ...row.MediaItem, Path: '/Root/Content/other/MediaLibrary/media' } },
-      { ...row, MediaItem: { ...row.MediaItem, Type: 'Folder' } },
-      { ...row, MediaItem: 4 },
-    ]) {
-      const f = await fixture({ discovery: 'ready', token: '', coverRows: [entry] });
-      await assert.rejects(f.sense.readTimelineCoverReferences(root + '/Timelines/example'));
-    }
-  });
-  await test('cover projection fails closed on denied GET, invalid path and aborted view', async () => {
+  await test('denied or cancelled display reads do not trigger fallbacks', async () => {
     const f = await fixture({ discovery: 'ready', token: '', readAllowed: false });
-    const target = f.environment.projectRoot + '/Timelines/example';
-    await assert.rejects(f.sense.readTimelineCoverReferences(target));
-    assert.equal(f.rawCalls.length, 1, 'The denied exact projection is the only request');
-    assert.equal(new URL(f.rawCalls[0].url).searchParams.get('$expand'), 'MediaItem');
-    const count = f.rawCalls.length;
-    for (const path of [f.environment.projectRoot + '/MediaLibrary/example', target + '/child', target + '?query=x', target + '#fragment']) {
-      await assert.rejects(f.sense.readTimelineCoverReferences(path), /Invalid timeline cover target/);
-    }
-    assert.equal(f.rawCalls.length, count);
-    const allowed = await fixture({ discovery: 'ready', token: '' });
-    const controller = new AbortController(); controller.abort();
-    await assert.rejects(allowed.sense.readTimelineCoverReferences(target, controller.signal), error => error.name === 'AbortError');
-    assert.equal(allowed.rawCalls.length, 0);
+    await assert.rejects(f.sense.reader.loadCollection(displayOptions()), e => e.statusCode === 403);
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(f.sense.reader.loadCollection(displayOptions(controller.signal)), e => e.name === 'AbortError');
+    assert.equal(f.rawCalls.length, 1);
+    assert.equal(f.nativeCalls.length, 0);
   });
-  for (const change of ['identity', 'abort']) await test('cover projection discards an in-flight response after ' + change, async () => {
-    const root = '/Root/Content/timelines', target = root + '/Timelines/example';
-    const f = await fixture({ discovery: 'ready', coverRows: [{ Id: 3, Type: 'TimelineEntry', Path: target + '/entry' }] });
+  for (const change of ['identity', 'abort']) await test('display reads discard an in-flight response after ' + change, async () => {
+    const f = await fixture({ discovery: 'ready' });
     const gate = deferred(), controller = new AbortController();
     f.permissionState.beforeContent = () => gate.promise;
-    const pending = assert.rejects(f.sense.readTimelineCoverReferences(target, controller.signal),
+    const pending = assert.rejects(f.sense.reader.loadCollection(displayOptions(controller.signal)),
       error => change === 'abort' ? error.name === 'AbortError' : /context changed/i.test(error.message));
     await tick(); assert.equal(f.rawCalls.length, 1);
     if (change === 'abort') controller.abort(); else f.sense.setRepositoryAccessToken('next-cover-identity');
@@ -212,7 +198,7 @@ async function main() {
     const dispatch = {
       update: () => f.sense.repository.patch({ idOrPath: 1, content: { Title: 'No write' } }),
       create: () => f.sense.repository.post({ parentPath: 1, contentType: 'MediaItem', content: { Title: 'No write' } }),
-      upload: () => f.sense.uploadBinary(1, f.environment.repositoryUrl + '/odata.svc/content(5)/upload', new FormData()),
+      upload: () => f.sense.uploadBinary(1, new Blob(), 'cover.jpg'),
       delete: () => f.sense.repository.delete({ idOrPath: 1 }),
     };
     await assert.rejects(dispatch[operation.action](), /Permission denied/);
@@ -355,7 +341,7 @@ async function main() {
     assert.equal(await f.sense.canOperations([operation]), false);
     const dispatch = {
       update: () => f.sense.repository.patch({ idOrPath: 1, content: { Description: 'Denied' } }),
-      upload: () => f.sense.uploadBinary(1, f.environment.repositoryUrl + '/odata.svc/content(5)/upload', new FormData()),
+      upload: () => f.sense.uploadBinary(1, new Blob(), 'cover.jpg'),
       delete: () => f.sense.repository.delete({ idOrPath: 1 }),
       create: () => f.sense.repository.post({ parentPath: 1, contentType: 'MediaItem', content: {} }),
     };
@@ -594,6 +580,7 @@ async function main() {
   await test('an image draft interrupted by Cloudflare retains its exact generation and never automatically uploads or restarts it', async () => {
     const f = await fixture({ discovery: 'ready' }), original = globalThis.fetch, drafts = [];
     const imageSource = read('client/services/imageVariantService.ts')
+      .replace("'../utils/imageReadRetry'", JSON.stringify(compile(read('client/utils/imageReadRetry.ts'))))
       .replace("'../utils/posterStripLayout.mjs'", JSON.stringify(new URL('../client/utils/posterStripLayout.mjs', import.meta.url).href))
       .replace("import { environment } from '../configuration';", 'const environment=globalThis.__availabilityEnvironment;')
       .replace("from './nativeApi'", 'from ' + JSON.stringify(f.nativeUrl))

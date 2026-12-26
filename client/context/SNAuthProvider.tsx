@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { useSnAuth } from '@sensenet/sn-auth-react';
 import { SNAuthContext } from './authTypes';
 import { environment } from '../configuration';
-import { setRepositoryAccessToken } from '../services/sensenet';
+import { setRepositoryAccessToken } from '../services/displayRepository';
 export function SNAuthProvider({ children }: { children: ReactNode }) {
   const { user, externalLogin, logout, accessToken, isLoading, error } = useSnAuth();
   const processing = useRef(false);

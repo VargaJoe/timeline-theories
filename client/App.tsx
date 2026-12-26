@@ -1,8 +1,9 @@
-import { Fragment, useEffect, type ReactNode } from 'react';
+import { EditorModeProvider } from './context/EditorModeControls';
+import { Fragment, lazy, Suspense, useEffect, type ReactNode } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigationType, useParams } from 'react-router-dom';
 import { AppProviders } from './AppProviders';
 import { TopNavigationBar } from './components/TopNavigationBar';
-import { PermissionContent } from './components/PermissionContent';
+const PermissionContent = lazy(() => import('./components/PermissionContent').then(module => ({ default: module.PermissionContent })));
 import { environment } from './configuration';
 import { timelinesPath, mediaLibraryPath } from './projectPaths';
 import { useSharedAuth } from './context/useSharedAuth';
@@ -22,15 +23,15 @@ function EntryCreateRoute() {
   return <PermissionContent operations={[{ target, action: 'create', contentType: 'TimelineEntry' }]}><TimelineEntryCreatePage /></PermissionContent>;
 }
 
-import { TimelineCreatePage } from './pages/TimelineCreatePage';
-import { TimelineViewPage } from './pages/TimelineViewPage';
 import { TimelineListPage } from './pages/TimelineListPage.tsx';
-import MediaLibraryPage from './pages/MediaLibraryPage';
-import MediaItemCreatePage from './pages/MediaItemCreatePage';
-import { MediaItemViewPage } from './pages/MediaItemViewPage';
 import { OidcTokenInjector } from './components/OidcTokenInjector';
-import TimelineEntryCreatePage from './pages/TimelineEntryCreatePage';
-import AuthCallbackPage from './pages/AuthCallbackPage';
+const TimelineViewPage = lazy(() => import('./pages/TimelineViewPage').then(m => ({ default: m.TimelineViewPage })));
+const TimelineCreatePage = lazy(() => import('./pages/TimelineCreatePage').then(m => ({ default: m.TimelineCreatePage })));
+const MediaItemViewPage = lazy(() => import('./pages/MediaItemViewPage').then(m => ({ default: m.MediaItemViewPage })));
+const MediaLibraryPage = lazy(() => import('./pages/MediaLibraryPage'));
+const MediaItemCreatePage = lazy(() => import('./pages/MediaItemCreatePage'));
+const TimelineEntryCreatePage = lazy(() => import('./pages/TimelineEntryCreatePage'));
+const AuthCallbackPage = lazy(() => import('./pages/AuthCallbackPage'));
 
 function ScrollToTopOnRouteChange() {
   const location = useLocation();
@@ -55,13 +56,14 @@ function App() {
       <OidcTokenInjector />
       <BrowserRouter>
         <ScrollToTopOnRouteChange />
+        <IdentityBoundary><EditorModeProvider>
         <div style={{ minHeight: '100vh', background: '#f8f9fa' }}>
           <TopNavigationBar />
           {import.meta.env.DEV && <div role="status" style={{ padding: '8px 16px', fontSize: 12, background: environment.writable ? '#e9f5ec' : '#fff0ce', overflowWrap: 'anywhere' }}>
             {environment.mode} · {environment.writable ? 'Writes enabled' : 'Read only'} · Repository: {environment.repositoryUrl} · Auth: {environment.authority}
           </div>}
           <main>
-            <IdentityBoundary><Routes>
+            <Suspense fallback={<p role="status">Loading…</p>}><Routes>
               <Route path="/authentication/callback" element={<AuthCallbackPage />} />
               <Route path="/timelines" element={<TimelineListPage />} />
               <Route path="/timelines/:id" element={<TimelineViewPage />} />
@@ -85,9 +87,10 @@ function App() {
               />
               <Route path="/timelines/:timelineId/add-entry" element={<EntryCreateRoute />} />
               <Route path="*" element={<Navigate to="/timelines" />} />
-            </Routes></IdentityBoundary>
+            </Routes></Suspense>
           </main>
         </div>
+        </EditorModeProvider></IdentityBoundary>
       </BrowserRouter>
     </AppProviders>
   );

@@ -89,12 +89,12 @@ async function setup(t, extra = {}) {
   }
   function background(sent) { return new Request(sent.url, { method: 'POST', headers: sent.headers, body: sent.bytes }); }
   async function runNext() { const sent = invocations.shift(); assert.ok(sent); assert.equal((await app.handleBackgroundRequest(background(sent))).status, 204); return sent; }
-  async function finish(input) {
+  async function finish(input, token) {
     const response = await app.handleRequest(input);
     if (response.status !== 202) return response;
     const { job } = await response.clone().json();
     while (invocations.length) await runNext();
-    return app.handleRequest(request(`jobs/${job.id}`));
+    return app.handleRequest(request(`jobs/${job.id}`, { token }));
   }
   async function preview() {
     const current = await (await app.handleRequest(request('content/10'))).json(); assert.ok(current.data?.revision);
@@ -406,6 +406,33 @@ test('cancelled claimed apply rechecks cancellation before HTTPS PATCH dispatch'
   assert.equal(body.error?.code, 'job_cancelled'); assert.equal(state.patches, 0);
   assert.equal((await app.coordinator.inspect()).state, 'released');
   assert.deepEqual(await app.store.pendingMutations(), []);
+});
+
+for (const sameVersion of [false, true]) test('two editors preserve the first title even if VersionId ' +
+  (sameVersion ? 'is reused' : 'changes'), async t => {
+  const { finish, request, content, preview, state } = await setup(t);
+  const second = 'other-user';
+  const read = await finish(request('content/10', { token: second }), second);
+  const { data } = await read.json();
+  const initial = { Version: content.Version, VersionId: content.VersionId, ModificationDate: content.ModificationDate };
+  const firstPlan = await preview();
+  const secondPreview = await finish(request('plans', { token: second, method: 'POST', body: {
+    commands: [{ action: 'update', targetId: 10, expectedRevision: data.revision, fields: { Title: 'Stale' } }],
+  } }), second);
+  assert.equal(secondPreview.status, 200, await secondPreview.clone().text());
+  const secondPlan = await secondPreview.json();
+  const apply = (plan, token) => finish(request(`plans/${plan.id}/apply`, {
+    token, method: 'POST', body: {}, headers: { 'Idempotency-Key': 'edit-' + plan.id },
+  }), token);
+  const first = await apply(firstPlan, 'owner-user');
+  assert.equal(first.status, 200, await first.clone().text());
+  assert.equal(content.Title, 'Approved');
+  // Model an in-place save without advancing any system stamps.
+  if (sameVersion) Object.assign(content, initial);
+  const stale = await apply(secondPlan, second);
+  assert.equal(stale.status, 409, await stale.clone().text());
+  assert.equal(content.Title, 'Approved');
+  assert.equal(state.patches, 1);
 });
 
 test('successful apply persists replayable receipts and automatic job retry never repeats PATCH', async t => {

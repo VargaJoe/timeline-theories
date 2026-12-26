@@ -2,7 +2,7 @@ import { repository, assertOperations, captureOperationContext, patchContentWith
 import { mediaLibraryPath } from '../projectPaths';
 import { TIMELINE_ENTRY_CONTENT_TYPE } from '../contentTypes';
 import { singleChoice } from './contentValues';
-import { acknowledgeNativeCommands, applyNativeCommands, cachedNativeSnapshot, nativeSnapshot, NativeCreationIntent } from './nativeApi';
+import { acknowledgeNativeCommands, applyNativeCommands, cachedNativeSnapshot, nativeSnapshots, NativeCreationIntent } from './nativeApi';
 import type { ImageDescriptor } from '../utils/imageVariants';
 
 // Minimal MediaItem reference type for expanded reference
@@ -102,7 +102,7 @@ export class TimelineEntryService {
         },
       });
       results.push(...result.d.results);
-      if (result.d.results.length < 100) break;
+      if (result.d.results.length < 100 || (result.d.__count != null && results.length >= Number(result.d.__count))) break;
     }
     checkContext();
     return results.map((item: Record<string, unknown>) => {
@@ -211,10 +211,10 @@ export class TimelineEntryService {
     const commands = [{ action: 'order', timelineId, entries: members }];
     await applyNativeCommands(commands, checkContext);
     // The UI retains this list after save; attach each post-apply revision to the retained objects.
+    const refreshed = await nativeSnapshots(members.map(member => member.id));
+    checkContext();
     for (const [index, entry] of entries.entries()) {
-      const snapshot = await nativeSnapshot(Number(entry.id), { refresh: true });
-      checkContext();
-      entry.revision = snapshot.revision;
+      entry.revision = refreshed[index].revision;
       entry.position = index + 1;
     }
     acknowledgeNativeCommands(commands);

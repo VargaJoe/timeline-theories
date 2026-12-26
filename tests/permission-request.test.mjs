@@ -22,10 +22,10 @@ test('one compound permission GET succeeds and releases its deadline without ret
     response.setHeader('Content-Type', 'application/json');
     response.end(JSON.stringify({ d: { results: [{ Id: 3 }] } }));
   });
-  const rows = await fetchPermissionRows((url, init, awaitReady) => {
-    assert.equal(awaitReady, false); assert(init.signal instanceof AbortSignal);
-    return fetch(url, init);
-  }, url, 2000);
+  const rows = await fetchPermissionRows(async signal => {
+    assert(signal instanceof AbortSignal);
+    return (await fetch(url, { signal })).json();
+  }, 2000);
   assert.deepEqual(rows, [{ Id: 3 }]); assert.equal(calls, 1);
 });
 
@@ -36,26 +36,26 @@ for (const phase of ['headers', 'body']) test(`permission deadline covers a stal
     if (phase === 'body') { response.writeHead(200, { 'Content-Type': 'application/json' }); response.write('{"d":'); }
   });
   const start = Date.now();
-  await assert.rejects(fetchPermissionRows((url, init) => { signal = init.signal; return fetch(url, init); }, url, 150), /timed out/);
+  await assert.rejects(fetchPermissionRows(async s => { signal = s; return (await fetch(url, { signal })).json(); }, 150), /timed out/);
   assert(signal.aborted); assert.equal(calls, 1);
   assert(Date.now() - start < 2000, 'Bounded absolute deadline rather than indefinite socket inactivity');
 });
 
 test('even a non-cooperative transport cannot keep the UI pending past the deadline', async () => {
   let signal;
-  await assert.rejects(fetchPermissionRows((_url, init) => {
-    signal = init.signal; return new Promise(() => {});
-  }, 'https://repository.test/odata.svc', 20), /timed out/);
+  await assert.rejects(fetchPermissionRows(s => {
+    signal = s; return new Promise(() => {});
+  }, 20), /timed out/);
   assert(signal.aborted);
 });
 
 test('known forbidden or absent responses are denial; outages and invalid bodies remain unavailable', async () => {
   for (const status of [401, 403, 404, 429, 500, 503]) {
-    await assert.rejects(fetchPermissionRows(async () => new Response('{}', { status }), 'https://repository.test'), error =>
+    await assert.rejects(fetchPermissionRows(async () => { throw Object.assign(new Error('HTTP error'), { statusCode: status }); }), error =>
       error.permissionUnavailable === ![401, 403, 404].includes(status));
   }
   for (const body of ['not json', '{}', '{"d":{}}']) {
-    await assert.rejects(fetchPermissionRows(async () => new Response(body), 'https://repository.test'), error =>
+    await assert.rejects(fetchPermissionRows(async () => JSON.parse(body)), error =>
       error.permissionUnavailable !== false);
   }
 });

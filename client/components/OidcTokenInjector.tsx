@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useSharedAuth } from '../context/useSharedAuth';
-import { setRepositoryAccessToken } from '../services/sensenet';
+import { setRepositoryAccessToken } from '../services/displayRepository';
 
 export const OidcTokenInjector: React.FC = () => {
   // Use unified auth context

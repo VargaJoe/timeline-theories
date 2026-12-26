@@ -3,8 +3,7 @@ import { Link } from 'react-router-dom';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { LoginButton } from './LoginButton';
 import { siteConfig } from '../configuration';
-import { mediaLibraryPath } from '../projectPaths';
-import { usePermissions } from '../hooks/usePermissions';
+import { EditorModeButton } from '../context/EditorModeControls';
 
 
 export const TopNavigationBar: React.FC = () => {
@@ -16,7 +15,6 @@ export const TopNavigationBar: React.FC = () => {
   // Determine if user is authenticated
   const isAuthenticated = !!user;
   const profileName = [user?.DisplayName, user?.Name, user?.UserName, user?.name, user?.preferred_username, user?.Email, user?.email].find((value): value is string => typeof value === 'string' && value.length > 0) || 'User';
-  const canReadMedia = usePermissions([{ target: mediaLibraryPath, action: 'read' }]);
 
   return (
     <nav style={{
@@ -86,7 +84,6 @@ export const TopNavigationBar: React.FC = () => {
             Timelines
           </Link>
           
-          {canReadMedia && (
             <Link 
               to="/media-library" 
               style={{
@@ -103,7 +100,6 @@ export const TopNavigationBar: React.FC = () => {
             >
               Media Library
             </Link>
-          )}
 
           {/* Desktop User Profile/Login */}
           <div style={{
@@ -135,6 +131,7 @@ export const TopNavigationBar: React.FC = () => {
                 <span style={{ fontSize: '14px' }}>
                   {profileName}
                 </span>
+                <EditorModeButton />
                 <LoginButton />
               </div>
             ) : (
@@ -193,7 +190,6 @@ export const TopNavigationBar: React.FC = () => {
             Timelines
           </Link>
           
-          {canReadMedia && (
             <Link 
               to="/media-library" 
               style={{
@@ -209,7 +205,6 @@ export const TopNavigationBar: React.FC = () => {
             >
               Media Library
             </Link>
-          )}
 
           {/* Mobile User Profile/Login */}
           <div style={{
@@ -239,6 +234,7 @@ export const TopNavigationBar: React.FC = () => {
                 <span style={{ fontSize: '14px', flex: 1 }}>
                   {profileName}
                 </span>
+                <EditorModeButton />
                 <LoginButton />
               </div>
             ) : (

@@ -1,27 +1,26 @@
 import { routeSegment } from '../routeSegment.mjs';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { useSharedAuth } from '../context/useSharedAuth';
-import { getTimelines, getTimelineMediaCovers } from '../services/timelineService';
+import { getTimelines, getTimelineMediaCovers } from '../services/timelineReader';
 import type { Timeline } from '../services/timelineService';
 import { Link, useSearchParams } from 'react-router-dom';
 import { PageHeader } from '../components/PageHeader';
 import { MediaCoverMontage } from '../components/MediaCoverMontage';
 import { TimelineCover } from '../components/TimelineCover';
 import { CollectionPlaceholder } from '../components/CollectionPlaceholder';
-import { PermissionUnavailable } from '../components/PermissionUnavailable';
-import { captureOperationContext, loadBackgroundImage, subscribePermissions } from '../services/sensenet';
-import { createTimelineCoverLoader } from '../services/timelineCoverLoader';
+import { useListReturn } from '../hooks/useListReturn';
+import { useEditorMode } from '../context/EditorMode';
+import { captureOperationContext, loadBackgroundImage, subscribePermissions } from '../services/displayRepository';
 import { siteConfig } from '../configuration';
 import { timelinesPath } from '../projectPaths';
 import { TIMELINE_CONTENT_TYPE } from '../contentTypes';
-import { usePermissions, usePermissionState } from '../hooks/usePermissions';
+const PermissionContent = lazy(() => import('../components/PermissionContent').then(module => ({ default: module.PermissionContent })));
 
 export const TimelineListPage: React.FC = () => {
   // Handle authentication state - unified auth context
   const { user, accessToken, isLoading: authLoading } = useSharedAuth();
-  const readPermission = usePermissionState([{ target: timelinesPath, action: 'read' }]);
-  const canCreate = usePermissions([{ target: timelinesPath, action: 'create', contentType: TIMELINE_CONTENT_TYPE }]);
+  const editing = useEditorMode();
   const [searchParams, setSearchParams] = useSearchParams();
   
   const [loading, setLoading] = useState(true);
@@ -42,12 +41,17 @@ export const TimelineListPage: React.FC = () => {
   const [loadingMore, setLoadingMore] = useState(false);
   const [permissionRevision, setPermissionRevision] = useState(0);
   const [reloadRevision, setReloadRevision] = useState(0);
-  const currentView = useRef<{ loader: ReturnType<typeof createTimelineCoverLoader>; active: () => boolean } | null>(null);
-  useEffect(() => subscribePermissions(() => setPermissionRevision(value => value + 1)), []);
-  useEffect(() => {
-    if (readPermission !== 'allowed') { setLoadedTimelines([]); setMediaCovers({}); }
-  }, [readPermission, permissionRevision]);
-  const visibleTimelines = readPermission === 'allowed' ? loadedTimelines : [];
+  const currentView = useRef<{ signal: AbortSignal; enqueue: (cards: Timeline[]) => void; active: () => boolean } | null>(null);
+  useEffect(() => subscribePermissions(() => {
+    setLoadedTimelines([]);
+    setBackgroundImageUrl(null);
+    setMediaCovers({});
+    setHasMore(false);
+    setLoading(true);
+    setPermissionRevision(value => value + 1);
+  }), []);
+  const visibleTimelines = loadedTimelines;
+  const listReturn = useListReturn(siteConfig.timelineList.allViewPageSize, loadedTimelines.length, loading);
 
   const handleSortOrderChange = (newSortOrder: 'alphabetical' | 'created_desc') => {
     setSortOrder(newSortOrder);
@@ -80,11 +84,11 @@ export const TimelineListPage: React.FC = () => {
     setLoadingMore(true);
     try {
       const timelines = await getTimelines(!!user, characterFilter, loadedTimelines.length,
-        siteConfig.timelineList.allViewPageSize, sortOrder);
+        siteConfig.timelineList.allViewPageSize, sortOrder, view.signal);
       if (!view.active()) return;
       setLoadedTimelines(previous => [...previous, ...timelines]);
       setHasMore(timelines.length === siteConfig.timelineList.allViewPageSize);
-      view.loader.enqueue(timelines.filter(timeline => !timeline.coverImageUrl && (!timeline.image || timeline.image.state === 'legacy')));
+      view.enqueue(timelines);
     } catch (error) {
       if (view.active()) {
         console.error('Failed to load more timelines:', error);
@@ -96,30 +100,32 @@ export const TimelineListPage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!isInitialized || authLoading || readPermission !== 'allowed') return;
+    if (!isInitialized || authLoading) return;
     let disposed = false;
     const checkContext = captureOperationContext();
     const active = () => {
       if (disposed) return false;
       try { checkContext(); return true; } catch { return false; }
     };
-    const loader = createTimelineCoverLoader(
-      (timeline, signal) => getTimelineMediaCovers(`${timelinesPath}/${timeline.name}`, 4, signal),
-      (timeline, covers) => {
-        if (active()) setMediaCovers(previous => ({ ...previous, [timeline.id]: covers }));
-      },
-    );
-    currentView.current = { loader, active };
+    const controller = new AbortController();
+    const enqueue = (cards: Timeline[]) => {
+      void getTimelineMediaCovers(cards, controller.signal).then(covers => {
+        if (active()) setMediaCovers(previous => ({ ...previous, ...covers }));
+      }).catch(() => {
+        if (active()) setMediaCovers(previous => ({ ...previous, ...Object.fromEntries(cards.map(card => [card.id, []])) }));
+      });
+    };
+    currentView.current = { active, enqueue, signal: controller.signal };
     setLoading(true);
     setLoadingMore(false);
     setError('');
-    void getTimelines(!!user, characterFilter, 0, siteConfig.timelineList.allViewPageSize, sortOrder)
+    void getTimelines(!!user, characterFilter, 0, listReturn.top, sortOrder, controller.signal)
       .then(timelines => {
         if (!active()) return;
         setMediaCovers({});
         setLoadedTimelines(timelines);
-        setHasMore(timelines.length === siteConfig.timelineList.allViewPageSize);
-        loader.enqueue(timelines.filter(timeline => !timeline.coverImageUrl && (!timeline.image || timeline.image.state === 'legacy')));
+        setHasMore(timelines.length === listReturn.top);
+        enqueue(timelines);
       })
       .catch(error => {
         if (active()) {
@@ -127,13 +133,13 @@ export const TimelineListPage: React.FC = () => {
           setError('Failed to load timelines');
         }
       })
-      .finally(() => { if (active()) setLoading(false); });
+      .finally(() => { if (active()) { setLoading(false); } });
     return () => {
       disposed = true;
-      loader.dispose();
+      controller.abort();
       currentView.current = null;
     };
-  }, [characterFilter, sortOrder, isInitialized, user, accessToken, authLoading, permissionRevision, readPermission, reloadRevision]);
+  }, [characterFilter, sortOrder, isInitialized, user, accessToken, authLoading, permissionRevision, reloadRevision, listReturn.top]);
 
   // Sync characterFilter with URL parameters
   useEffect(() => {
@@ -149,7 +155,7 @@ export const TimelineListPage: React.FC = () => {
     let expectedFilter = 'a'; // Default
     if (filterParam === 'all') {
       expectedFilter = '';
-    } else if (filterParam && filterParam.length === 1) {
+    } else if (filterParam && /^[a-z#]$/i.test(filterParam)) {
       expectedFilter = filterParam;
     }
     
@@ -164,36 +170,12 @@ export const TimelineListPage: React.FC = () => {
 
   // Load background image from SenseNet
   useEffect(() => {
-    const loadBackground = async () => {
-      try {
-        const imageUrl = await loadBackgroundImage(siteConfig.headerBackgroundImagePath);
-        if (imageUrl) {
-          console.log('[TimelineListPage] Background image loaded:', imageUrl);
-          
-          // Test if the image can be loaded by creating an Image object
-          const testImage = new Image();
-          testImage.onload = () => {
-            console.log('[TimelineListPage] Background image successfully tested');
-            setBackgroundImageUrl(imageUrl);
-          };
-          testImage.onerror = (error) => {
-            console.error('[TimelineListPage] Background image failed to load:', error);
-            console.log('[TimelineListPage] Falling back to gradient background');
-            setBackgroundImageUrl(null); // This will trigger gradient fallback in PageHeader
-          };
-          testImage.src = imageUrl;
-        } else {
-          console.warn('[TimelineListPage] No background image URL received, using gradient fallback');
-          setBackgroundImageUrl(null); // This will trigger gradient fallback in PageHeader
-        }
-      } catch (error) {
-        console.error('[TimelineListPage] Error loading background image:', error);
-        setBackgroundImageUrl(null); // This will trigger gradient fallback in PageHeader
-      }
-    };
-    
-    loadBackground();
-  }, []);
+    let disposed = false;
+    void loadBackgroundImage(siteConfig.headerBackgroundImagePath).then(url => {
+      if (!disposed) setBackgroundImageUrl(url);
+    });
+    return () => { disposed = true; };
+  }, [permissionRevision]);
 
   return (
     <>
@@ -300,7 +282,7 @@ export const TimelineListPage: React.FC = () => {
               )}
             </select>
           </div>
-          {canCreate && (
+          {editing && <Suspense fallback={null}><PermissionContent fallback={null} operations={[{ target: timelinesPath, action: 'create', contentType: TIMELINE_CONTENT_TYPE }]}>
             <Link
               to="/create"
               style={{
@@ -325,21 +307,19 @@ export const TimelineListPage: React.FC = () => {
               </svg>
               Create Timeline
             </Link>
-          )}
+          </PermissionContent></Suspense>}
         </div>
       </PageHeader>
 
-      <div aria-label="Timelines" aria-busy={readPermission === 'checking' || (readPermission === 'allowed' && loading)} style={{ maxWidth: 1200, margin: '0 auto', padding: '0 20px 40px 20px' }}>
+      <div aria-label="Timelines" aria-busy={loading} style={{ maxWidth: 1200, margin: '0 auto', padding: '0 20px 40px 20px' }}>
         <div role="status" style={{ minHeight: 24, marginBottom: 8, color: '#52627a', fontSize: 14 }}>
-          {readPermission === 'checking' ? 'Checking access…' : readPermission === 'allowed' && loading ? (visibleTimelines.length ? 'Updating timelines…' : 'Loading timelines…') : ''}
+          {loading ? (visibleTimelines.length ? 'Updating timelines…' : 'Loading timelines…') : ''}
         </div>
         {error && <div role="alert" style={{ padding: 16, marginBottom: 16, background: '#fef2f2', color: '#b91c1c', borderRadius: 8 }}>
           {error}{visibleTimelines.length > 0 && ' Previously loaded timelines remain below.'}
           <button type="button" onClick={() => setReloadRevision(value => value + 1)} style={{ marginLeft: 16 }}>Try Again</button>
         </div>}
-        {readPermission === 'unavailable' ? <PermissionUnavailable />
-        : readPermission === 'denied' ? <p role="status">This operation is unavailable with your current permissions.</p>
-        : visibleTimelines.length === 0 && (loading || readPermission === 'checking') ? <CollectionPlaceholder kind="timeline" />
+        {visibleTimelines.length === 0 && loading ? <CollectionPlaceholder kind="timeline" />
         : visibleTimelines.length === 0 && error ? null
         : visibleTimelines.length === 0 ? (
           <div style={{
@@ -354,7 +334,7 @@ export const TimelineListPage: React.FC = () => {
             <p style={{ color: '#6c757d', marginBottom: 32, fontSize: 16 }}>
               It looks like there are no timelines available yet. 
             </p>
-            {canCreate && (
+            {editing && <Suspense fallback={null}><PermissionContent fallback={null} operations={[{ target: timelinesPath, action: 'create', contentType: TIMELINE_CONTENT_TYPE }]}>
               <Link 
                 to="/create" 
                 style={{
@@ -376,7 +356,7 @@ export const TimelineListPage: React.FC = () => {
                 </svg>
                 Create First Timeline
               </Link>
-            )}
+            </PermissionContent></Suspense>}
           </div>
         ) : (
           <>
@@ -410,7 +390,7 @@ export const TimelineListPage: React.FC = () => {
                     position: 'relative'
                   }}>
                     <Link 
-                      to={`/timelines/${pathSegment}`} 
+                      to={`/timelines/${pathSegment}`} onClick={listReturn.remember}
                       style={{ 
                         textDecoration: 'none',
                         color: 'inherit',

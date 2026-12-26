@@ -9,6 +9,8 @@
 
     /* Bundler mode */
     "moduleResolution": "bundler",
+    // client-core 4.2 does not expose its declarations in package exports.
+    "paths": { "@sensenet/client-core/types": ["./node_modules/@sensenet/client-core/dist/types/index.d.ts"] },
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",
