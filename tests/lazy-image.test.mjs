@@ -10,6 +10,7 @@ function compile(path, imports) {
     module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
   } }).outputText;
   for (const [name, target] of Object.entries(imports)) output = output.replaceAll(`from '${name}'`, `from '${target}'`).replaceAll(`from "${name}"`, `from '${target}'`);
+  if (imports?.['../services/nativeApi']) output = output.replaceAll("import('../services/nativeApi')", 'import(' + JSON.stringify(imports['../services/nativeApi']) + ')');
   return moduleUrl(output);
 }
 const react = moduleUrl(`
@@ -20,17 +21,18 @@ export default {};
 `);
 const jsx = moduleUrl("export const jsx=(type,props)=>({type,props}); export const jsxs=jsx;");
 const sensenet = moduleUrl(`
+export const readRepositoryBinary=(url,signal,token)=>fetch(url.href,{signal,headers:{Authorization:'Bearer '+token},credentials:'omit',redirect:'error',cache:'no-store'});
 export const subscribePermissions=listener=>{globalThis.__lazyState.listeners.add(listener); return ()=>globalThis.__lazyState.listeners.delete(listener);};
 export const captureOperationContext=()=>{const state=globalThis.__lazyState,epoch=state.epoch;return ()=>{if(epoch!==state.epoch)throw Error('context changed');};};
 `);
 const config = moduleUrl("export const repositoryUrl='https://repository.fixture.invalid'; export const siteConfig={imageCache:{concurrencyLimit:2}};");
 const native = moduleUrl('export const nativeResponse=(...args)=>globalThis.__lazyState.fetch(...args);');
-const loading = compile('utils/imageLoading.ts', { '../configuration': config, '../services/nativeApi': native, './imageReadRetry': imageReadRetryModuleUrl });
+const loading = compile('utils/imageLoading.ts', { '../services/displayRepository': sensenet, '../configuration': config, '../services/nativeApi': native, './imageReadRetry': imageReadRetryModuleUrl });
 const { imageRequestQueue } = await import(loading), queueRun = imageRequestQueue.run.bind(imageRequestQueue);
 imageRequestQueue.run = (work, signal) => { globalThis.__lazyState.queueSignals.push(signal); return queueRun(work, signal); };
 const variants = compile('utils/imageVariants.ts', { './posterStripLayout.mjs': new URL('../client/utils/posterStripLayout.mjs', import.meta.url).href });
 const { LazyImage } = await import(compile('components/LazyImage.tsx', {
-  react, 'react/jsx-runtime': jsx, '../services/sensenet': sensenet,
+  react, 'react/jsx-runtime': jsx, '../services/displayRepository': sensenet,
   '../context/useSharedAuth': moduleUrl('export const useSharedAuth=()=>globalThis.__lazyState.auth;'),
   '../utils/imageLoading': loading, '../utils/imageVariants': variants,
 }));
@@ -378,4 +380,19 @@ test('a retained retry action cannot cross identity invalidation or component un
     const currentRetry = find(tree, 'button'); assert(currentRetry); ui.unmount(); currentRetry.props.onClick(click); await tick();
     assert.equal(state.requests.length, 2); assert(state.queueSignals[1].aborted);
   } finally { ui.unmount(); state.restore(); }
+});
+
+test('duplicate visible occurrences share bytes until the last occurrence is released', async () => {
+  const state = fixture();
+  const first = host(() => LazyImage({ image: descriptor }), state.target);
+  const second = host(() => LazyImage({ image: descriptor }), state.target);
+  try {
+    first.flush(); state.visible(); await settle(first);
+    second.flush(); state.visible(); await settle(second);
+    assert.equal(state.requests.length, 1);
+    first.unmount();
+    assert.equal(state.requests[0].options.signal.aborted, false);
+    state.requests[0].resolve(new Response('shared image'));
+    assert.ok(find(await settle(second), 'img'));
+  } finally { second.unmount(); state.restore(); }
 });

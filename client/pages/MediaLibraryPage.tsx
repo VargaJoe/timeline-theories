@@ -1,19 +1,18 @@
 import { routeSegment } from '../routeSegment.mjs';
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { MediaLibraryService, type MediaItem } from '../services/mediaLibraryService';
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { useListReturn } from '../hooks/useListReturn';
+import { Link, useSearchParams } from 'react-router-dom';
+import { readMediaCards, getMediaCoverUrl, type MediaCard } from '../services/mediaReader';
+import { useEditorMode } from '../context/EditorMode';
 import { PageHeader } from '../components/PageHeader';
 import { CollectionPlaceholder } from '../components/CollectionPlaceholder';
-import { PermissionUnavailable } from '../components/PermissionUnavailable';
 import { LazyImage } from '../components/LazyImage';
-import { BookImportDialog } from '../components/BookImportDialog';
-import { MediaItemEditDialog } from '../components/MediaItemEditDialog';
 import { siteConfig } from '../configuration';
-import { loadBackgroundImage, assertOperations, captureOperationContext, subscribePermissions } from '../services/sensenet';
-import { mediaLibraryPath } from '../projectPaths';
-import { MEDIA_ITEM_CONTENT_TYPE } from '../contentTypes';
-import { usePermissions, usePermissionState } from '../hooks/usePermissions';
-import { PermissionContent } from '../components/PermissionContent';
+import { loadBackgroundImage, captureOperationContext, subscribePermissions } from '../services/displayRepository';
+
+const MediaCreateAccess = lazy(() => import('../components/MediaEditorActions').then(module => ({ default: module.MediaCreateAccess })));
+const MediaCardActions = lazy(() => import('../components/MediaEditorActions').then(module => ({ default: module.MediaCardActions })));
+const BookImportDialog = lazy(() => import('../components/BookImportDialog').then(module => ({ default: module.BookImportDialog })));
 
 // Media types from MediaItem content type definition (see deployment/contenttypes/MediaItem.xml)
 const MEDIA_TYPES = [
@@ -30,126 +29,102 @@ const MEDIA_TYPES = [
 
 
 export default function MediaLibraryPage() {
-  // Use unified auth context
-  const readPermission = usePermissionState([{ target: mediaLibraryPath, action: 'read' }]);
-  const canCreate = usePermissions([{ target: mediaLibraryPath, action: 'create', contentType: MEDIA_ITEM_CONTENT_TYPE }]);
-  const navigate = useNavigate();
+  const editor = useEditorMode();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [backgroundImageUrl, setBackgroundImageUrl] = useState<string | null>(null);
 
   // ABC pagination state
-  const [characterFilter, setCharacterFilter] = useState<string>('a');
-  const [loadedMediaItems, setLoadedMediaItems] = useState<MediaItem[]>([]);
+  const [params, setParams] = useSearchParams();
+  const appliedSearchQuery = params.get('q') || '';
+  const filter = params.get('filter')?.toLowerCase();
+  const characterFilter = appliedSearchQuery || filter === 'all' ? '' : filter && /^[a-z#]$/.test(filter) ? filter : 'a';
+  const [visibleMediaItems, setLoadedMediaItems] = useState<MediaCard[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const requests = useRef({ generation: 0 }).current;
+  const request = useRef<AbortController | null>(null);
   const [permissionRevision, setPermissionRevision] = useState(0);
-  useEffect(() => subscribePermissions(() => setPermissionRevision(value => value + 1)), []);
-  const visibleMediaItems = readPermission === 'allowed' ? loadedMediaItems : [];
 
   // Search state
-  const [searchQuery, setSearchQuery] = useState('');
-  const [appliedSearchQuery, setAppliedSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState(appliedSearchQuery);
+  useEffect(() => setSearchQuery(appliedSearchQuery), [appliedSearchQuery]);
+  const listReturn = useListReturn(siteConfig.timelineList.allViewPageSize, visibleMediaItems.length, loading);
 
-  // Edit dialog state
-  const [showEditDialog, setShowEditDialog] = useState(false);
-  const [editingItem, setEditingItem] = useState<MediaItem | null>(null);
   const [showBookImportDialog, setShowBookImportDialog] = useState(false);
-  useEffect(() => {
-    if (readPermission !== 'allowed') {
-      setLoadedMediaItems([]);
-      setShowEditDialog(false); setEditingItem(null); setShowBookImportDialog(false);
-    }
-  }, [readPermission, permissionRevision]);
+  useEffect(() => { if (!editor) setShowBookImportDialog(false); }, [editor]);
+  useEffect(() => subscribePermissions(() => {
+    request.current?.abort();
+    setLoadedMediaItems([]);
+    setBackgroundImageUrl(null);
+    setShowBookImportDialog(false);
+    setHasMore(false);
+    setLoading(true);
+    setPermissionRevision(value => value + 1);
+  }), []);
 
-  // Load background image (same as timeline/media item pages)
   useEffect(() => {
-    const loadBackground = async () => {
-      try {
-        const imageUrl = await loadBackgroundImage(siteConfig.headerBackgroundImagePath);
-        if (imageUrl) {
-          // Test if the image can be loaded by creating an Image object
-          const testImage = new window.Image();
-          testImage.onload = () => setBackgroundImageUrl(imageUrl);
-          testImage.onerror = () => setBackgroundImageUrl(null);
-          testImage.src = imageUrl;
-        } else {
-          setBackgroundImageUrl(null);
-        }
-      } catch {
-        setBackgroundImageUrl(null);
-      }
-    };
-    loadBackground();
-  }, []);
+    let active = true;
+    void loadBackgroundImage(siteConfig.headerBackgroundImagePath).then(url => {
+      if (active) setBackgroundImageUrl(url);
+    }).catch(() => { if (active) setBackgroundImageUrl(null); });
+    return () => { active = false; };
+  }, [permissionRevision]);
 
   const loadMediaItems = useCallback(async (reset: boolean = false, customSkip?: number) => {
-    if (readPermission !== 'allowed') return;
-    const generation = reset ? ++requests.generation : requests.generation;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     const checkContext = captureOperationContext();
     const active = () => {
-      if (generation !== requests.generation) return false;
+      if (controller.signal.aborted) return false;
       try { checkContext(); return true; } catch { return false; }
     };
     try {
       if (reset) {
         setLoading(true);
         setLoadingMore(false);
-      }
+      } else setLoadingMore(true);
       setError('');
-      
+
       const skip = customSkip ?? 0;
-      const items = await MediaLibraryService.getMediaItems(
-        characterFilter, 
-        appliedSearchQuery, 
-        skip, 
-        siteConfig.timelineList.allViewPageSize
+      const limit = reset ? listReturn.top : siteConfig.timelineList.allViewPageSize;
+      const items = await readMediaCards(
+        characterFilter, appliedSearchQuery, skip, limit, controller.signal
       );
       if (!active()) return;
-      
+
       if (reset) {
         setLoadedMediaItems(items);
       } else {
         setLoadedMediaItems(prev => [...prev, ...items]);
       }
-      setHasMore(items.length === siteConfig.timelineList.allViewPageSize);
+      setHasMore(items.length === limit);
     } catch (err) {
       if (!active()) return;
       console.error('Error loading media items:', err);
       setError('Failed to load media items. Please check your connection and try again.');
     } finally {
-      if (reset && active()) {
+      if (active()) {
         setLoading(false);
+        setLoadingMore(false);
       }
     }
-  }, [characterFilter, appliedSearchQuery, readPermission, requests]);
+  }, [characterFilter, appliedSearchQuery, listReturn.top]);
 
   useEffect(() => {
     void loadMediaItems(true);
-    return () => { requests.generation++; };
-  }, [loadMediaItems, permissionRevision, requests]);
+    return () => request.current?.abort();
+  }, [loadMediaItems, permissionRevision]);
 
-  const loadMoreMediaItems = async () => {
+  const loadMoreMediaItems = () => {
     if (error || loading || loadingMore || !hasMore) return;
-    
-    setLoadingMore(true);
-    const generation = requests.generation;
-    try {
-      await loadMediaItems(false, loadedMediaItems.length);
-    } catch (error) {
-      console.error('Failed to load more media items:', error);
-      setError('Failed to load more media items');
-    } finally {
-      if (generation === requests.generation) setLoadingMore(false);
-    }
+    void loadMediaItems(false, visibleMediaItems.length);
   };
 
   const handleCharacterFilterChange = (character: string) => {
     if (character === characterFilter && appliedSearchQuery === '') return;
     setLoading(true);
-    setCharacterFilter(character);
-    setAppliedSearchQuery(''); // Clear search when changing character filter
+    setParams(new URLSearchParams({ filter: character || 'all' }));
     setSearchQuery('');
     setLoadingMore(false);
   };
@@ -157,41 +132,13 @@ export default function MediaLibraryPage() {
   const handleSearch = () => {
     if (appliedSearchQuery === searchQuery && characterFilter === '') return;
     setLoading(true);
-    setAppliedSearchQuery(searchQuery);
-    setCharacterFilter(''); // Clear character filter when searching
+    setParams(new URLSearchParams(searchQuery ? { q: searchQuery } : { filter: 'all' }));
     setLoadingMore(false);
   };
 
   const handleSearchKeyPress = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {
       handleSearch();
-    }
-  };
-
-  const handleEditItem = (item: MediaItem, e: React.MouseEvent) => {
-    e.stopPropagation(); // Prevent navigation to item detail page
-    setEditingItem(item);
-    setShowEditDialog(true);
-  };
-
-  const handleEditSave = (updatedItem: MediaItem) => {
-    // Update the item in the local state
-    setLoadedMediaItems(prev => prev.map(item => 
-      item.Id === updatedItem.Id ? updatedItem : item
-    ));
-  };
-
-  const handleDeleteItem = async (item: MediaItem, event: React.MouseEvent) => {
-    event.stopPropagation();
-    const checkContext = captureOperationContext();
-    if (!window.confirm(`Delete "${item.DisplayName}" from the media library?`)) return;
-    try {
-      await assertOperations([{ target: item.Id, action: 'delete' }]);
-      checkContext();
-      await MediaLibraryService.deleteMediaItem(item.Id);
-      setLoadedMediaItems(previous => previous.filter(media => media.Id !== item.Id));
-    } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Failed to delete media item.');
     }
   };
 
@@ -212,33 +159,15 @@ export default function MediaLibraryPage() {
     }
   };
 
-  // Normalize MediaType to string for filtering and display
-  function normalizeMediaType(val: unknown): string {
-    if (Array.isArray(val)) return val[0] || '';
-    if (typeof val === 'string') return val;
-    return '';
-  }
-
-  // Normalize Genre to string for filtering
-  function normalizeGenre(val: unknown): string {
-    if (Array.isArray(val)) return val[0] || '';
-    if (typeof val === 'string') return val;
-    return '';
-  }
-
-
-
-
   return (
     <>
       <PageHeader
         title="Media Library"
-        subtitle="Browse and manage your global media collection."
+        subtitle={editor ? "Browse and manage your global media collection." : "Browse the media collection."}
         backgroundImage={backgroundImageUrl || undefined}
         overlayOpacity={siteConfig.headerOverlayOpacity}
       >
-        {canCreate && (
-          <>
+        {editor && <Suspense fallback={null}><MediaCreateAccess>
             <Link
               to="/media-library/create"
               style={{
@@ -274,10 +203,9 @@ export default function MediaLibraryPage() {
               Import Books
             </button>
             <span style={{ color: '#fff', marginLeft: 16, fontWeight: 400 }}>
-              {canCreate && <>or <Link to="/media-library/create" style={{ color: '#fff', fontWeight: 500, textDecoration: 'underline' }}>add a new item</Link>.</>}
+              or <Link to="/media-library/create" style={{ color: '#fff', fontWeight: 500, textDecoration: 'underline' }}>add a new item</Link>.
             </span>
-          </>
-        )}
+        </MediaCreateAccess></Suspense>}
       </PageHeader>
       <div style={{ maxWidth: 1200, margin: '0 auto', padding: 20 }}>
 
@@ -393,13 +321,11 @@ export default function MediaLibraryPage() {
         </div>
       )}
 
-      <div aria-label="Media items" aria-busy={readPermission === 'checking' || (readPermission === 'allowed' && loading)}>
+      <div aria-label="Media items" aria-busy={loading}>
       <div role="status" style={{ minHeight: 24, marginBottom: 8, color: '#52627a', fontSize: 14 }}>
-        {readPermission === 'checking' ? 'Checking access…' : readPermission === 'allowed' && loading ? (visibleMediaItems.length ? 'Updating media library…' : 'Loading media library…') : ''}
+        {loading ? (visibleMediaItems.length ? 'Updating media library…' : 'Loading media library…') : ''}
       </div>
-      {readPermission === 'unavailable' ? <PermissionUnavailable />
-      : readPermission === 'denied' ? <p role="status">This operation is unavailable with your current permissions.</p>
-      : visibleMediaItems.length === 0 && (loading || readPermission === 'checking') ? <CollectionPlaceholder kind="media" />
+      {visibleMediaItems.length === 0 && loading ? <CollectionPlaceholder kind="media" />
       : visibleMediaItems.length === 0 && error ? null
       : visibleMediaItems.length === 0 ? (
         <div style={{
@@ -411,11 +337,11 @@ export default function MediaLibraryPage() {
         }}>
           <h3 style={{ marginBottom: 16, color: '#495057', fontSize: 18, fontWeight: 600 }}>No media items found</h3>
           <p style={{ color: '#6c757d', marginBottom: 24 }}>
-            {appliedSearchQuery || characterFilter !== 'a'
+            {!editor || appliedSearchQuery || characterFilter !== 'a'
               ? 'Try adjusting your search criteria.' 
               : 'Get started by adding your first media item.'}
           </p>
-          {canCreate && (
+          {editor && <Suspense fallback={null}><MediaCreateAccess>
             <Link 
               to="/media-library/create"
               style={{
@@ -430,23 +356,22 @@ export default function MediaLibraryPage() {
             >
               Add Media Item
             </Link>
-          )}
+          </MediaCreateAccess></Suspense>}
         </div>
       ) : (
         <>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 20, opacity: loading ? 0.65 : 1, transition: 'opacity 120ms ease' }}>
             {visibleMediaItems.map((item) => {
               const externalLinks = getExternalLinks(item.ExternalLinks);
+              const coverUrl = getMediaCoverUrl(item);
               return (
-                // MagicUI card effect placeholder (replace with real import/use)
-                <PermissionContent key={item.Id} operations={[{ target: item.Id, action: 'read' }]} fallback={null}>
-                <div key={item.Id} style={{ position: 'relative', background: 'transparent', border: 'none', boxShadow: 'none', padding: 0, borderRadius: 16, overflow: 'visible', cursor: 'pointer' }} onClick={() => navigate(`/media-library/${routeSegment(item.Name)}`)}>
+                <div key={item.Id}>
                   <div style={{ background: '#fff', borderRadius: 16, boxShadow: '0 2px 8px rgba(42,77,143,0.10)', overflow: 'hidden', display: 'flex', flexDirection: 'column', alignItems: 'center', minHeight: 320, border: '1px solid #e9ecef', transition: 'box-shadow 0.2s', position: 'relative' }}>
                     {/* Cover image top, portrait aspect ratio */}
-                    {MediaLibraryService.getCoverImageUrl(item) && (
+                    {((item.image && item.image.state !== 'legacy') || coverUrl) && (
                       <LazyImage
                         image={item.image}
-                        src={MediaLibraryService.getCoverImageUrl(item)!}
+                        src={coverUrl}
                         alt={item.DisplayName + ' cover'}
                         style={{
                           width: 120,
@@ -474,7 +399,10 @@ export default function MediaLibraryPage() {
                         wordBreak: 'break-word',
                         lineHeight: 1.2
                       }}>
-                        {item.Title || item.DisplayName}
+                        <Link onClick={listReturn.remember} to={`/media-library/${routeSegment(item.Name)}`} style={{ color: 'inherit', textDecoration: 'none' }}>
+                          <span aria-hidden style={{ position: 'absolute', inset: 0 }} />
+                          {item.Title || item.DisplayName}
+                        </Link>
                       </h3>
                       <div style={{ display: 'flex', gap: 8, marginBottom: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
                         <span style={{
@@ -486,7 +414,7 @@ export default function MediaLibraryPage() {
                         fontWeight: 500
                       }}>
                         {(() => {
-                          const mt = normalizeMediaType(item.MediaType);
+                          const mt = item.MediaType;
                           const found = MEDIA_TYPES.find(t => t.value === mt.toLowerCase());
                           return found ? found.label : mt;
                         })()}
@@ -500,7 +428,7 @@ export default function MediaLibraryPage() {
                           fontSize: 12,
                           fontWeight: 500
                         }}>
-                          {normalizeGenre(item.Genre)}
+                          {item.Genre}
                         </span>
                       )}
                     </div>
@@ -525,8 +453,8 @@ export default function MediaLibraryPage() {
                               href={url as string}
                               target="_blank"
                               rel="noopener noreferrer"
-                              onClick={(e) => e.stopPropagation()}
                               style={{
+                                position: 'relative',
                                 color: '#2a4d8f',
                                 fontSize: 12,
                                 textDecoration: 'none',
@@ -542,39 +470,17 @@ export default function MediaLibraryPage() {
                         </div>
                       </div>
                     )}
-                    {/* Edit Button for authenticated users */}
-                    <PermissionContent operations={[{ target: item.Id, action: 'update' }]} fallback={null}>
-                      <div style={{ marginBottom: 8, width: '100%', display: 'flex', justifyContent: 'center' }}>
-                        <button
-                          onClick={(e) => handleEditItem(item, e)}
-                          style={{
-                            background: '#28a745',
-                            color: 'white',
-                            border: 'none',
-                            padding: '6px 12px',
-                            borderRadius: 4,
-                            fontSize: 12,
-                            fontWeight: 500,
-                            cursor: 'pointer',
-                            transition: 'background-color 0.2s'
-                          }}
-                          onMouseOver={(e) => e.currentTarget.style.background = '#218838'}
-                          onMouseOut={(e) => e.currentTarget.style.background = '#28a745'}
-                        >
-                          Edit
-                        </button>
-                      </div>
-                    </PermissionContent>
-                    <PermissionContent operations={[{ target: item.Id, action: 'delete' }]} fallback={null}>
-                      <button type="button" onClick={event => handleDeleteItem(item, event)} style={{ background: '#dc3545', color: '#fff', border: 'none', borderRadius: 4, padding: '6px 12px', marginBottom: 8, cursor: 'pointer' }}>Delete</button>
-                    </PermissionContent>
+                    {editor && <Suspense fallback={null}>
+                      <MediaCardActions item={item}
+                        onSaved={saved => setLoadedMediaItems(previous => previous.map(media => media.Id === saved.Id ? saved : media))}
+                        onDeleted={() => setLoadedMediaItems(previous => previous.filter(media => media.Id !== item.Id))} />
+                    </Suspense>}
                     <div style={{ fontSize: 12, color: '#999', marginTop: 'auto', width: '100%', textAlign: 'center' }}>
                       Added {formatDate(item.CreationDate)}
                     </div>
                   </div>
                 </div>
               </div>
-              </PermissionContent>
             );
           })}
           </div>
@@ -615,21 +521,15 @@ export default function MediaLibraryPage() {
       </div>
       </div>
 
-      <BookImportDialog
-        isOpen={showBookImportDialog}
-        onClose={() => setShowBookImportDialog(false)}
-        onImportComplete={() => {
-          setShowBookImportDialog(false);
-          // Refresh the media library
-          loadMediaItems(true);
-        }}
-      />
-      {showEditDialog && editingItem && <PermissionContent operations={[{ target: editingItem.Id, action: 'read' }]} fallback={null}><MediaItemEditDialog
-        isOpen={showEditDialog}
-        onClose={() => setShowEditDialog(false)}
-        mediaItem={editingItem}
-        onSave={handleEditSave}
-      /></PermissionContent>}
+      {editor && showBookImportDialog && <Suspense fallback={<p role="status">Loading book import…</p>}>
+        <MediaCreateAccess>
+          <BookImportDialog isOpen onClose={() => setShowBookImportDialog(false)}
+            onImportComplete={() => {
+              setShowBookImportDialog(false);
+              void loadMediaItems(true);
+            }} />
+        </MediaCreateAccess>
+      </Suspense>}
     </>
   );
 }

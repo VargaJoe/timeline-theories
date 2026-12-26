@@ -36,57 +36,11 @@ export async function uploadCoverImageBinary(
   fileName: string = 'cover.jpg',
   expectedRevision?: string
 ): Promise<void> {
-  await assertOperations([{ target: mediaItemRef, action: 'upload' }]);
-  
-  try {
-    // Get the media item's Name and parent ID
-    const content = await repository.load({
-      idOrPath: mediaItemRef,
-      oDataOptions: {
-        select: ['Id', 'ParentId', 'Name', 'Type']
-      }
-    });
-    
-    if (!content?.d?.Id || !content?.d?.Name || !content?.d?.ParentId) {
-      throw new Error(`Cannot find content or missing ParentId: ${mediaItemRef}`);
-    }
-    
-    const mediaItemName = content.d.Name;
-    const parentId = content.d.ParentId;
-    console.log('[uploadCoverImageBinary] resolved:', { mediaItemName, parentId, mediaItemRef });
-
-    // Create FormData for multipart upload
-    const formData = new FormData();
-    formData.append('ChunkToken', '0*0*False*False');
-    formData.append('FileName', mediaItemName); // Use media item's Name as filename
-    formData.append('Overwrite', 'true');
-    formData.append('PropertyName', 'CoverImageBin'); // Target the binary field
-    formData.append('FileLength', imageBlob.size.toString());
-    formData.append('ContentType', content.d.Type);
-    formData.append(mediaItemName, imageBlob, fileName); // Use media item Name as form field name
-
-    // Upload to parent container using SenseNet upload endpoint with parent ID
-    const uploadUrl = `${repositoryUrl}/odata.svc/content(${parentId})/upload`;
-    console.log('[uploadCoverImageBinary] uploading to:', uploadUrl);
-    
-    const uploadResult = await uploadBinary(mediaItemRef, uploadUrl, formData, expectedRevision);
-
-    if (!uploadResult.ok) {
-      const errorText = await uploadResult.text();
-      console.error('[uploadCoverImageBinary] uploadResult error:', errorText);
-      throw new Error(`Failed to upload cover image binary: ${uploadResult.status} ${uploadResult.statusText}`);
-    }
-
-    const result = await uploadResult.json();
-    console.log('[uploadCoverImageBinary] upload successful:', result);
-  } catch (err) {
-    console.error('[uploadCoverImageBinary] exception:', err);
-    throw err instanceof Error ? err : new Error('Failed to upload cover image binary');
-  }
+  await uploadBinary(mediaItemRef, imageBlob, fileName, expectedRevision);
 }
 
 // src/client/services/mediaLibraryService.ts
-import { repository, assertOperations, captureOperationContext, uploadBinary, patchContentWithRevision } from './sensenet';
+import { repository, reader, captureOperationContext, uploadBinary, patchContentWithRevision } from './sensenet';
 import { mediaLibraryPath } from '../projectPaths';
 import { MEDIA_ITEM_CONTENT_TYPE, BOOK_CONTENT_TYPE } from '../contentTypes';
 import { repositoryUrl } from '../configuration';
@@ -306,7 +260,7 @@ export class MediaLibraryService {
         parentPath: this.MEDIA_LIBRARY_PATH,
         contentType: contentType,
         oDataOptions: {
-          select: ['Id', 'ParentId', 'DisplayName', 'Title', 'Subtitle', 'Description', 'MediaType', 'ReleaseDate', 'Year', 'ChronologicalDate', 'CoverImageUrl', 'CoverImageBin', 'Duration', 'Genre', 'Rating', 'ExternalLinks', 'Tags', 'CreationDate', 'CreatedBy/DisplayName', 'Author', 'Publisher', 'ISBN', 'PublicationYear', 'BookSeriesNumber', 'SeriesName'],
+          select: ['Id', 'ParentId', 'Name', 'DisplayName', 'Title', 'Subtitle', 'Description', 'MediaType', 'ReleaseDate', 'Year', 'ChronologicalDate', 'CoverImageUrl', 'CoverImageBin', 'Duration', 'Genre', 'Rating', 'ExternalLinks', 'Tags', 'CreationDate', 'CreatedBy/DisplayName', 'Author', 'Publisher', 'ISBN', 'PublicationYear', 'BookSeriesNumber', 'SeriesName'],
           expand: ['CreatedBy']
         },
         content: content
@@ -342,33 +296,6 @@ export class MediaLibraryService {
     } catch (error) {
       console.error('Error fetching media item:', error);
       throw new Error('Failed to load media item. Please check your connection and try again.');
-    }
-  }
-
-    /**
-   * Gets a single media item by its SEO-friendly Name
-   */
-  static async getMediaItemByName(name: string): Promise<MediaItem> {
-    try {
-      // URLs carry a Name, not a root-relative path or ContentId. Resolve across
-      // subfolders using only identifiers, then read through the exact ID guard.
-      const query = `+Name:${JSON.stringify(name)} +(TypeIs:${MEDIA_ITEM_CONTENT_TYPE} OR TypeIs:${BOOK_CONTENT_TYPE})`;
-      const response = await repository.loadCollection({
-        path: mediaLibraryPath,
-        oDataOptions: {
-          query,
-          select: ['Id', 'Name'],
-          top: 2
-        }
-      });
-      const matches = response.d.results.filter((item: { Id: number; Name: string }) => item.Name === name);
-      if (matches.length !== 1 || !Number.isSafeInteger(matches[0].Id) || matches[0].Id <= 0) {
-        throw new Error('Media name is unavailable or ambiguous.');
-      }
-      return this.getMediaItem(matches[0].Id);
-    } catch (error) {
-      console.error('Error fetching media item by Name:', error);
-      throw error;
     }
   }
 
@@ -468,7 +395,7 @@ export class MediaLibraryService {
 
       console.log('🌐 Making PATCH request to SenseNet...');
       const response = await patchContentWithRevision<SenseNetContent>(id, updateContent, expectedRevision, {
-          select: ['Id', 'ParentId', 'DisplayName', 'Title', 'Subtitle', 'Description', 'MediaType', 'ReleaseDate', 'Year', 'ChronologicalDate', 'CoverImageUrl', 'CoverImageBin', 'Duration', 'Genre', 'Rating', 'ExternalLinks', 'Tags', 'CreationDate', 'CreatedBy/DisplayName', 'Author', 'Publisher', 'ISBN', 'PublicationYear', 'BookSeriesNumber', 'SeriesName'],
+          select: ['Id', 'ParentId', 'Name', 'DisplayName', 'Title', 'Subtitle', 'Description', 'MediaType', 'ReleaseDate', 'Year', 'ChronologicalDate', 'CoverImageUrl', 'CoverImageBin', 'Duration', 'Genre', 'Rating', 'ExternalLinks', 'Tags', 'CreationDate', 'CreatedBy/DisplayName', 'Author', 'Publisher', 'ISBN', 'PublicationYear', 'BookSeriesNumber', 'SeriesName'],
           expand: ['CreatedBy']
       });
 
@@ -509,48 +436,19 @@ export class MediaLibraryService {
    */
   static async getMediaItems(characterFilter?: string, searchQuery?: string, skip?: number, top?: number): Promise<MediaItem[]> {
     try {
-      console.log('Fetching media items:', { characterFilter, searchQuery, skip, top });
-
-      let query = `+TypeIs:${MEDIA_ITEM_CONTENT_TYPE} +Hidden:0`;
-
-      // Add character filter if specified
-      if (characterFilter && characterFilter.trim() !== '') {
-        if (characterFilter === '#') {
-          // For non-alphabetic characters, use regex to match anything that doesn't start with a letter
-          query += ` +DisplayName:<'a'`;
-        } else {
-          // For alphabetic characters, use wildcard search
-          query += ` +DisplayName:'${characterFilter.toLowerCase()}*'`;
-        }
-      }
-
-      // Add search query if specified
-      if (searchQuery && searchQuery.trim() !== '') {
-        query += ` +(DisplayName:'*${searchQuery.toLowerCase()}*' OR Description:'*${searchQuery.toLowerCase()}*')`;
-      }
-
-      const oDataOptions: { query: string; select: string[]; orderby: string[]; expand?: string[]; skip?: number; top?: number } = {
-        query: query,
-        select: ['Id', 'ParentId', 'DisplayName', 'Title', 'Subtitle', 'Description', 'MediaType', 'ReleaseDate', 'Year', 'ChronologicalDate', 'CoverImageUrl', 'CoverImageBin', 'Duration', 'Genre', 'Rating', 'ExternalLinks', 'Tags', 'CreationDate', 'CreatedBy/DisplayName', 'Author', 'Publisher', 'ISBN', 'PublicationYear', 'BookSeriesNumber', 'SeriesName'],
-        expand: ['CreatedBy'],
-        orderby: ['DisplayName', 'Id']
-      };
-
-      // Add pagination
-      if (skip !== undefined && skip > 0) {
-        oDataOptions.skip = skip;
-      }
-      if (top !== undefined && top > 0) {
-        oDataOptions.top = top;
-      }
-
-      const response = await repository.loadCollection({
+      // This is the editor's media picker. Selecting a reference doesn't edit the media.
+      let query = '+TypeIs:' + MEDIA_ITEM_CONTENT_TYPE + ' +Hidden:0';
+      if (characterFilter === '#') query += " +DisplayName:<'a'";
+      else if (characterFilter) query += ' +DisplayName:' + JSON.stringify(characterFilter.toLowerCase() + '*');
+      if (searchQuery?.trim()) query += ' +DisplayName:' + JSON.stringify('*' + searchQuery.toLowerCase() + '*');
+      const response = await reader.loadCollection<SenseNetContent & { Path: string; Type: string } & Record<string, unknown>>({
         path: mediaLibraryPath,
-        oDataOptions: oDataOptions
+        oDataOptions: {
+          query, skip, top, metadata: 'no', orderby: ['DisplayName', 'Id'],
+          select: ['Id', 'Name', 'DisplayName', 'MediaType', 'ReleaseDate', 'CoverImageUrl'],
+        },
       });
-
-      console.log('Media items fetched successfully:', response.d.results.length);
-      return response.d.results.map((item: SenseNetContent) => this.mapMemoToMediaItem(item));
+      return response.d.results.map(item => this.mapMemoToMediaItem(item));
     } catch (error) {
       console.error('Error fetching media items:', error);
       throw new Error('Failed to load media items. Please check your connection and try again.');

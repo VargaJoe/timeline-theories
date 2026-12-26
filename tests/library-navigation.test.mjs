@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import ts from '../client/node_modules/typescript/lib/typescript.js';
 
-// Execute the real page and permission-hook code. Only React's lifecycle,
+// Execute real pages, readers and permission hooks. Only React's lifecycle,
 // leaf widgets, routing and asynchronous I/O are supplied by this small host.
 const moduleUrl = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
 function compile(path, imports) {
@@ -22,6 +22,8 @@ export const useRef=(value)=>globalThis.__libraryNavigationHooks.ref(value);
 export const useMemo=(fn,deps)=>globalThis.__libraryNavigationHooks.memo(fn,deps);
 export const useCallback=(fn,deps)=>useMemo(()=>fn,deps);
 export const useEffect=(fn,deps)=>globalThis.__libraryNavigationHooks.effect(fn,deps);
+export const lazy=()=>()=>{throw Error('The visitor page mounted a lazy editor');};
+export const Suspense='Suspense';
 export default {};
 `);
 const jsx = moduleUrl(`
@@ -32,11 +34,12 @@ export const jsxs=jsx;
 const widget = name => moduleUrl(`export const ${name}='${name}';`);
 const config = moduleUrl(`export const repositoryUrl='https://repository.fixture.invalid';
 export const siteConfig={timelineList:{allViewPageSize:2,enableAbcPagination:true,enableAllView:true},headerOverlayOpacity:0.4};`);
-const paths = moduleUrl("export const timelinesPath='/Timelines',mediaLibraryPath='/MediaLibrary';");
-const types = moduleUrl("export const TIMELINE_CONTENT_TYPE='Timeline',MEDIA_ITEM_CONTENT_TYPE='MediaItem';");
+const paths = moduleUrl("export const projectRoot='',timelinesPath='/Timelines',mediaLibraryPath='/MediaLibrary';");
+const types = compile('contentTypes.ts', {});
 const auth = moduleUrl('export const useSharedAuth=()=>globalThis.__libraryNavigationFixture.auth;');
 const router = moduleUrl(`export const Link='Link';
 export const useNavigate=()=>()=>{};
+export const useParams=()=>({id:globalThis.__libraryNavigationFixture.name});
 export const useSearchParams=()=>{const state=globalThis.__libraryNavigationFixture;return [state.searchParams,value=>{state.searchParams=value;}];};`);
 const checked = moduleUrl(`
 export const subscribePermissions=listener=>{const state=globalThis.__libraryNavigationFixture;state.listeners.add(listener);return ()=>state.listeners.delete(listener);};
@@ -45,7 +48,9 @@ export const invalidatePermissions=()=>globalThis.__libraryNavigationFixture.inv
 export const canOperations=()=>{throw Error('UI display must not invoke the fresh write guard');};
 export const captureOperationContext=()=>{const state=globalThis.__libraryNavigationFixture,epoch=state.epoch;return ()=>{if(epoch!==state.epoch)throw Error('identity or permissions changed');};};
 export const loadBackgroundImage=async()=>null;
-export const assertOperations=async()=>{};
+export const reader={loadCollection:options=>globalThis.__libraryNavigationFixture.loadCollection(options)};
+export const assertOperations=()=>{globalThis.__libraryNavigationFixture.editorCalls++;throw Error('Unexpected write guard');};
+export const repository={load:assertOperations,loadCollection:assertOperations};
 `);
 const permissionUrl = compile('hooks/usePermissions.ts', {
   react, '../context/useSharedAuth': auth, '../configuration': config, '../services/sensenet': checked,
@@ -57,17 +62,26 @@ const unavailableUrl = compile('components/PermissionUnavailable.tsx', {
 const { PermissionContent } = await import(compile('components/PermissionContent.tsx', {
   'react/jsx-runtime': jsx, '../hooks/usePermissions': permissionUrl, './PermissionUnavailable': unavailableUrl,
 }));
-const media = moduleUrl(`export const MediaLibraryService={
-getMediaItems:(...args)=>globalThis.__libraryNavigationFixture.request('media',args),getCoverImageUrl:()=>null};`);
-const timelines = moduleUrl(`
-export const getTimelines=(...args)=>globalThis.__libraryNavigationFixture.request('timeline',args);
-export const getTimelineMediaCovers=async()=>[];
-`);
-const coverLoader = moduleUrl('export const createTimelineCoverLoader=()=>({enqueue(){},dispose(){}});');
+const services = {
+  '../configuration': config, '../projectPaths': paths, '../contentTypes': types, './displayRepository': checked,
+  // This gateway is intentionally unavailable to public reads.
+  './nativeApi': moduleUrl(`
+    export const nativeSnapshot = () => { globalThis.__libraryNavigationFixture.gatewayCalls++; throw Error('Unexpected snapshot'); };
+    export const nativeSnapshots = nativeSnapshot, nativeCardSnapshots = nativeSnapshot;
+  `),
+};
+const cardReader = compile('services/cardReader.ts', services);
+const media = compile('services/mediaReader.ts', {
+  ...services, './cardReader': cardReader, './contentValues': compile('services/contentValues.ts', {}),
+  '../domain/content.mjs': moduleUrl(fs.readFileSync(new URL('../client/domain/content.mjs', import.meta.url), 'utf8')),
+});
+const timelines = compile('services/timelineReader.ts', { ...services, './cardReader': cardReader, './mediaReader': media });
 const common = {
+  '../hooks/useListReturn': compile('hooks/useListReturn.ts', { react }),
+  '../context/EditorMode': moduleUrl('export const useEditorMode=()=>false;'),
   react, 'react/jsx-runtime': jsx, 'react-router-dom': router,
   '../routeSegment.mjs': moduleUrl(fs.readFileSync(new URL('../client/routeSegment.mjs', import.meta.url), 'utf8')),
-  '../hooks/usePermissions': permissionUrl, '../services/sensenet': checked,
+  '../hooks/usePermissions': permissionUrl, '../services/displayRepository': checked,
   '../configuration': config, '../projectPaths': paths, '../contentTypes': types,
   '../components/PageHeader': widget('PageHeader'),
   '../components/CollectionPlaceholder': widget('CollectionPlaceholder'),
@@ -76,14 +90,15 @@ const common = {
   '../components/TimelineCover': widget('TimelineCover'),
 };
 const { default: MediaLibraryPage } = await import(compile('pages/MediaLibraryPage.tsx', {
-  ...common, '../services/mediaLibraryService': media,
-  '../components/LazyImage': widget('LazyImage'), '../components/BookImportDialog': widget('BookImportDialog'),
-  '../components/MediaItemEditDialog': widget('MediaItemEditDialog'), '../components/PermissionContent': widget('PermissionContent'),
+  ...common, '../services/mediaReader': media,
+}));
+const { MediaItemViewPage } = await import(compile('pages/MediaItemViewPage.tsx', {
+  ...common, '../services/mediaReader': media,
 }));
 const { TimelineListPage } = await import(compile('pages/TimelineListPage.tsx', {
   ...common, dompurify: moduleUrl('export default {sanitize:value=>value};'),
-  '../context/useSharedAuth': auth, '../services/timelineService': timelines,
-  '../services/timelineCoverLoader': coverLoader, '../components/MediaCoverMontage': widget('MediaCoverMontage'),
+  '../context/useSharedAuth': auth, '../services/timelineReader': timelines,
+  '../components/MediaCoverMontage': widget('MediaCoverMontage'),
 }));
 
 function deferred() {
@@ -94,15 +109,29 @@ function deferred() {
 function fixture() {
   const state = {
     auth: { isAuthenticated: true, isLoading: false, accessToken: 'owner-one', user: { sub: 'owner-one' } },
+    editorCalls: 0, gatewayCalls: 0, montages: [],
     epoch: 0, listeners: new Set(), permissions: [], requests: [], searchParams: new URLSearchParams('filter=a'),
     inspectDisplayOperations(operations, options) {
-      if (operations.some(operation => operation.action !== 'read')) return Promise.resolve('denied');
+      if (operations.some(operation => operation.action !== 'read')) { this.editorCalls++; return Promise.resolve('denied'); }
       const pending = deferred();
       this.permissions.push({ operations, options, ...pending, resolve: value => pending.resolve(typeof value === 'boolean' ? value ? 'allowed' : 'denied' : value) });
       return pending.promise;
     },
-    request(kind, args) {
-      const pending = deferred(); this.requests.push({ kind, args, ...pending }); return pending.promise;
+    loadCollection({ path, oDataOptions, requestInit }) {
+      const { select, expand, query } = oDataOptions;
+      const response = results => ({ d: { results, __count: results.length } });
+      if (select.some(field => /Actions|revision|CreatedBy/i.test(field)) || expand?.includes('Actions')) {
+        this.editorCalls++;
+        throw Error('Unexpected editor data');
+      }
+      if (!select.includes('DisplayName') && !expand?.includes('MediaItem')) {
+        assert.match(query, /TypeIs:File/);
+        return Promise.resolve(response([]));
+      }
+      const pending = deferred();
+      const bucket = expand?.includes('MediaItem') ? this.montages : this.requests;
+      bucket.push({ path, oDataOptions, signal: requestInit.signal, ...pending, resolve: rows => pending.resolve(response(rows)) });
+      return pending.promise;
     },
     invalidate() { this.epoch++; for (const listener of this.listeners) listener(); },
   };
@@ -186,10 +215,18 @@ function assertChrome(tree, kind) {
   assert.ok(button(tree, 'B')); assert.ok(button(tree, 'C'));
   assert.ok(find(tree, node => kind === 'media' ? node.type === 'input' : node.type === 'select'));
 }
+let nextId = 0;
 function item(kind, title) {
+  const name = title.toLowerCase();
+  const base = { Id: ++nextId, Name: name, DisplayName: title, CreationDate: '2026-01-01', Description: '' };
   return kind === 'media'
-    ? { Id: title, Name: title, DisplayName: title, MediaType: 'movie', CreationDate: '2026-01-01' }
-    : { id: title, name: title, title, displayName: title, description: '', isVisible: true, coverImageUrl: 'fixture.jpg' };
+    ? { ...base, Path: '/MediaLibrary/' + name, Type: 'MediaItem', MediaType: ['movie'] }
+    : { ...base, Path: '/Timelines/' + name, Type: 'Timeline', IsVisible: true, CoverImageUrl: 'fixture.jpg' };
+}
+function assertReadOnly(state) {
+  assert.equal(state.permissions.length, 0, 'no permission lookup before or after displaying a card');
+  assert.equal(state.editorCalls, 0, 'no editor checks, guarded reads or editor fields');
+  assert.equal(state.gatewayCalls, 0, 'no native snapshots');
 }
 const pages = [['media', MediaLibraryPage], ['timeline', TimelineListPage]];
 
@@ -321,48 +358,125 @@ test('20 permission consumers make no idle/focus/visibility refresh and still ho
   }
 });
 
-for (const [kind, Component] of pages) {
-  test(`${kind}: unavailable access ends the busy state and retries only on an explicit click`, async () => {
-    const state = fixture(), ui = host(Component);
+test('media detail resolves a nested book and renders its fields from the name query alone', async () => {
+  const state = fixture(), ui = host(MediaItemViewPage);
+  state.name = 'a book';
+  try {
+    ui.flush();
+    const request = state.requests[0];
+    assert.equal(request.path, '/MediaLibrary');
+    assert.match(request.oDataOptions.query, /Name:"a book"/);
+    assert.match(request.oDataOptions.query, /TypeIs:BookMediaItem/);
+    assert.match(request.oDataOptions.query, /TypeIs:MediaItem/);
+    assert.ok(request.oDataOptions.select.includes('Tags'));
+    request.resolve([{ ...item('media', 'A book'), Type: 'BookMediaItem', Path: '/MediaLibrary/books/a book',
+      MediaType: ['book'], Description: 'Book description', Tags: 'adventure', Year: 2005 }]);
+    const tree = await settle(ui);
+    assert.ok(find(tree, node => node.type === 'PageHeader' && node.props.title === 'A book (2005)'));
+    assert.match(text(tree), /Book description/);
+    assert.match(text(tree), /#adventure/);
+    assert.equal(state.requests.length, 1);
+    assertReadOnly(state);
+  } finally { ui.unmount(); }
+});
+
+test('media detail does not reveal missing, ambiguous, wrong-name or out-of-library matches', async () => {
+  const row = item('media', 'A card');
+  for (const rows of [[], [row, { ...row, Id: ++nextId, Path: '/MediaLibrary/other/a card' }],
+    [item('media', 'Wrong card')], [{ ...row, Path: '/Other/a card' }]]) {
+    const state = fixture(), ui = host(MediaItemViewPage);
+    state.name = row.Name;
     try {
       ui.flush();
-      state.permissions[0].reject(new Error('Content service timed out'));
+      state.requests[0].resolve(rows);
+      const tree = await settle(ui);
+      assert.match(text(tree), /Media Item Unavailable/);
+      assert.equal(find(tree, node => node.type === 'PageHeader'), undefined);
+      assert.equal(state.requests.length, 1);
+      assertReadOnly(state);
+    } finally { ui.unmount(); }
+  }
+});
+
+for (const [kind, Component] of pages) {
+  test(`${kind}: a failed CMS request ends the busy state and waits for user action`, async () => {
+    const state = fixture(), ui = host(Component), originalError = console.error;
+    try {
+      ui.flush();
+      console.error = () => {};
+      state.requests[0].reject(new Error('Content service timed out'));
       let tree = await settle(ui); assertChrome(tree, kind);
-      assert.match(text(tree), /Unable to check access/);
+      assert.match(text(tree), /Failed to load/);
       assert.doesNotMatch(text(tree), /Checking access|current permissions/);
       assert.equal(find(tree, node => node.props?.['aria-busy'] !== undefined).props['aria-busy'], false);
       assert.equal(find(tree, node => node.type === 'CollectionPlaceholder'), undefined);
-      assert.equal(state.requests.length, 0);
       for (let pass = 0; pass < 3; pass++) await settle(ui);
-      assert.equal(state.permissions.length, 1, 'An outage does not install a retry loop');
-      button(tree, 'Try Again').props.onClick(); tree = ui.flush();
-      assert.match(text(tree), /Checking access/);
-      assert.equal(state.permissions.length, 2);
-      await allowRead(state, ui);
-      assert.equal(state.requests.length, 1);
-      state.requests[0].resolve([item(kind, 'Recovered card')]); tree = await settle(ui);
+      assert.equal(state.requests.length, 1, 'An outage does not install a retry loop');
+      button(tree, kind === 'timeline' ? 'Try Again' : 'B').props.onClick(); tree = ui.flush();
+      assert.equal(state.requests.length, 2);
+      assert.ok(find(tree, node => node.props?.['aria-busy'] === true));
+      state.requests[1].resolve([item(kind, 'Recovered card')]); tree = await settle(ui);
       assert.match(text(tree), /Recovered card/);
-      assert.doesNotMatch(text(tree), /Unable to check access|Checking access/);
+      assert.doesNotMatch(text(tree), /Failed to load|Checking access/);
+      assertReadOnly(state);
+    } finally { console.error = originalError; ui.unmount(); }
+  });
+
+  test(`${kind}: anonymous navigation starts immediately and displays a link without editor work`, async () => {
+    const state = fixture(), ui = host(Component);
+    state.auth = { isAuthenticated: false, isLoading: false, accessToken: '', user: null };
+    try {
+      let tree = ui.flush(); assertChrome(tree, kind);
+      assert.doesNotMatch(text(tree), /Checking access/);
+      assert.equal(state.requests.length, 1);
+      const request = state.requests[0];
+      assert.equal(request.path, kind === 'media' ? '/MediaLibrary' : '/Timelines');
+      assert.match(request.oDataOptions.query, /Hidden:0/);
+      if (kind === 'timeline') assert.match(request.oDataOptions.query, /IsVisible:true/);
+      assert.ok(find(tree, node => node.type === 'CollectionPlaceholder'));
+      assert.ok(find(tree, node => node.props?.['aria-busy'] === true));
+      request.resolve([item(kind, 'A card')]);
+      tree = await settle(ui);
+      assert.ok(find(tree, node => node.type === 'Link' && node.props.to === (kind === 'media' ? '/media-library/a%20card' : '/timelines/a%20card')));
+      assert.equal(state.requests.length, 1);
+      assertReadOnly(state);
     } finally { ui.unmount(); }
   });
 
-  test(`${kind}: header and filters survive pending permission and initial data requests`, async () => {
+  test(`${kind}: pagination requests only the next page and appends it to the current cards`, async () => {
     const state = fixture(), ui = host(Component);
     try {
-      let tree = ui.flush(); assertChrome(tree, kind);
-      assert.match(text(tree), /Checking access/);
-      assert.equal(state.requests.length, 0, 'data must wait for read permission');
-      await allowRead(state, ui); tree = ui.render(); assertChrome(tree, kind);
-      assert.equal(state.requests.length, 1);
-      assert.ok(find(tree, node => node.type === 'CollectionPlaceholder'));
-      assert.ok(find(tree, node => node.props?.['aria-busy'] === true));
+      ui.flush();
+      const page = [item(kind, 'A first card'), item(kind, 'A second card')];
+      if (kind === 'timeline') for (const card of page) delete card.CoverImageUrl;
+      state.requests[0].resolve(page);
+      let tree = await settle(ui);
+      assert.match(text(tree), /A first card/);
+      if (kind === 'timeline') {
+        assert.equal(state.montages.length, 1, 'a page of legacy cards uses a single reference query');
+        assert.ok(state.montages[0].oDataOptions.query.includes('ParentId:(' + page.map(row => row.Id).join(' ') + ')'));
+        assert.equal(state.montages[0].signal, state.requests[0].signal);
+      }
+      const pending = button(tree, kind === 'media' ? 'Load More' : 'Load More Timelines').props.onClick();
+      ui.flush();
+      assert.equal(state.requests.length, 2);
+      const next = state.requests[1];
+      assert.equal(next.oDataOptions.skip, 2);
+      assert.equal(next.oDataOptions.top, 2);
+      assert.deepEqual(next.oDataOptions.orderby, ['DisplayName', 'Id']);
+      next.resolve([item(kind, 'A third card')]);
+      await pending;
+      tree = await settle(ui);
+      assert.match(text(tree), /A first card.*A second card.*A third card/s);
+      assert.equal(find(tree, node => node.type === 'button' && /Load More/.test(text(node))), undefined);
+      assertReadOnly(state);
     } finally { ui.unmount(); }
   });
 
   test(`${kind}: cards remain during filtering and late responses cannot replace the latest filter`, async () => {
     const state = fixture(), ui = host(Component);
     try {
-      ui.flush(); await allowRead(state, ui);
+      ui.flush();
       state.requests[0].resolve([item(kind, 'Original approved card')]); await settle(ui);
       assert.match(text(ui.render()), /Original approved card/);
       button(ui.render(), 'B').props.onClick(); let tree = ui.flush();
@@ -371,44 +485,53 @@ for (const [kind, Component] of pages) {
       button(tree, 'C').props.onClick(); tree = ui.flush();
       assert.match(text(tree), /Original approved card/);
       assert.equal(state.requests.length, 3);
-      assert.equal(state.requests[1].args[kind === 'media' ? 0 : 1], 'b');
-      assert.equal(state.requests[2].args[kind === 'media' ? 0 : 1], 'c');
+      assert.equal(state.requests[1].signal.aborted, true);
+      assert.match(state.requests[1].oDataOptions.query, /DisplayName:"b\*"/);
+      assert.match(state.requests[2].oDataOptions.query, /DisplayName:"c\*"/);
       state.requests[2].resolve([item(kind, 'Latest C card')]); await settle(ui);
       state.requests[1].resolve([item(kind, 'Stale B card')]); tree = await settle(ui);
       assertChrome(tree, kind); assert.match(text(tree), /Latest C card/);
       assert.doesNotMatch(text(tree), /Original approved card|Stale B card/);
+      assertReadOnly(state);
       assert.equal(find(tree, node => node.props?.['aria-busy'] !== undefined).props['aria-busy'], false);
     } finally { ui.unmount(); }
   });
 
-  test(`${kind}: checking and denial mask previous cards before effects and discard in-flight results`, async () => {
+  test(`${kind}: identity invalidation masks previous cards immediately and discards late results`, async () => {
     const state = fixture(), ui = host(Component);
     try {
-      ui.flush(); await allowRead(state, ui);
+      ui.flush();
       state.requests[0].resolve([item(kind, 'Private previous identity')]); await settle(ui);
       assert.match(text(ui.render()), /Private previous identity/);
       button(ui.render(), 'B').props.onClick(); ui.flush();
       state.auth = { ...state.auth, accessToken: 'different-user', user: { sub: 'different-user' } };
       state.invalidate();
       let tree = ui.render(); assertChrome(tree, kind);
-      assert.match(text(tree), /Checking access/);
       assert.doesNotMatch(text(tree), /Private previous identity/);
       ui.flush();
+      assert.equal(state.requests[1].signal.aborted, true);
+      assert.equal(state.requests.length, 3);
       state.requests[1].resolve([item(kind, 'Late private response')]);
-      tree = await settle(ui); assert.doesNotMatch(text(tree), /Private previous identity|Late private response/);
-      state.permissions.at(-1).resolve(false); tree = await settle(ui);
-      assertChrome(tree, kind); assert.match(text(tree), /unavailable with your current permissions/);
+      tree = await settle(ui);
       assert.doesNotMatch(text(tree), /Private previous identity|Late private response/);
-      state.invalidate(); ui.flush(); await allowRead(state, ui);
-      tree = ui.render(); assert.doesNotMatch(text(tree), /Private previous identity|Late private response/);
-      assert.ok(find(tree, node => node.type === 'CollectionPlaceholder'), 'regaining access must await fresh data');
+      assert.ok(find(tree, node => node.type === 'CollectionPlaceholder'));
+      state.requests[2].resolve([]);
+      tree = await settle(ui);
+      assert.doesNotMatch(text(tree), /Private previous identity|Late private response/);
+      assert.equal(find(tree, node => node.props?.['aria-busy'] !== undefined).props['aria-busy'], false);
+      state.invalidate(); ui.flush();
+      assert.equal(state.requests.length, 4);
+      state.requests[3].resolve([item(kind, 'New identity card')]);
+      tree = await settle(ui);
+      assert.match(text(tree), /New identity card/);
+      assertReadOnly(state);
     } finally { ui.unmount(); }
   });
 
   test(`${kind}: a failed filter keeps previous cards and cannot paginate them with the failed query`, async () => {
     const state = fixture(), ui = host(Component), originalError = console.error;
     try {
-      ui.flush(); await allowRead(state, ui);
+      ui.flush();
       state.requests[0].resolve([item(kind, 'Previous card one'), item(kind, 'Previous card two')]); await settle(ui);
       button(ui.render(), 'B').props.onClick(); ui.flush();
       console.error = () => {};
@@ -419,6 +542,7 @@ for (const [kind, Component] of pages) {
       const more = find(tree, node => node.type === 'button' && /Load More/.test(text(node)));
       if (more) { assert.equal(more.props.disabled, true); await more.props.onClick(); }
       assert.equal(state.requests.length, 2);
+      assertReadOnly(state);
     } finally { console.error = originalError; ui.unmount(); }
   });
 }

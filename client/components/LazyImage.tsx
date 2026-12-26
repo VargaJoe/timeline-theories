@@ -1,8 +1,36 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { captureOperationContext, subscribePermissions } from '../services/sensenet';
+import { captureOperationContext, subscribePermissions } from '../services/displayRepository';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { fetchImageBlob, imageRequestQueue } from '../utils/imageLoading';
 import { selectImageUrl, type ImageDescriptor } from '../utils/imageVariants';
+
+// Multiple visible entries can reference the same media. Share a download only
+// while a matching caller still has a mounted slot; release bytes on unmount.
+type ImageRead = { controller: AbortController; users: number; bytes: Promise<Blob>; check: () => void };
+const reads = new Map<string, ImageRead>();
+function acquireImage(key: string, url: string, accessToken: string | undefined, check: () => void) {
+  let read = reads.get(key);
+  try { read?.check(); } catch { read = undefined; }
+  if (!read) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const bytes = imageRequestQueue.run(() => fetchImageBlob(url, { signal, accessToken, assertContext: check }), signal);
+    read = { controller, users: 0, bytes, check };
+    reads.set(key, read);
+    void bytes.catch(() => { if (reads.get(key) === read) reads.delete(key); });
+  }
+  const current = read;
+  current.users++;
+  return {
+    bytes: current.bytes,
+    release() {
+      if (--current.users === 0) {
+        current.controller.abort();
+        if (reads.get(key) === current) reads.delete(key);
+      }
+    },
+  };
+}
 
 export interface LazyImageProps extends Omit<React.ImgHTMLAttributes<HTMLImageElement>, 'src' | 'loading' | 'srcSet' | 'sizes'> {
   src?: string;
@@ -26,7 +54,6 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
   const currentSource = useRef<string | undefined>(undefined);
   const current = image?.key === requestKey ? image : undefined;
   const blocked = !!descriptor && !['active', 'legacy'].includes(descriptor.state);
-  const takeInline = descriptor?.takeInline;
 
   useEffect(() => {
     const target = element.current;
@@ -81,10 +108,13 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
 
   useEffect(() => {
     if (!selection || selection.key !== requestKey || isLoading || blocked) return;
-    const controller = new AbortController(), checkContext = captureOperationContext();
+    const checkContext = captureOperationContext();
+    let disposed = false;
+    const read = acquireImage(JSON.stringify([requestKey, selection.url, attempt]), selection.url, accessToken || undefined, checkContext);
     let objectUrl: string | undefined;
     const release = () => {
-      controller.abort();
+      disposed = true;
+      read.release();
       if (retryImage.current === retry) retryImage.current = undefined;
       if (objectUrl) {
         if (currentSource.current === objectUrl) currentSource.current = undefined;
@@ -92,7 +122,7 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
       }
     };
     const active = () => {
-      if (controller.signal.aborted) return false;
+      if (disposed) return false;
       try { checkContext(); return true; } catch { return false; }
     };
     const retry = () => {
@@ -100,19 +130,16 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
       retryImage.current = undefined;
       setImage(undefined); setAttempt(value => value + 1);
     };
-    void imageRequestQueue.run(async () => {
-      if (!active()) return;
-      const blob = takeInline?.(selection.url) ??
-        await fetchImageBlob(selection.url, { signal: controller.signal, accessToken, assertContext: checkContext });
+    void read.bytes.then(blob => {
       if (!active()) return;
       objectUrl = URL.createObjectURL(blob);
       currentSource.current = objectUrl;
       setImage({ key: requestKey, source: objectUrl, loaded: false, error: false, retry });
-    }, controller.signal).catch(() => {
+    }).catch(() => {
       if (active()) { retryImage.current = retry; setImage({ key: requestKey, loaded: false, error: true, retry }); }
     });
     return release;
-  }, [selection, requestKey, isLoading, blocked, accessToken, attempt, takeInline]);
+  }, [selection, requestKey, isLoading, blocked, accessToken, attempt]);
 
   const isLoaded = current?.loaded === true;
   const imageStyle: React.CSSProperties = { display: 'block', width: '100%', height: '100%', objectFit: style?.objectFit ?? 'cover', transition: 'opacity 0.3s ease-in-out', opacity: isLoaded ? 1 : 0 };

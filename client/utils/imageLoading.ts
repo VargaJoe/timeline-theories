@@ -1,5 +1,7 @@
 import { repositoryUrl, siteConfig } from '../configuration';
-import { nativeResponse } from '../services/nativeApi';
+import { readRepositoryBinary } from '../services/displayRepository';
+const nativeResponse: typeof import('../services/nativeApi').nativeResponse = async (...args) =>
+  (await import('../services/nativeApi')).nativeResponse(...args);
 import { readImage } from './imageReadRetry';
 import type { ImageDescriptor } from './imageVariants';
 
@@ -85,11 +87,10 @@ export async function fetchImageBlob(source: string, { signal, accessToken, asse
     let response: Response;
     if (native) {
       response = await nativeResponse(url.pathname, { signal: requestSignal, cache: 'no-store', headers: { Accept: 'image/webp,image/png,image/jpeg' } });
+    } else if (url.origin === new URL(repositoryUrl).origin) {
+      response = await readRepositoryBinary(url, requestSignal, accessToken);
     } else {
-      const headers: Record<string, string> = {};
-      const repositorySource = url.origin === new URL(repositoryUrl).origin;
-      if (accessToken && url.protocol === 'https:' && repositorySource) headers.Authorization = `Bearer ${accessToken}`;
-      response = await fetch(url.href, { headers, credentials: 'omit', redirect: 'error', cache: repositorySource ? 'no-store' : 'default', signal: requestSignal });
+      response = await fetch(url.href, { headers: {}, credentials: 'omit', redirect: 'error', signal: requestSignal });
     }
     if (!response.ok) throw Object.assign(new Error(`Failed to fetch image: ${response.status}`), { status: response.status });
     return response.blob();

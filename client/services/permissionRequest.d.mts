@@ -1,5 +1,4 @@
 export function fetchPermissionRows(
-  fetch: (url: string, init: RequestInit, awaitReady: boolean) => Promise<Response>,
-  url: string,
+  load: (signal: AbortSignal) => Promise<{ d: { results: Record<string, unknown>[] } }>,
   timeoutMs?: number,
 ): Promise<Record<string, unknown>[]>;

@@ -25,7 +25,11 @@ let active;
 const http = async (input, init) => active.dispatch(input instanceof Request ? input : new Request(input, init));
 globalThis.window = { location: { origin: 'https://ui.fixture.invalid' }, fetch: http };
 globalThis.fetch = http;
+const displayUrl = compile('services/displayRepository.ts', {
+  '@sensenet/client-core': file('node_modules/@sensenet/client-core/dist/cjs/index.js'), '../configuration': config,
+});
 const checkedUrl = compile('services/sensenet.ts', {
+  './displayRepository': displayUrl,
   '@sensenet/client-core': file('node_modules/@sensenet/client-core/dist/cjs/index.js'), '../configuration': config,
   './operationGuard.mjs': file('services/operationGuard.mjs'), './displayPermissions.mjs': file('services/displayPermissions.mjs'),
   './permissionRequest.mjs': file('services/permissionRequest.mjs'),
@@ -100,7 +104,7 @@ function fixture(options = {}) {
     }
     assert.fail(`unexpected request ${url.pathname}`);
   } };
-  active = state; native.invalidateNativeSnapshots(); checked.invalidatePermissions(); checked.repository.configuration.token = 'fixture-owner';
+  active = state; native.invalidateNativeSnapshots(); checked.invalidatePermissions(); checked.setRepositoryAccessToken('fixture-owner');
   return state;
 }
 const mediaData = { DisplayName: 'Same movie', Title: 'Same movie', MediaType: 'movie', Description: '' };
@@ -139,7 +143,7 @@ test('changed uncertain input and changed identity block reuse without another p
   const state = fixture({ fault: 'apply' }), intent = new native.NativeCreationIntent();
   await assert.rejects(MediaLibraryService.createMediaItem(mediaData, intent));
   await assert.rejects(MediaLibraryService.createMediaItem({ ...mediaData, DisplayName: 'Changed' }, intent), error => error.code === 'creation_intent_changed');
-  checked.repository.configuration.token = 'other-owner';
+  checked.setRepositoryAccessToken('other-owner');
   await assert.rejects(MediaLibraryService.createMediaItem(mediaData, intent), error => error.code === 'identity_changed');
   assert.equal(state.plans.size, 1); assert.equal(state.applies.length, 1); assert.equal(state.creations, 1);
 }));

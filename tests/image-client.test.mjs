@@ -12,11 +12,14 @@ function compile(path, imports = {}) {
     module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
   } }).outputText;
   for (const [name, target] of Object.entries(imports)) output = output.replaceAll(`from '${name}'`, `from '${target}'`);
+  if (imports?.['../services/nativeApi']) output = output.replaceAll("import('../services/nativeApi')", 'import(' + JSON.stringify(imports['../services/nativeApi']) + ')');
   return moduleUrl(output);
 }
 const config = moduleUrl("export const repositoryUrl='https://repository.fixture.invalid'; export const siteConfig={imageCache:{concurrencyLimit:2}};");
 const native = moduleUrl('export const nativeResponse=(...args)=>globalThis.__imageNative(...args);');
-const loadingUrl = compile('utils/imageLoading.ts', { '../configuration': config, '../services/nativeApi': native, './imageReadRetry': imageReadRetryModuleUrl });
+const sdk = moduleUrl(`export const readRepositoryBinary=(url,signal,token)=>fetch(url.href,
+  { signal, headers: { Authorization: 'Bearer '+token }, credentials: 'omit', redirect: 'error', cache:'no-store' });`);
+const loadingUrl = compile('utils/imageLoading.ts', { '../services/displayRepository': sdk, '../configuration': config, '../services/nativeApi': native, './imageReadRetry': imageReadRetryModuleUrl });
 const { createImageRequestQueue, fetchImageBlob, nativeImagePresentationTarget } = await import(loadingUrl);
 const stripUrl = new URL('../client/utils/posterStripLayout.mjs', import.meta.url).href;
 const variantsUrl = compile('utils/imageVariants.ts', { './posterStripLayout.mjs': stripUrl });

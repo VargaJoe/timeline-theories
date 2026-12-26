@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { setRepositoryAccessToken } from '../services/sensenet';
+import { setRepositoryAccessToken } from '../services/displayRepository';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { useAuthType } from '../context/authTypeContext';
 

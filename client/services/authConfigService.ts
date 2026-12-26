@@ -1,3 +1,4 @@
+import { Repository } from '@sensenet/client-core';
 import { environment } from '../configuration';
 export type AuthServerType = 'SNAuth' | 'IdentityServer';
 export interface AuthServerSettings { type: AuthServerType; authority?: string; issuer?: string; }
@@ -6,9 +7,11 @@ export async function getAuthConfig(repoUrl: string): Promise<AuthConfig> {
   if (repoUrl.replace(/\/$/, '') !== environment.repositoryUrl) throw new Error('Repository/profile mismatch');
   let type = environment.authType;
   if (type === 'auto') {
-    const response = await fetch(`${environment.repositoryUrl}/odata.svc/('Root')/GetClientRequestParameters?clientType=adminui`, { credentials: 'omit', redirect: 'error' });
-    if (!response.ok) throw new Error(`Authentication discovery failed: HTTP ${response.status}`);
-    const settings = await response.json();
+    const discovery = new Repository({ repositoryUrl: environment.repositoryUrl });
+    const settings = await discovery.executeAction({
+      idOrPath: '/Root', name: 'GetClientRequestParameters', method: 'GET',
+      body: { clientType: 'adminui' }, requestInit: { redirect: 'error' },
+    });
     type = settings.authServerSettings?.type ?? settings.type;
     if (type !== 'SNAuth' && type !== 'IdentityServer') throw new Error('Unsupported authentication server type');
   }

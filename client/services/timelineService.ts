@@ -1,5 +1,4 @@
 import { TimelineEntryService } from './timelineEntryService';
-import { MediaLibraryService } from './mediaLibraryService';
 
 /**
  * Export a timeline and its entries to TSV format (Notepad++-friendly)
@@ -133,7 +132,7 @@ export async function deleteTimeline(idOrPath: string | number, permanent = fals
     throw new Error('Failed to delete timeline. Please check your connection and try again.');
   }
 }
-import { repository, assertOperations, captureOperationContext, readTimelineCards, readTimelineCoverReferences } from './sensenet';
+import { repository, assertOperations, captureOperationContext } from './sensenet';
 import { mediaLibraryPath } from '../projectPaths';
 import { timelinesPath } from '../projectPaths';
 import { TIMELINE_CONTENT_TYPE } from '../contentTypes';
@@ -152,7 +151,6 @@ export interface Timeline {
   created_at?: string;
   coverImageUrl?: string;
   image?: ImageDescriptor;
-  coverPending?: boolean;
   isVisible?: boolean;
   timelineType?: string;
 }
@@ -195,149 +193,6 @@ export async function createTimeline(data: { name: string; displayName?: string;
   }
   }, captureOperationContext());
 }
-
-type CardImage = ImageDescriptor & { inline?: { name: string; bytesBase64: string } };
-
-function cardImage({ inline, ...image }: CardImage, check: () => void): ImageDescriptor {
-  if (!inline || image.state !== 'active') return image;
-  const variant = image.variants?.find(candidate => candidate.name === inline.name);
-  let encoded: string | undefined = inline.bytesBase64;
-  image.takeInline = url => {
-    if (!encoded || variant?.url !== url || !variant.mimeType || !['image/webp', 'image/jpeg', 'image/png'].includes(variant.mimeType)) return;
-    try {
-      check();
-      const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
-      if (bytes.length === variant.byteLength) return new Blob([bytes], { type: variant.mimeType });
-    } catch { /* Ignore stale or malformed hints and use the normal read. */ }
-    finally { encoded = undefined; }
-  };
-  return image;
-}
-
-export async function getTimelines(includePrivate = false, characterFilter?: string, skip?: number, top?: number, sortOrder?: 'alphabetical' | 'created_desc', preview?: (cards: Timeline[]) => number[]): Promise<Timeline[]> {
-  try {
-    // Build query based on whether to include private timelines
-    let query = `+TypeIs:${TIMELINE_CONTENT_TYPE} +Hidden:0`;
-    if (!includePrivate) {
-      query += ` +IsVisible:true`;
-    }
-
-    // Add character filter if specified
-    if (characterFilter && characterFilter.trim() !== '') {
-      if (characterFilter === '#') {
-        // For non-alphabetic characters, use regex to match anything that doesn't start with a letter
-        query += ` +DisplayName:<'a'`;
-      } else {
-        // For alphabetic characters, use wildcard search
-        query += ` +DisplayName:'${characterFilter.toLowerCase()}*'`;
-      }
-    }
-
-    // Determine orderby based on sortOrder
-    let orderby: string[];
-    if (sortOrder === 'created_desc') {
-      orderby = ['CreationDate desc'];
-    } else {
-      // Default to alphabetical for all cases
-      orderby = ['DisplayName'];
-    }
-
-    // Build oData options
-    const oDataOptions = { query, orderby, skip: skip && skip > 0 ? skip : undefined, top: top && top > 0 ? top : undefined };
-
-    type CardRow = {
-      Id: number; 
-      Name: string;
-      DisplayName: string; 
-      Description?: string; 
-      SortOrder?: string | string[];
-      CreationDate: string;
-      CoverImageUrl?: string;
-      image?: CardImage;
-      IsVisible?: boolean;
-      TimelineType?: string;
-    };
-    const check = captureOperationContext();
-    const toCard = (row: Record<string, unknown>, pending = false): Timeline => {
-      const item = row as CardRow;
-      // Handle SortOrder as array or string, use first element if array, else default to 'chronological'
-      let sortOrder = 'chronological';
-      if (Array.isArray(item.SortOrder) && item.SortOrder.length > 0) {
-        sortOrder = item.SortOrder[0];
-      } else if (typeof item.SortOrder === 'string') {
-        sortOrder = item.SortOrder;
-      }
-      
-      return {
-        id: String(item.Id),
-        name: item.Name, 
-        displayName: item.DisplayName,
-        description: item.Description || '',
-        sort_order: sortOrder,
-        created_at: item.CreationDate,
-        coverImageUrl: pending ? undefined : item.CoverImageUrl,
-        coverPending: pending,
-        image: item.image && !pending ? cardImage(item.image, check) : undefined,
-        isVisible: typeof item.IsVisible === 'boolean' ? item.IsVisible : false,
-        timelineType: item.TimelineType || 'chronological',
-      };
-    };
-    const rows = await readTimelineCards(oDataOptions, items => preview?.(items.map(row => toCard(row, true))) ?? []);
-    check();
-    return rows.map(row => toCard(row));
-  } catch (error) {
-    console.error('Failed to load timelines:', error);
-    throw new Error('Failed to load timelines. Please check your connection and try again.');
-  }
-}
-
-/**
- * Get media cover images for a timeline to display in card montage
- * @param timelinePath Timeline path for fetching entries
- * @param limit Maximum number of covers to return (default: 4)
- */
-export async function getTimelineMediaCovers(timelinePath: string, limit = 4, signal?: AbortSignal): Promise<string[]> {
-  try {
-    const rows = await readTimelineCoverReferences(timelinePath, signal);
-
-    // Collect all available cover URLs
-    const allCoverUrls: string[] = [];
-    for (const item of rows) {
-      // Native snapshots expand references as arrays; legacy OData uses an object.
-      const mediaItem = Array.isArray(item.MediaItem) ? item.MediaItem[0] : item.MediaItem;
-      if (mediaItem) {
-        // Use the helper function to get cover URL (either from URL or binary field)
-        const coverUrl = MediaLibraryService.getCoverImageUrl(mediaItem as Parameters<typeof MediaLibraryService.getCoverImageUrl>[0]);
-        if (coverUrl) {
-          allCoverUrls.push(coverUrl);
-        }
-      }
-    }
-
-    // If we have fewer covers than requested, return all
-    if (allCoverUrls.length <= limit) {
-      return allCoverUrls;
-    }
-
-    // Randomly select covers from the available pool
-    const selectedCovers: string[] = [];
-    const availableCovers = [...allCoverUrls]; // Create a copy to avoid modifying original
-    
-    for (let i = 0; i < limit && availableCovers.length > 0; i++) {
-      const randomIndex = Math.floor(Math.random() * availableCovers.length);
-      selectedCovers.push(availableCovers[randomIndex]);
-      availableCovers.splice(randomIndex, 1); // Remove selected cover to avoid duplicates
-    }
-
-    return selectedCovers;
-  } catch (error) {
-    if (signal?.aborted) return [];
-    console.error('Failed to load timeline media covers:', error);
-    return [];
-  }
-}
-
-
 
 /**
  * Download an image blob from binaryhandler URL
