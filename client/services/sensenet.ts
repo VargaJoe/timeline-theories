@@ -7,7 +7,7 @@ import { createOperationGuard, guardRepository, snapshotRequestInit } from './op
 import { createDisplayPermissions } from './displayPermissions.mjs';
 import { fetchPermissionRows } from './permissionRequest.mjs';
 import { TYPES, validateFields } from '../domain/content.mjs';
-import { acknowledgeNativeCommands, applyNativeCommands, cachedNativeSnapshot, canUseLegacyRead, configureNativeAuth, invalidateNativeSnapshots, markNativeGatewayUnavailable, nativeCommandFailure, nativeCreationApplyStart, NativeApiError, nativeCoverPayload, nativeReadSidecarAvailable, nativeSnapshot, nativeSnapshots, requireNativeWriteReadiness } from './nativeApi';
+import { acknowledgeNativeCommands, applyNativeCommands, canUseLegacyRead, configureNativeAuth, invalidateNativeSnapshots, markNativeGatewayUnavailable, nativeCommandFailure, nativeCreationApplyStart, NativeApiError, nativeCoverPayload, nativeReadSidecarAvailable, nativeSnapshot, nativeSnapshots, requireNativeWriteReadiness } from './nativeApi';
 import type { NativeCommand, NativeSnapshot } from './nativeApi';
 export type { Operation } from './operationGuard.mjs';
 
@@ -114,63 +114,8 @@ async function checkedRepositoryFetch(input: RequestInfo, init?: RequestInit, aw
     return jsonResponse({ d: { results: result.completed.map(item => ({ Id: item.result.id, Deleted: true })) } });
   }
   checkContext();
-  const target = oDataTarget(url);
-  // SenseNet's SDK includes its default $top even on exact load() requests.
-  const exactContent = typeof target === 'number' || /\('(?:[^']|'')*'\)$/.test(decodeURIComponent(url.pathname));
-  const collection = !exactContent && ['query', '$filter', '$top', '$skip'].some(key => url.searchParams.has(key));
-  const action = /\/(?:HasPermission|AllowedChildTypes|EffectiveAllowedChildTypes|GetCurrentUser)$/i.test(url.pathname);
-  const selectedFields = (url.searchParams.get('$select') || '').split(',');
-  const editorRead = selectedFields.some(field => ['DisplayName', 'Title', 'Description', 'Position', 'Notes', 'SortOrder'].includes(field));
-  const domainCollection = collection && (domainPath(target) || typeof target === 'string' && target.toLowerCase().startsWith(environment.projectRoot.toLowerCase() + '/'));
-  const displayContent = method === 'GET' && !action && (domainPath(target) || domainCollection);
-  let sidecar = displayContent ? await nativeReadSidecarAvailable() : false;
-  let baseline: NativeSnapshot | undefined;
-  let baselineMedia = new Map<number, NativeSnapshot>();
-  if (sidecar && !collection && domainPath(target)) {
-    try {
-      baseline = await nativeSnapshot(target!, { refresh: editorRead || !cachedNativeSnapshot(target!) });
-      const mediaIds = baseline.Type === 'TimelineEntry' ? (Array.isArray(baseline.MediaItem) ? baseline.MediaItem : [baseline.MediaItem]).filter(id => typeof id === 'number') as number[] : [];
-      baselineMedia = new Map((await nativeSnapshots(mediaIds)).map(snapshot => [snapshot.Id, snapshot]));
-    } catch (error) {
-      if (!canUseLegacyRead(error)) throw error;
-      markNativeGatewayUnavailable(error); sidecar = false; baseline = undefined;
-    }
-  }
-  checkContext();
   const response = await originalFetch(input, requestInit, false);
   checkContext();
-  let content: { d?: Record<string, unknown> & { results?: Record<string, unknown>[] } } | undefined;
-  if (displayContent && response.ok && response.headers.get('content-type')?.includes('json')) {
-    content = await response.clone().json(); checkContext();
-    const rows = content?.d?.results || (content?.d ? [content.d] : []);
-    for (const row of rows) {
-      displayPermissions.remember(row);
-      for (const media of Array.isArray(row.MediaItem) ? row.MediaItem : row.MediaItem ? [row.MediaItem] : []) displayPermissions.remember(media);
-    }
-  }
-  if (!sidecar || method !== 'GET' || !response.ok || action || !response.headers.get('content-type')?.includes('json')) return response;
-  const value = content || await response.clone().json() as { d?: Record<string, unknown> & { results?: Record<string, unknown>[] } };
-  if (baseline && value.d && !Array.isArray(value.d.results)) return jsonResponse({ ...value, d: oDataSnapshot(baseline, value.d, baselineMedia) });
-  if (domainCollection && value.d?.results) {
-    const rows = value.d.results;
-    const ids = rows.map(row => row.Id).filter(id => Number.isSafeInteger(id)) as number[];
-    if (!ids.length) return response;
-    try {
-      const current = await nativeSnapshots(ids);
-      const members = new Map(current.map(snapshot => [snapshot.Id, snapshot]));
-      const mediaIds = current.filter(snapshot => snapshot.Type === 'TimelineEntry').flatMap(snapshot => Array.isArray(snapshot.MediaItem) ? snapshot.MediaItem : [snapshot.MediaItem]).filter(id => typeof id === 'number') as number[];
-      const media = new Map((await nativeSnapshots(mediaIds)).map(snapshot => [snapshot.Id, snapshot]));
-      checkContext();
-      return jsonResponse({ ...value, d: { ...value.d, results: rows.map(row => {
-        const snapshot = members.get(row.Id as number);
-        if (!snapshot) throw new Error('A listed item no longer has a readable native revision; reload');
-        return oDataSnapshot(snapshot, row, media);
-      }) } });
-    } catch (error) {
-      if (!canUseLegacyRead(error)) throw error;
-      markNativeGatewayUnavailable(error); checkContext(); return response;
-    }
-  }
   return response;
 }
 rawRepository.fetch = checkedRepositoryFetch;
@@ -281,6 +226,68 @@ export const repository = guardRepository(rawRepository, permissionGuard, {
     } };
   },
 });
+// Only coordinated edits need gateway revisions. Plain SDK reads must never
+// acquire them implicitly based on the URL or the fields selected by a caller.
+function rememberActions(row: Record<string, unknown>) {
+  displayPermissions.remember(row);
+  const refs = Array.isArray(row.MediaItem) ? row.MediaItem : [row.MediaItem];
+  for (const media of refs) if (media && typeof media === 'object') displayPermissions.remember(media);
+}
+
+export const coordinatedReader: typeof reader = {
+  async load(options) {
+    const check = captureOperationContext();
+    const target = permissionTarget(options.idOrPath);
+    let baseline: NativeSnapshot | undefined;
+    if (await nativeReadSidecarAvailable()) {
+      try {
+        check();
+        baseline = await nativeSnapshot(target, { refresh: true });
+      } catch (error) {
+        if (!canUseLegacyRead(error)) throw error;
+        markNativeGatewayUnavailable(error);
+      }
+    }
+    check();
+    const result = await repository.load(options);
+    check();
+    rememberActions(result.d);
+    if (baseline) {
+      if (baseline.Id !== result.d.Id) throw new Error('The selected item changed. Reload the editor.');
+      Object.assign(result.d, oDataSnapshot(baseline, result.d));
+    }
+    return result;
+  },
+  async loadCollection(options) {
+    const check = captureOperationContext();
+    const revisions = await nativeReadSidecarAvailable();
+    check();
+    const result = await repository.loadCollection(options);
+    check();
+    const rows: Array<{ Id: number } & Record<string, unknown>> = result.d.results;
+    rows.forEach(rememberActions);
+    if (!revisions || !rows.length) return result;
+    try {
+      const current = await nativeSnapshots(rows.map(row => row.Id));
+      check();
+      const mediaIds = current.filter(row => row.Type === 'TimelineEntry').flatMap(row =>
+        (Array.isArray(row.MediaItem) ? row.MediaItem : [row.MediaItem]).filter((id): id is number => typeof id === 'number'));
+      const media = new Map((await nativeSnapshots(mediaIds)).map(item => [item.Id, item]));
+      check();
+      const members = new Map(current.map(item => [item.Id, item]));
+      for (const row of rows) {
+        const snapshot = members.get(row.Id);
+        if (!snapshot) throw new Error('A listed item no longer has a readable native revision; reload');
+        Object.assign(row, oDataSnapshot(snapshot, row, media));
+      }
+    } catch (error) {
+      if (!canUseLegacyRead(error)) throw error;
+      markNativeGatewayUnavailable(error);
+      check();
+    }
+    return result;
+  },
+};
 export const assertOperations = permissionGuard.assert;
 export const canOperations = permissionGuard.can;
 export const canDisplayOperations = displayPermissions.can;

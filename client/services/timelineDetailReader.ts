@@ -11,12 +11,12 @@ const pageSize = 100;
 type CmsContent = { Id: number; Name: string; Path: string; Type: string; DisplayName: string } & Record<string, unknown>;
 type Media = CmsContent & Pick<MediaItemRef, 'CoverImageBin'>;
 type Entry = CmsContent & { MediaItem?: Media | Media[] | null; Position: number; Notes?: string };
-type Header = CmsContent & { Description?: string; CreationDate?: string; SortOrder?: string | string[]; TimelineType?: string | string[] };
+export type TimelineHeader = CmsContent & { Description?: string; CreationDate?: string; SortOrder?: string | string[]; TimelineType?: string | string[] };
 
 export async function readTimeline(name: string, signal: AbortSignal): Promise<Timeline> {
   const path = `${timelinesPath}/${safeName(name)}`;
   signal.throwIfAborted();
-  const { d } = await reader.load<Header>({
+  const { d } = await reader.load<TimelineHeader>({
     idOrPath: path,
     oDataOptions: {
       metadata: 'no',

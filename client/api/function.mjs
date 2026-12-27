@@ -226,7 +226,17 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
     if (content && method==='GET') { requireScope(context,'content:read'); const data=await context.repo.read(assertId(Number(content[1])));return descriptor(200,{data},[data.Id]); }
     if (cover && method==='GET') { requireScope(context,'content:read');const media=await context.repo.imageSourceSnapshot(assertId(Number(cover[1]))),binary=await readCover(context,media);if(!binary)throw new DomainError('cover_unavailable','Binary cover is unavailable.',404);return {status:200,headers:{'Content-Type':binary.contentType},body:binary.data,readTargets:[media.Id]}; }
     if (route==='lookup' && method==='POST') { requireScope(context,'content:read');const input=await bodyJson(request);if(Object.keys(input).some(k=>!['target','parent'].includes(k)))throw new DomainError('invalid_input','Lookup accepts target and optional parent.');const data=await context.repo.read(input.target,{parent:input.parent===true});return descriptor(200,{data},[data.Id]); }
-    if (route==='snapshots' && method==='POST') { requireScope(context,'content:read');const input=await bodyJson(request);if(!Array.isArray(input.ids)||input.ids.length>100||Object.keys(input).some(k=>k!=='ids'))throw new DomainError('invalid_input','Snapshot batch accepts at most 100 content IDs.');const ids=input.ids.map(id=>assertId(id)),data=await context.repo.readMany(ids);return descriptor(200,{data},data.map(row=>row.Id)); }
+    if (route === 'snapshots' && method === 'POST') {
+      requireScope(context, 'content:read');
+      const input = await bodyJson(request);
+      if (!Array.isArray(input?.ids) || input.ids.length > 100 || Object.keys(input).some(k => !['ids', 'includeImages'].includes(k)) ||
+          (input.includeImages !== undefined && typeof input.includeImages !== 'boolean')) {
+        throw new DomainError('invalid_input', 'Expected up to 100 content IDs and an optional includeImages boolean.');
+      }
+      const options = input.includeImages === false ? { image: false, binarySize: false } : {};
+      const data = await context.repo.readMany(input.ids.map(id => assertId(id)), options);
+      return descriptor(200, { data }, data.map(row => row.Id));
+    }
     const type={timelines:'Timeline',media:'MediaItem',books:'BookMediaItem',entries:'TimelineEntry'}[route];
     if (type && method==='GET') { requireScope(context,'content:read');for(const key of url.searchParams.keys())if(!['skip','top','search','timelineId','includeHidden'].includes(key))throw new DomainError('invalid_query','Unknown list parameter.');const data=await context.repo.list(type,{skip:Number(url.searchParams.get('skip')||0),top:Number(url.searchParams.get('top')||50),search:url.searchParams.get('search')||'',parentId:url.searchParams.has('timelineId')?Number(url.searchParams.get('timelineId')):undefined,includeHidden:url.searchParams.get('includeHidden')==='true'});return descriptor(200,data,data.items.map(row=>row.Id)); }
     if (route.startsWith('providers/') && method==='POST') {

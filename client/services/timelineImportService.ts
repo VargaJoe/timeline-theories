@@ -1,64 +1,63 @@
+import { lastContentPage } from './contentValues';
 import JSZip from 'jszip';
-import { TimelineEntryService, type TimelineEntry } from './timelineEntryService';
-import { acknowledgeNativeCommands, applyNativeCommands, nativeCoverPayload, NativeApiError } from './nativeApi';
+import { acknowledgeNativeCommands, applyNativeCommands, nativeCoverPayload, nativeSnapshots, NativeApiError } from './nativeApi';
 import type { NativeCommand, NativeApplyResult } from './nativeApi';
-import { repository, assertOperations, captureOperationContext } from './sensenet';
+import { reader, assertOperations, captureOperationContext } from './sensenet';
 import type { Operation } from './sensenet';
 import { mediaLibraryPath, timelinesPath } from '../projectPaths';
 import { decodeTimelineArchive, entryFieldsFromRow, coverMimeType } from '../domain/exchange.mjs';
 
 interface ImportResult { entriesCreated: number; entriesUpdated: number; entriesSkipped: number; errors: string[]; }
-const referenceId = (value: unknown): number | undefined => {
-  if (Array.isArray(value)) return referenceId(value[0]);
-  if (typeof value === 'number') return value;
-  if (value && typeof value === 'object') return Number((value as { Id?: number }).Id) || undefined;
-  return undefined;
-};
-function revisionOf(content: Record<string, unknown>): string {
-  const fields = ['Id', 'Name', 'Path', 'ParentId', 'Type', 'revision', 'ModificationDate', 'Version', 'DisplayName', 'Position', 'ChronologicalDate', 'ChronologicalDescription', 'Notes', 'EntryLabel', 'Importance', 'CoverImageBin'];
-  return JSON.stringify({ ...Object.fromEntries(fields.map(field => [field, content[field] ?? null])), MediaItem: referenceId(content.MediaItem), etag: (content.__metadata as { etag?: string } | undefined)?.etag });
-}
-function approvedRevision(content: Record<string, unknown>): string {
-  if (typeof content.revision !== 'string' || !content.revision) throw new Error('Import requires a revision from the configured application gateway');
-  return content.revision;
+// Import only needs the occurrence names to distinguish updates from creates.
+async function occurrenceIds(parentPath: string) {
+  const check = captureOperationContext();
+  const ids = new Map<string, number>();
+  for (;;) {
+    check();
+    const { d } = await reader.loadCollection({
+      path: parentPath, requestInit: { cache: 'no-store' },
+      oDataOptions: { query: '+TypeIs:TimelineEntry +Hidden:0', metadata: 'no',
+        select: ['Id', 'Name'], orderby: ['Id'], top: 100, skip: ids.size },
+    });
+    check();
+    for (const row of d.results) {
+      if (ids.has(row.Name)) throw new Error('Timeline contains ambiguous occurrence Names');
+      ids.set(row.Name, row.Id);
+    }
+    if (lastContentPage(d, ids.size, 100)) return ids;
+  }
 }
 
 export async function prepareTimelineImport(zipFile: File, timelineId: number, parentPath: string) {
   const checkContext = captureOperationContext();
+  if (!parentPath.startsWith(timelinesPath + '/')) throw new Error('Import target must be a local timeline');
   const { entries, covers } = await decodeTimelineArchive(JSZip, zipFile);
-  const parent = await repository.load({ idOrPath: parentPath });
-  if (parent.d.Id !== timelineId || parent.d.Type !== 'Timeline' || parent.d.Path !== parentPath || !parentPath.startsWith(timelinesPath + '/')) throw new Error('Import target must be the selected local timeline');
-  const existing = await TimelineEntryService.listTimelineEntries(timelineId, parentPath);
-  const byName = new Map<string | undefined, TimelineEntry>();
-  for (const entry of existing) {
-    if (byName.has(entry.name)) throw new Error('Timeline contains ambiguous occurrence Names');
-    byName.set(entry.name, entry);
+  checkContext();
+  const byName = await occurrenceIds(parentPath);
+  const targets = new Set([timelineId]);
+  for (const entry of entries) {
+    targets.add(Number(entry.mediaId));
+    const previous = byName.get(entry.entryName);
+    if (previous !== undefined) targets.add(previous);
   }
-  const revisions = new Map<string | number, string>([[parentPath, revisionOf(parent.d)]]);
-  const nativeRevisions = new Map<number, string>();
-  const mediaCache = new Map<number, { Id: number; Name: string; DisplayName: string }>();
+  checkContext();
+  const approved = new Map((await nativeSnapshots([...targets], { includeImages: false })).map(row => [row.Id, row]));
+  checkContext();
+  const parent = approved.get(timelineId);
+  if (parent?.Type !== 'Timeline' || parent.Path !== parentPath) throw new Error('Import target must be the selected local timeline');
   const coverByMedia = new Map<number, { bytes: Uint8Array; filename: string }>();
   const operations: Operation[] = [];
-  const plan: { fields: Record<string, unknown>; previous: TimelineEntry | undefined }[] = [];
-  for (const entry of entries) {
-    checkContext();
+  const plan = entries.map(entry => {
     const mediaId = Number(entry.mediaId);
-    let media = mediaCache.get(mediaId);
-    if (!media) {
-      const loaded = await repository.load({ idOrPath: mediaId });
-      if (!loaded.d.Path?.startsWith(mediaLibraryPath + '/') || !['MediaItem', 'BookMediaItem'].includes(loaded.d.Type)) throw new Error('Archive media reference is outside this library');
-      media = { Id: loaded.d.Id, Name: loaded.d.Name, DisplayName: loaded.d.DisplayName };
-      revisions.set(mediaId, revisionOf(loaded.d)); nativeRevisions.set(mediaId, approvedRevision(loaded.d)); mediaCache.set(mediaId, media);
-    }
+    const media = approved.get(mediaId);
+    if (!media?.Path.startsWith(mediaLibraryPath + '/') || !['MediaItem', 'BookMediaItem'].includes(media.Type)) throw new Error('Archive media reference is outside this library');
     const previous = byName.get(entry.entryName);
-    if (previous) {
-      const loaded = await repository.load({ idOrPath: previous.id });
-      if (loaded.d.Type !== 'TimelineEntry' || loaded.d.Path !== parentPath + '/' + entry.entryName || referenceId(loaded.d.MediaItem) !== mediaId) throw new Error('Archive reference conflicts with the existing occurrence');
-      revisions.set(previous.id, revisionOf(loaded.d));
-      nativeRevisions.set(Number(previous.id), approvedRevision(loaded.d));
+    if (previous !== undefined) {
+      const row = approved.get(previous);
+      if (row?.Type !== 'TimelineEntry' || row.Path !== parentPath + '/' + entry.entryName || row.MediaItem !== mediaId) throw new Error('Archive reference conflicts with the existing occurrence');
     }
-    const fields = entryFieldsFromRow(entry, { displayName: media.DisplayName });
-    operations.push(previous ? { target: previous.id, action: 'update' } : { target: parentPath, action: 'create', contentType: 'TimelineEntry' });
+    const fields = entryFieldsFromRow(entry, { displayName: typeof media.DisplayName === 'string' ? media.DisplayName : undefined });
+    operations.push(previous ? { target: previous, action: 'update' } : { target: parentPath, action: 'create', contentType: 'TimelineEntry' });
     if (entry.coverImageFilename) {
       const bytes = covers.get(entry.coverImageFilename)!;
       const previousCover = coverByMedia.get(mediaId);
@@ -68,16 +67,16 @@ export async function prepareTimelineImport(zipFile: File, timelineId: number, p
         operations.push({ target: mediaId, action: 'upload' });
       }
     }
-    plan.push({ previous, fields });
-  }
+    return { previous, fields };
+  });
   const commands: NativeCommand[] = [];
   for (const [mediaId, cover] of coverByMedia) {
     const payload = await nativeCoverPayload(new Blob([Uint8Array.from(cover.bytes).buffer], { type: coverMimeType(cover.bytes) }), cover.filename);
     checkContext();
-    commands.push({ action: 'cover', targetId: mediaId, expectedRevision: nativeRevisions.get(mediaId), ...payload });
+    commands.push({ action: 'cover', targetId: mediaId, expectedRevision: approved.get(mediaId)!.revision, ...payload });
   }
   for (const { fields, previous } of plan) {
-    commands.push(previous ? { action: 'update', targetId: Number(previous.id), expectedRevision: nativeRevisions.get(Number(previous.id)), fields } :
+    commands.push(previous ? { action: 'update', targetId: previous, expectedRevision: approved.get(previous)!.revision, fields } :
       { action: 'create', type: 'TimelineEntry', parentId: timelineId, fields: { ...fields, IsOptional: false } });
   }
   const entryCounts = (receipt: NativeApplyResult): ImportResult => {
@@ -97,16 +96,19 @@ export async function prepareTimelineImport(zipFile: File, timelineId: number, p
   return { operations: operations.map(operation => ({ ...operation })), execute: async (): Promise<ImportResult> => {
     checkContext();
     if (executed) throw new Error('Import plan has already been executed');
-    await assertOperations(operations);
-    for (const [target, expected] of revisions) {
-      const current = await repository.load({ idOrPath: target });
-      if (revisionOf(current.d) !== expected) throw new Error('Import target changed after preparation; prepare the archive again');
+    executed = true;
+    const currentNames = await occurrenceIds(parentPath);
+    checkContext();
+    for (const item of plan) if (currentNames.get(String(item.fields.Name)) !== item.previous) throw new Error('Timeline occurrences changed after preparation; prepare the archive again');
+    for (const current of await nativeSnapshots([...targets], { includeImages: false })) {
+      const expected = approved.get(current.Id);
+      if (!expected || current.revision !== expected.revision || current.ModificationDate !== expected.ModificationDate) {
+        throw new Error('Import target changed after preparation; prepare the archive again');
+      }
     }
-    // A newly-created occurrence must also invalidate a prepared create command.
-    const currentEntries = await TimelineEntryService.listTimelineEntries(timelineId, parentPath);
-    const currentNames = new Map(currentEntries.map(entry => [entry.name, entry.id]));
-    for (const item of plan) if (currentNames.get(String(item.fields.Name)) !== item.previous?.id) throw new Error('Timeline occurrences changed after preparation; prepare the archive again');
-    await assertOperations(operations); checkContext(); executed = true;
+    checkContext();
+    await assertOperations(operations);
+    checkContext();
     if (!commands.length) return { entriesCreated: 0, entriesUpdated: 0, entriesSkipped: 0, errors: [] };
     let receipt: NativeApplyResult;
     try { receipt = await applyNativeCommands(commands, checkContext); }
@@ -121,8 +123,4 @@ export async function prepareTimelineImport(zipFile: File, timelineId: number, p
     acknowledgeNativeCommands(commands);
     return entryCounts(receipt);
   } };
-}
-export async function importTimelineFromZip(zipFile: File, timelineId: number, parentPath: string, suppliedRepository: typeof repository): Promise<ImportResult> {
-  if (suppliedRepository !== repository) throw new Error('Repository mismatch');
-  return (await prepareTimelineImport(zipFile, timelineId, parentPath)).execute();
 }

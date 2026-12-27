@@ -11,7 +11,7 @@ import { DragDropContext, Droppable, Draggable } from 'react-beautiful-dnd';
 import { useParams, Link } from 'react-router-dom';
 import { LazyImage } from '../components/LazyImage';
 import { mediaLibraryPath, timelinesPath } from '../projectPaths';
-import { reader, repository, assertOperations, captureOperationContext, patchContentWithRevision, type Operation } from '../services/sensenet';
+import { reader, coordinatedReader, assertOperations, captureOperationContext, patchContentWithRevision, type Operation } from '../services/sensenet';
 import { usePermissions, usePermissionState } from '../hooks/usePermissions';
 import { PermissionContent } from '../components/PermissionContent';
 import { PermissionUnavailable } from '../components/PermissionUnavailable';
@@ -22,6 +22,7 @@ import { singleChoice } from '../services/contentValues';
 import { siteConfig } from '../configuration';
 import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata } from './TimelineDetail';
 import { getCoverImageUrl, useTimelineBackground } from './timelineDetailDisplay';
+import type { TimelineHeader } from '../services/timelineDetailReader';
 import type { Timeline } from '../services/timelineService';
 import type { TimelineEntry } from '../services/timelineEntryService';
 
@@ -62,6 +63,7 @@ interface DroppableProvided {
 export default function TimelineEditorPage() {
   const auth = useSharedAuth();
 
+  const [exchangeError, setExchangeError] = useState('');
   // Export handler
   const [isExporting, setIsExporting] = useState(false);
   const handleExportTimeline = async () => {
@@ -69,16 +71,15 @@ export default function TimelineEditorPage() {
     const checkContext = captureOperationContext();
     const parentPath = `${timelinesPath}/${timeline.name}`;
 
+    setExchangeError('');
     setIsExporting(true);
     try {
-      await assertOperations([{ target: timeline.id, action: 'read' }]);
       const { exportTimelineAsZip } = await import('../services/timelineExportService');
       checkContext();
       const result = await exportTimelineAsZip(
         Number(timeline.id),
         timeline.name,
-        parentPath,
-        repository
+        parentPath
       );
       checkContext();
 
@@ -94,7 +95,7 @@ export default function TimelineEditorPage() {
 
       console.log(`[TimelineEditorPage] Export complete. Skipped images: ${result.skippedImagesCount}`);
     } catch (err) {
-      console.error('Export error:', err);
+      setExchangeError(err instanceof Error ? err.message : 'Failed to export timeline.');
     } finally {
       setIsExporting(false);
     }
@@ -109,11 +110,11 @@ export default function TimelineEditorPage() {
     const checkContext = captureOperationContext();
     const parentPath = `${timelinesPath}/${timeline.name}`;
 
+    setExchangeError('');
     setIsImporting(true);
     try {
       const { prepareTimelineImport } = await import('../services/timelineImportService');
       const plan = await prepareTimelineImport(file, Number(timeline.id), parentPath);
-      await assertOperations(plan.operations);
       checkContext();
       const result = await plan.execute();
 
@@ -121,13 +122,14 @@ export default function TimelineEditorPage() {
 
       // Reload entries after import
       setEntriesLoading(true);
-      const entries = await TimelineEntryService.listTimelineEntries(Number(timeline.id), parentPath);
+      const entries = await TimelineEntryService.listTimelineEntries(Number(timeline.id), parentPath, timeline.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader);
+      checkContext();
       setEntries(entries);
-      setEntriesLoading(false);
     } catch (err) {
       console.error('Import error:', err);
       setError(err instanceof Error ? err.message : 'Failed to import timeline.');
     } finally {
+      setEntriesLoading(false);
       setIsImporting(false);
     }
   };
@@ -168,7 +170,7 @@ export default function TimelineEditorPage() {
   const [editingEntry, setEditingEntry] = useState<TimelineEntry | null>(null);
   const [loadedContext, setLoadedContext] = useState('');
 
-  const editorReader = directEditor() ? reader : repository;
+  const editorReader = directEditor() ? reader : coordinatedReader;
   const timelinePath = timelineName ? `${timelinesPath}/${timelineName}` : '';
   const readContext = JSON.stringify([timelinePath, auth.accessToken, auth.user?.Id, auth.user?.sub]);
   const readPermission = usePermissionState(timelinePath ? [{ target: timelinePath, action: 'read' }] : []);
@@ -176,7 +178,8 @@ export default function TimelineEditorPage() {
   const canCreateEntry = usePermissions(timelinePath ? [{ target: timelinePath, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE }] : []);
   const reorderOperations: Operation[] = entries.map(entry => ({ target: entry.id, action: 'update' }));
   const canReorder = usePermissions(reorderOperations);
-  const mediaUpdateOperations: Operation[] = entries.flatMap(entry => entry.mediaItem ? [{ target: entry.mediaItem.Id, action: 'update' as const }] : []);
+  const mediaTargets = [...new Set(entries.flatMap(entry => entry.mediaItem ? [entry.mediaItem.Id] : []))].map(Id => ({ Id }));
+  const mediaUpdateOperations: Operation[] = mediaTargets.map(({ Id }) => ({ target: Id, action: 'update' }));
   useEffect(() => {
     if (!canReorder) { setReorderMode(false); setPendingOrder(null); }
   }, [canReorder]);
@@ -193,10 +196,11 @@ export default function TimelineEditorPage() {
     const loadTimeline = async () => {
       try {
         setLoading(true);
+        setExchangeError('');
         setError(null);
         setEntries([]);
         const parentPath = timelinePath;
-        const result = await editorReader.load({
+        const result = await editorReader.load<TimelineHeader & { CoverImageUrl?: string; image?: Timeline['image'] }>({
           idOrPath: parentPath,
           oDataOptions: {
             metadata: 'no',
@@ -784,6 +788,9 @@ export default function TimelineEditorPage() {
         </PermissionContent>}
         <TimelineMetadata timeline={timeline} />
       </PageHeader>
+      {exchangeError && <p role="alert">
+        {exchangeError} <button type="button" onClick={() => setExchangeError('')}>Dismiss</button>
+      </p>}
 
       {/* Main Content */}
       <div className="main-content" style={{
@@ -1097,21 +1104,7 @@ export default function TimelineEditorPage() {
 
       {/* Bulk Update Dialog */}
       {showBulkUpdateDialog && <PermissionContent operations={entries.flatMap(entryReadOperations)} fallback={null}><BulkUpdateDialog
-        mediaItems={entries
-          .map(entry => entry.mediaItem)
-          .filter((item): item is NonNullable<typeof item> => item !== null)
-          .map(ref => ({
-            Id: ref.Id,
-            Name: ref.Name || '',
-            DisplayName: ref.DisplayName || ref.Name || '',
-            Title: ref.Title,
-            Subtitle: ref.Subtitle,
-            Description: '',
-            MediaType: ref.MediaType || '',
-            CoverImageUrl: ref.CoverImageUrl,
-            CreationDate: '',
-            CreatedBy: { DisplayName: '' }
-          }))}
+        mediaItems={mediaTargets}
         isOpen={showBulkUpdateDialog}
         onClose={() => setShowBulkUpdateDialog(false)}
         onUpdateComplete={(updatedCount) => {

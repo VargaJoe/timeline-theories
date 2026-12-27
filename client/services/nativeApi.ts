@@ -582,11 +582,15 @@ export async function requireNativeWriteReadiness(target: string | number, paren
   try { await flight.promise; } finally { if (writeReadiness === flight) writeReadiness = undefined; }
 }
 
-export function rememberNativeSnapshot(value: NativeSnapshot): NativeSnapshot {
-  currentIdentity();
+function validateSnapshot(value: NativeSnapshot): NativeSnapshot {
   if (!Number.isSafeInteger(value?.Id) || value.Id < 1 || typeof value.revision !== 'string' || !value.revision || typeof value.Type !== 'string' || typeof value.Path !== 'string') {
     throw new NativeApiError('The native gateway did not return a content revision.', 502, 'native_revision_missing');
   }
+  return value;
+}
+export function rememberNativeSnapshot(value: NativeSnapshot): NativeSnapshot {
+  currentIdentity();
+  validateSnapshot(value);
   snapshots.set(value.Id, value);
   targets.set(String(value.Id), value.Id); targets.set(value.Path, value.Id);
   return value;
@@ -622,27 +626,29 @@ export async function nativeSnapshot(target: string | number, { parent = false, 
   }
   const value = await read; assertSnapshotRead(subject, epoch); targets.set(String(target), value.Id); return value;
 }
-export async function nativeSnapshots(ids: number[]): Promise<NativeSnapshot[]> {
+export async function nativeSnapshots(ids: number[], { includeImages = true } = {}): Promise<NativeSnapshot[]> {
+  // A metadata-only read must never replace a coordinated editor's full baseline.
+  const reads = includeImages ? snapshotReads : new Map<number, Promise<NativeSnapshot>>();
   const subject = currentIdentity(), epoch = snapshotReadEpoch;
-  const uniqueIds = [...new Set(ids)], missing = uniqueIds.filter(id => !snapshotReads.has(id));
+  const uniqueIds = [...new Set(ids)], missing = uniqueIds.filter(id => !reads.has(id));
   let previousBatch: Promise<NativeSnapshot[]> | undefined;
   for (let index = 0; index < missing.length; index += 100) {
     const batchIds = missing.slice(index, index + 100);
     const batch = (previousBatch ?? Promise.resolve()).then(async () => {
       assertSnapshotRead(subject, epoch);
-      const values = await nativeRequest<NativeSnapshot[]>('/snapshots', { method: 'POST', body: JSON.stringify({ ids: batchIds }) });
+      const values = await nativeRequest<NativeSnapshot[]>('/snapshots', { method: 'POST', body: JSON.stringify({ ids: batchIds, ...(!includeImages && { includeImages }) }) });
       assertSnapshotRead(subject, epoch);
       if (!Array.isArray(values) || values.length !== batchIds.length || values.some((value, offset) => value?.Id !== batchIds[offset])) {
         throw new NativeApiError('The native gateway returned a different snapshot batch.', 502, 'native_snapshot_batch_invalid');
       }
-      return values.map(rememberNativeSnapshot);
+      return values.map(includeImages ? rememberNativeSnapshot : validateSnapshot);
     });
-    for (const [offset, id] of batchIds.entries()) trackSnapshotRead(snapshotReads, id, batch.then(values => values[offset]));
+    for (const [offset, id] of batchIds.entries()) trackSnapshotRead(reads, id, batch.then(values => values[offset]));
     previousBatch = batch;
   }
   // Only unfinished reads are shared. Later loads still perform fresh caller-ACL
   // reads, including when a settled snapshot already exists in the editor cache.
-  const values = await Promise.all(uniqueIds.map(id => snapshotReads.get(id)!));
+  const values = await Promise.all(uniqueIds.map(id => reads.get(id)!));
   assertSnapshotRead(subject, epoch);
   return values;
 }

@@ -238,6 +238,29 @@ async function browserFixture(t) {
 }
 const observe = promise => promise.then(value => ({ value }), error => ({ error }));
 
+test('metadata batches skip size and presentation without changing the owner revision', async () => {
+  const full = stockFixture(() => {}), lean = stockFixture(() => {});
+  lean.repo.images.presentation = () => assert.fail('Unexpected presentation read');
+  const owner = await full.repo.read(10);
+  const [metadata] = await lean.repo.readMany([10], { image: false, binarySize: false });
+  assert.equal(metadata.revision, owner.revision);
+  assert.equal(metadata.Title, owner.Title);
+  assert.equal(metadata.image, undefined);
+  assert.equal(metadata.CoverImageBin.Size, undefined);
+  assert.equal(lean.calls.includes('head'), false);
+});
+
+test('metadata batches leave pending and cached editor reads alone', async t => {
+  const f = await browserFixture(t);
+  const full = f.native.nativeSnapshots([1]);
+  const lean = f.native.nativeSnapshots([1], { includeImages: false });
+  await tick();
+  assert.deepEqual(f.calls.map(call => call.input), [{ ids: [1] }, { ids: [1], includeImages: false }]);
+  f.reply(0, [snapshot(1, 'editor')]); await full;
+  f.reply(1, [snapshot(1, 'preview')]); assert.equal((await lean)[0].Title, 'preview');
+  assert.equal(f.native.cachedNativeSnapshot(1).Title, 'editor');
+});
+
 test('overlapping snapshot batches share only unfinished IDs and retain each caller order', async t => {
   const f = await browserFixture(t), first = f.native.nativeSnapshots([2, 1, 2]), second = f.native.nativeSnapshots([1, 3]);
   await tick(); assert.deepEqual(f.calls.map(call => call.input.ids), [[2, 1], [3]]);

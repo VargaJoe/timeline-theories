@@ -16,7 +16,7 @@ const config = moduleUrl(`export const environment={projectRoot:'/Root/Fixture'}
 let source = ts.transpileModule(fs.readFileSync(new URL('../client/services/imageVariantService.ts', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
 for (const [from, to] of [['../configuration', config], ['./nativeApi', native], ['./sensenet', context], ['../utils/posterStripLayout.mjs', new URL('../client/utils/posterStripLayout.mjs', import.meta.url).href]]) source = source.replaceAll(`'${from}'`, JSON.stringify(to));
 source = source.replace("from '../utils/imageReadRetry'", `from '${imageReadRetryModuleUrl}'`);
-const { ImagePublication, OriginalImageUpload, imageCapabilities, imagePresentation, sourceForGeneration, resumeImageSet } = await import(moduleUrl(source));
+const { ImagePublication, OriginalImageUpload, imageCapabilities, editorImagePresentation, ImagePreviewSourceSession, resumeImageSet, restoreOriginalPresentation } = await import(moduleUrl(source));
 
 function savedPublication() {
   const generationId = crypto.randomUUID(), owner = { Id: 7, revision: 'sha256:' + 'a'.repeat(64) };
@@ -133,16 +133,24 @@ test('missing, malformed or uncertain before-write claims retain exact own-step 
   }
 });
 
-test('a stored generic MIME original reaches guarded byte decoding without changing original metadata', async () => {
-  const owner = { Id: 8, CoverImageBin: { ContentType: 'application/octet-stream' } }, calls = [], snapshots = [];
-  globalThis.imagePublicationFixture = { owner, snapshots, async request(path) { calls.push(path); throw Error('Source preparation must not request a presentation or a native image operation.'); } };
-  assert.deepEqual(await sourceForGeneration(8, new AbortController().signal), { id: 8, url: '/api/v1/content/8/cover' });
-  assert.equal(owner.CoverImageBin.ContentType, 'application/octet-stream'); assert.deepEqual(calls, []);
-  assert.deepEqual(snapshots, [[8, { refresh: true }]], 'Source preparation must inspect a fresh stored-original snapshot.');
-  for (const contentType of ['', 'application/pdf', 'image/svg+xml', 'text/plain']) {
-    globalThis.imagePublicationFixture.owner = { Id: 8, CoverImageBin: { ContentType: contentType } };
-    await assert.rejects(sourceForGeneration(8, new AbortController().signal), /Upload an original/);
-  }
+test('media preview uses the authorized source batch for a generic MIME original without a separate lookup', async () => {
+  const owner = { Id: 8, revision: 'sha256:' + 'b'.repeat(64), CoverImageBin: { ContentType: 'application/octet-stream' } };
+  const snapshots = [], signal = new AbortController().signal, bytes = Uint8Array.of(255, 216, 255);
+  globalThis.imagePublicationFixture = { owner, snapshots, async request(path, init) {
+    assert.equal(path, '/images/preview-sources');
+    assert.deepEqual(JSON.parse(init.body), { ownerId: 8, sourceIds: [8] });
+    return { owner, sources: [{ id: 8, url: '/api/v1/content/8/cover', version: owner.revision }] };
+  }, async response(path) {
+    assert.equal(path, '/content/8/cover');
+    return new Response(bytes, { headers: { 'Content-Type': 'image/jpeg' } });
+  } };
+  const session = new ImagePreviewSourceSession(8);
+  const prepared = await session.prepare([8], signal);
+  const blob = await prepared.fetchSource(prepared.sources[0], signal);
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), bytes);
+  assert.equal(owner.CoverImageBin.ContentType, 'application/octet-stream');
+  assert.deepEqual(snapshots, []);
+  session.dispose();
 });
 
 test('a confirmed image step cannot lend its recovery reference to a later failed upload', async () => {
@@ -179,7 +187,7 @@ test('image publisher retries exact draft/upload/seal keys without staging binar
     return { setId: 90, sealed: true };
   }, async apply(value) { commands.push(value); return { ok: true }; } };
   assert.equal((await imageCapabilities()).available, true, 'nativeRequest already unwraps data');
-  assert.deepEqual((await imagePresentation(7, undefined, true)).recipe.sourceIds, [8]);
+  assert.deepEqual((await editorImagePresentation(7, new AbortController().signal)).recipe.sourceIds, [8]);
   const generated = { sources: [{ id: 8, stamp: 'a'.repeat(64), url: '/api/v1/content/8/cover' }], recipe: { template: 'poster-strip-v1', sourceIds: [8], seed: 42 },
     variants: [{ name: 'w400', width: 400, height: 200, mimeType: 'image/webp', byteLength: 3, sha256: 'b'.repeat(64), blob: new Blob(['abc']) }] };
   const intent = new ImagePublication(7, generated, 'timeline-composite', owner);
@@ -318,10 +326,19 @@ test('timeout on a later variant keeps the exact generation, bytes and keys unti
   assert.equal(next.hasStartedMutation, false);
 });
 
-test('retry after a completed publication and failed presentation refresh performs no second activation', async () => {
+test('restore cancelled during the owner lookup cannot activate another presentation', async () => {
+  const controller = new AbortController(), snapshots = [];
+  globalThis.imagePublicationFixture = { snapshots, get owner() { controller.abort(); return { Id: 7, revision: 'before' }; },
+    apply() { assert.fail('A closed session must not send an activation'); } };
+  await assert.rejects(restoreOriginalPresentation(7, controller.signal), { name: 'AbortError' });
+  assert.deepEqual(snapshots, [[7, { refresh: true }]]);
+});
+
+test('retry after a completed publication and failed presentation refresh performs no second activation or owner read', async () => {
   let writes = 0, activations = 0, refreshes = 0;
   const owner = { Id: 7, revision: 'before' };
-  globalThis.imagePublicationFixture = { owner, async request(path) {
+  const snapshots = [], signal = new AbortController().signal;
+  globalThis.imagePublicationFixture = { owner, snapshots, async request(path) {
     if (path.endsWith('/image-presentation/editor')) {
       if (++refreshes === 1) throw Error('lost display refresh');
       return { state: 'active', setId: 90 };
@@ -331,9 +348,10 @@ test('retry after a completed publication and failed presentation refresh perfor
   }, async apply() { activations++; } };
   const intent = new ImagePublication(7, { sources: [], variants: [], recipe: { sourceIds: [] } }, 'timeline-composite', owner);
   await intent.publish(new AbortController().signal, () => {});
-  await assert.rejects(imagePresentation(7, undefined, true), /lost display/);
+  await assert.rejects(editorImagePresentation(7, signal), /lost display/);
   await intent.publish(new AbortController().signal, () => {});
-  assert.equal((await imagePresentation(7, undefined, true)).state, 'active');
+  assert.equal((await editorImagePresentation(7, signal)).state, 'active');
+  assert.deepEqual(snapshots, [[7, { refresh: true }]]);
   assert.equal(writes, 2);
   assert.equal(activations, 1);
 });
