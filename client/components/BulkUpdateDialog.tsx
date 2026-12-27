@@ -6,7 +6,7 @@ import type { Operation } from '../services/sensenet';
 import { usePermissions } from '../hooks/usePermissions';
 
 interface BulkUpdateDialogProps {
-  mediaItems: MediaItem[];
+  mediaItems: Pick<MediaItem, 'Id'>[];
   isOpen: boolean;
   onClose: () => void;
   onUpdateComplete: (updatedCount: number) => void;

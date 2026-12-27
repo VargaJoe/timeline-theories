@@ -1,6 +1,6 @@
 # Timeline Theories – optimalizálási terv
 
-2026. december 15. · Megvalósítás és visszamérés 2026. december 16-án
+2026. december 15. · Megvalósítás és visszamérés 2026. december 16–27.
 
 ## Megvalósult változat
 
@@ -11,14 +11,32 @@ A jelenlegi React-alkalmazásban megtartottuk a sense/NET tartalomfát. A látog
 | 10 új böngészőkörnyezet | 621 ms | 881 ms | 1 275 ms |
 | 10 ismételt megnyitás ugyanabban a környezetben | 329 ms | 580 ms | 816 ms |
 
-A helyi, csak olvasó build statikus fájljait a teszt helyből szolgálta ki, a CMS a valódi plastice repository volt. A Chrome ablakmérete 1440 × 900. A mérés navigációtól az első kártyalink DOM-beli megjelenéséig, illetve a kép sikeres betöltési eseményéig tartott. A p90 a sorba rendezett tíz időből a kilencedik. A böngésző hálózati útválasztása miatt a második megnyitás nem tekinthető teljes HTTP-cache mérésnek. A hosztolt oldal teljesítménye külön ellenőrzendő.
+A helyi, csak olvasó build statikus fájljait a teszt helyből szolgálta ki, a CMS a valódi plastice repository volt. A Chrome ablakmérete 1440 × 900. A mérés navigációtól az első kártyalink DOM-beli megjelenéséig, illetve a kép sikeres betöltési eseményéig tartott. A p90 a sorba rendezett tíz időből a kilencedik. A böngésző hálózati útválasztása miatt a második megnyitás nem tekinthető teljes HTTP-cache mérésnek. A helyi és az éles mérések külön minták.
 
 - Mind a 20 W mintában egyetlen `loadCollection` és a kész 800 px-es WebP letöltése szolgálta ki a kártyát. A közös három kérés az azonosítás módjának felderítése, a háttér metaadata és maga a háttér. Nulla `snapshots`, `lookup`, `capabilities` vagy képenkénti jogosultságvizsgálat indult.
 - A [kártyaolvasó](../client/services/cardReader.ts) az aktív készlet mutatóját és a fájlokat olvassa. A receptet tároló köztes mappák kizárólag a CQL-feltételben szerepelnek. A méretet a látható hely és a képernyő pixelsűrűsége dönti el. A [poszterszám felismerése](../client/utils/posterCount.ts) a már dekódolt kép rögzített kereteit használja. A különböző méretekkel, 1–12 poszterrel és kétféle átlátszósággal végzett 72 Chrome-próba sikerült. Ha a böngésző nem engedi a képpontok olvasását, az eredeti kép látható marad.
 - A levágható vegyes oldal miatt az alkalmazás nem tesz belső `.TOP` korlátot a képek mellé. Betűszűrőnél egy teljes, legfeljebb 100 soros vegyes választ használ. Csonkoláskor, lapozáskor, az összes timeline és a médiatár esetén előbb a kártyákat lapozza, majd a laphoz közösen olvassa a képadatokat. A régi montázsok közösen kapják a kibontott médiákat. A 6+6 kártyás próba 12 egyedi útvonalat eredményezett. A böngésző vissza gombja a lapméretet és a görgetést is visszaállította. A visszatéréskor legfeljebb 500 sort kérünk újra.
 - A [timeline-részlet](../client/services/timelineDetailReader.ts) a fejlécben szereplő típusnak megfelelő sorrendben, lapokban olvassa a bejegyzéseket és azok médiáit. A lapon szereplő egyedi médiaazonosítókhoz egy közös, lapozható SN Client-lekérdezés adja a képméreteket. Képadathiba esetén a címek továbbra is olvashatók. A [médiatár](../client/services/mediaReader.ts) az almappákat is kezeli. Ellenőrzött útvonalak a W, R, C, All, Western Brothers, médiatár, They Call Me Trinity és a mobil W. A `renderApp` tömörített mérete kb. 359 kB-ról 213 kB-ra csökkent.
-- A [szerkesztő](../client/services/sensenet.ts) az SN Clienttel kér együttes műveleti jogosultságokat. Az egyszerű módosítást az SDK `patch` metódusa indítja a meglévő összehangolt írási úton. A képfeltöltésből kikerült a kézzel épített feltöltési cím és a megismételt tartalomolvasás. A sorrend mentése után a frissítést csoportosítottuk. A két szerkesztős helyi szimulációban a második, elavult módosítás HTTP 409 választ kapott változó és változatlan `VersionId` mellett is. A valódi CMS feltételes írását több verziózási módban még nem igazoltuk, ezért a szerkesztő mentési ütközésvédelme megmaradt.
-- A 4.2.0-s kliens `enableautofilters` eltérését kizárólag a képtárolók lekérdezésénél kezeljük. A szerkesztő belépését valódi felhasználóval és a publikálást élesben nem teszteltük. Az éles CMS-en kizárólag olvasás történt.
+- A 4.2.0-s kliens `enableautofilters` eltérését kizárólag a képtárolók lekérdezésénél kezeljük.
+
+### P4 – Szerkesztés SNAuth-tal
+
+A #80 látogatói változásait a #83 és a #84 szerkesztői változásai követték. Írható SNAuth-profilon, automatikus felismeréskor is, a [szerkesztő](../client/services/snEditor.ts) közvetlenül az SN Clientet használja. Az egyszerű mentés csak a módosított mezőket küldi. Sorrendmentéskor csak a megváltozott pozíciók íródnak. A törlést, jogosultságokat, verziózást és az eredeti kép tárolását a stock CMS kezeli. Azonos mező két fülön történő felülírásakor az utolsó mentés marad meg. Az egyszemélyes üzemeltetés miatt ez az elfogadott működés, felülírja az eredeti P4 többfelhasználós célját.
+
+Az éles W-listán a cím 1,24 s, a borító 1,42 s mediánnal jelent meg. A #84 után az éles SNAuth-os címmentés hat összehasonlítható mintájának mediánja 413 ms volt (202–863 ms), a mentés jelzésétől a felületi visszaigazolásig. Az utolsó mintában egyetlen SDK PATCH ment ki. Ezek a P5 előtti eredmények. Más műveletekre nem általánosíthatók.
+
+### P5 – Melyik művelethez maradt snapshot?
+
+A [szerkesztői kapcsolat](../client/services/sensenet.ts) már nem indít kiegészítő olvasást egy GET URL-je alapján. A [műveletenkénti leírás](local-editor-prototype.md) tartalmazza a tesztelés lépéseit is.
+
+| Fogyasztó | Mi történik? |
+|---|---|
+| Látogató és egyszerű SNAuth-szerkesztés | A megjelenítés és a közvetlen mezőmentés nem kér alkalmazás-snapshotot. |
+| [ZIP-export](../client/services/timelineExportService.ts) | Egy fejléc és laponként egy bejegyzéslekérés kibontott médiával. Egy közös médiához azonos borítót csak egyszer töltünk le a ZIP készítésekor. Külső képhez az alkalmazás képkiszolgálója kell. |
+| [ZIP-import](../client/services/timelineImportService.ts) | A névjegyzékhez csak Id és Name kell. Előkészítéskor és végrehajtás előtt a cél timeline, az érintett médiák és a módosítandó bejegyzések azonosítóit legfeljebb százas csomagokban olvassuk. A mentés a jóváhagyott tervet használja. |
+| [Tömeges metaadat-frissítés](../client/services/mediaUpdateService.ts) | A média azonosítója egyszer szerepel az előnézetben. A megjelenített adat és a jóváhagyás azonos válaszból származik. Az importtal együtt kihagyja a képmérethez tartozó HEAD-et és a képleírás beágyazását. A terv ellenőrzéséhez továbbra is kell az aktív kép azonosítója. |
+| [Képszerkesztés](../client/services/imageVariantService.ts) | A recept és a piszkozatok párhuzamosan töltődnek. Közzétételkor a kiválasztott forrásokat és a mentett tulajdonost ellenőrizzük. A félbemaradt művelet ugyanazzal az azonosítóval folytatható. |
+| Összehangolt szerkesztő, agent API, helyreállítás | A külön kérhető teljes állapot a műveleti tervhez, visszaigazoláshoz és folytatáshoz kell. A korábbi API-fogyasztók alapértelmezésben ugyanazt a teljes választ kapják. |
 
 A további fejezetek az eredeti tervet és a diagnózis idején készült próbákat dokumentálják. A mellékelt Node-próba az eredeti fájl azonosítását a szerkesztési recepttel is ellenőrzi. Az alkalmazás látogatói válasza ezt a receptet már nem kéri le.
 

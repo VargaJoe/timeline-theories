@@ -9,6 +9,7 @@ import { decodeArchive } from '../client/api/exchange.mjs';
 import { followNativeResponse } from './m1-client.mjs';
 const require = createRequire(import.meta.url);
 const local = require('./m0-local-api.cjs');
+const { authenticate } = require('./m0-snauth-smoke.cjs');
 const GATEWAY = 'https://localhost:8080', PROJECT = '/Root/Content/timelines';
 const BINDING = { 'X-Timeline-Repository': local.REPOSITORY, 'X-Timeline-Authority': local.AUTHORITY, 'X-Timeline-Project': PROJECT };
 const SCOPES = ['content:read', 'timelines:write', 'media:write', 'entries:write', 'covers:write', 'metadata:write', 'providers:read', 'exchange:read', 'exchange:write'];
@@ -56,7 +57,9 @@ export async function smoke({ providers = false } = {}) {
   const remember = content => { assert.ok(content.Name.startsWith(prefix), 'Fixture Name ownership failed'); assert.ok(content.Path.startsWith(PROJECT + '/'), 'Fixture path ownership failed'); owned.set(content.Id, { id: content.Id, name: content.Name, path: content.Path, type: content.Type }); return content; };
   const read = async id => succeed(await request('content/' + id, { token: editor.token })).data;
   const list = async timelineId => succeed(await request('entries?' + new URLSearchParams({ timelineId: String(timelineId), top: '100', includeHidden: 'true' }), { token: editor.token })).items;
-  const issue = async (account, scopes = SCOPES, expiresInSeconds = 3600) => { const grant = succeed(await request('grants', { method: 'POST', token: account.apiKey, headers: { 'X-Timeline-Backend-Auth': 'ApiKey' }, body: { scopes, expiresInSeconds } })); assert.match(grant.token, /^tta_[A-Za-z0-9_-]{43}$/); grants.push({ id: grant.id, token: grant.token, account }); return grant; };
+  const ownerSession = account => account.token ? { token: account.token } :
+    { token: account.apiKey, headers: { 'X-Timeline-Backend-Auth': 'ApiKey' } };
+  const issue = async (account, scopes = SCOPES, expiresInSeconds = 3600) => { const grant = succeed(await request('grants', { method: 'POST', ...ownerSession(account), body: { scopes, expiresInSeconds } })); assert.match(grant.token, /^tta_[A-Za-z0-9_-]{43}$/); grants.push({ id: grant.id, token: grant.token, account }); return grant; };
   const preview = async commands => { const plan = succeed(await request('plans', { method: 'POST', token: editor.token, body: { commands } })); assert.equal(plan.repositoryWrites, 0); assert.ok(plan.id && Array.isArray(plan.diff)); return plan; };
   const apply = async (plan, key = randomUUID()) => { const response = await request('plans/' + plan.id + '/apply', { method: 'POST', token: editor.token, headers: { 'Idempotency-Key': key }, body: {} }); const result = succeed(response); assert.equal(result.ok, true, 'Native apply did not fully complete'); return { key, result }; };
   const create = async (type, fields, parentId) => { const plan = await preview([{ action: 'create', type, ...(parentId ? { parentId } : {}), fields }]); const { result } = await apply(plan); const id = result.completed[0].result.id; assert.ok(Number.isSafeInteger(id)); return remember(await read(id)); };
@@ -73,12 +76,16 @@ export async function smoke({ providers = false } = {}) {
     assert.equal(capabilities.repository, local.REPOSITORY); assert.equal(capabilities.authority, local.AUTHORITY); assert.equal(capabilities.project, PROJECT); assert.equal(capabilities.authentication.scopedCredentials, true);
     const openapi = succeed(await request('openapi.json')); assert.ok(openapi.openapi && openapi.paths);
     record('Public capabilities and OpenAPI expose the exact isolated target and scoped native contract');
+    // Stock fixtures use SNAuth. Older local fixtures issued API keys instead.
+    for (const role of ['editor', 'reader']) {
+      if (accounts[role].loginUsername) accounts[role] = await authenticate(role);
+    }
     editor = await issue(accounts.editor); const reader = await issue(accounts.reader, ['content:read']); const readerWithWriteScope = await issue(accounts.reader); const expiring = await issue(accounts.editor, ['content:read'], 60);
     record('Owner-authenticated grants issue explicit scopes and independent native credentials', { roles: ['editor', 'reader'], grantLifetimeSeconds: 3600 });
     for (const [name, options, status, code] of [
       ['Unknown native credential is denied', { token: 'tta_' + 'A'.repeat(43) }, 401, 'invalid_credential'],
       ['Wrong project binding is denied', { token: editor.token, headers: { 'X-Timeline-Project': '/Root/Content/other' } }, 403, 'target_binding_mismatch'],
-      ['Raw backend credential cannot substitute for a native grant', { token: accounts.editor.apiKey, headers: { 'X-Timeline-Backend-Auth': 'ApiKey' } }, 401, 'scoped_credential_required'],
+      ['Raw backend credential cannot substitute for a native grant', ownerSession(accounts.editor), 401, 'scoped_credential_required'],
     ]) { const response = await request('timelines', options); assert.equal(response.status, status); assert.equal(response.value.error.code, code); record(name, { status, code }); }
 
     const timeline = await create('Timeline', { Name: prefix + '-timeline', DisplayName: prefix + ' timeline', IsVisible: true, SortOrder: 'chronological', TimelineType: 'chronological' });
@@ -91,6 +98,21 @@ export async function smoke({ providers = false } = {}) {
     let first = remember(await read(repeatedResult.result.completed[0].result.id)), second = remember(await read(repeatedResult.result.completed[1].result.id));
     assert.notEqual(first.Id, second.Id); assert.notEqual(first.Name, second.Name); assert.equal(referenceId(first.MediaItem), book.Id); assert.equal(referenceId(second.MediaItem), book.Id);
     record('Real native create persists timeline, book and distinct occurrences reusing one local media ID');
+
+    const ids = [book.Id, first.Id];
+    // New timelines on stock fixtures are private. Test the same ACL for both projections.
+    for (const body of [{ ids }, { ids, includeImages: false }]) {
+      const denied = await request('snapshots', { method: 'POST', token: reader.token, body });
+      assert.equal(denied.status, 404);
+      assert.equal(denied.value.error.code, 'target_unavailable');
+    }
+    const full = succeed(await request('snapshots', { method: 'POST', token: editor.token, body: { ids } })).data;
+    const metadata = succeed(await request('snapshots', { method: 'POST', token: editor.token, body: { ids, includeImages: false } })).data;
+    assert.deepEqual(metadata.map(item => item.Id), ids);
+    assert.deepEqual(metadata.map(item => item.revision), full.map(item => item.revision));
+    assert.ok(full[0].image && !Object.hasOwn(metadata[0], 'image'));
+    assert.equal((await request('snapshots', { method: 'POST', token: reader.token, body: { ids, includeImages: 'false' } })).status, 400);
+    record('Metadata-only snapshots retain the default agent revisions and skip presentations');
 
     const beforePreview = await read(first.Id);
     const editPlan = await preview([{ action: 'update', targetId: first.Id, expectedRevision: first.revision, fields: { Notes: 'Native edited notes', ChronologicalDate: '2020-02-03', ChronologicalDescription: 'Native edited chronology' } }]);
@@ -139,16 +161,18 @@ export async function smoke({ providers = false } = {}) {
     assert.equal(staleApply.status, 409); assert.equal(staleApply.value.error.code, 'revision_conflict'); first = await read(first.Id); assert.equal(first.Notes, 'Competing application gateway edit after native preview');
     record('Competing application gateway save invalidates the saved native plan and survives its rejected stale apply');
 
+    // Use a readable library item to isolate Save denial from private timeline visibility.
+    assert.equal(succeed(await request('content/' + book.Id, { token: reader.token })).data.Id, book.Id);
     for (const [name, credential, expectedCode] of [['Reader scope rejects writes', reader, 'scope_denied'], ['Backend Reader rights reject even a declared writer scope', readerWithWriteScope, 'permission_denied']]) {
-      const denied = await request('plans', { method: 'POST', token: credential.token, body: { commands: [{ action: 'update', targetId: first.Id, expectedRevision: first.revision, fields: { Notes: 'reader must not save' } }] } });
-      assert.equal(denied.status, 403); assert.equal(denied.value.error.code, expectedCode); assert.equal((await read(first.Id)).Notes, first.Notes); record(name, { status: denied.status, code: expectedCode });
+      const denied = await request('plans', { method: 'POST', token: credential.token, body: { commands: [{ action: 'update', targetId: book.Id, expectedRevision: book.revision, fields: { Description: 'reader must not save' } }] } });
+      assert.equal(denied.status, 403); assert.equal(denied.value.error.code, expectedCode); assert.equal((await read(book.Id)).Description, book.Description); record(name, { status: denied.status, code: expectedCode });
     }
-    const readerCreate = await request('plans', { method: 'POST', token: readerWithWriteScope.token, body: { commands: [{ action: 'create', type: 'TimelineEntry', parentId: timeline.Id, fields: { Name: prefix + '-reader-must-not-create', DisplayName: 'Denied reader creation', MediaItem: book.Id, Position: 3 } }] } });
-    assert.equal(readerCreate.status, 403); assert.equal(readerCreate.value.error.code, 'permission_denied'); assert.equal((await list(timeline.Id)).length, 2);
-    record('Backend Reader AddNew denial rejects creation before any occurrence is persisted', { status: 403, occurrences: 2 });
+    const readerCreate = await request('plans', { method: 'POST', token: readerWithWriteScope.token, body: { commands: [{ action: 'create', type: 'Timeline', fields: { Name: prefix + '-reader-must-not-create', DisplayName: 'Denied reader creation', IsVisible: false } }] } });
+    assert.equal(readerCreate.status, 403); assert.equal(readerCreate.value.error.code, 'permission_denied');
+    record('Backend Reader AddNew denial rejects timeline creation', { status: 403 });
     const revoked = await issue(accounts.editor, ['content:read']);
     const delegatedRevoke=await request('grants/'+revoked.id+'/revoke',{method:'POST',token:editor.token,body:{}});assert.equal(delegatedRevoke.status,403);assert.equal(delegatedRevoke.value.error.code,'grant_admin_denied');
-    succeed(await request('grants/' + revoked.id + '/revoke', { method: 'POST', token:accounts.editor.apiKey,headers:{'X-Timeline-Backend-Auth':'ApiKey'}, body: {} }));
+    succeed(await request('grants/' + revoked.id + '/revoke', { method: 'POST', ...ownerSession(accounts.editor), body: {} }));
     const revokedRead = await request('content/' + timeline.Id, { token: revoked.token }); assert.equal(revokedRead.status, 401); record('Revoked native credential is rejected on its next request', { status: 401 });
 
     book = await read(book.Id);
@@ -199,7 +223,7 @@ export async function smoke({ providers = false } = {}) {
       } catch (error) { cleanup.push({ id: fixture.id, deleted: false, error: error.message }); primaryFailure ||= new Error('UUID fixture cleanup failed'); }
     }
     for (const grant of grants) {
-      try { const response = await request('grants/' + grant.id + '/revoke', { method: 'POST', token: grant.account.apiKey, headers: { Origin: 'https://localhost:8080', 'X-Timeline-Backend-Auth': 'ApiKey' }, body: {} }); assert.equal(response.status, 200); }
+      try { const response = await request('grants/' + grant.id + '/revoke', { method: 'POST', ...ownerSession(grant.account), body: {} }); assert.equal(response.status, 200); }
       catch { primaryFailure ||= new Error('Temporary grant revocation failed'); }
     }
     try { report.finalCount = await sourceCount(); if (initialCount !== undefined) assert.equal(report.finalCount, initialCount, 'Local project count changed after UUID cleanup'); }

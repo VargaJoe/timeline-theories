@@ -20,8 +20,7 @@ const media = id => ({ Id: id, Name: 'media' + id, DisplayName: 'Existing', Desc
 const sources = [{ url: 'https://www.themoviedb.org/movie/1', note: 'Provider-reported metadata, independently unverified.', confidence: 0.65 }];
 let trace = [], providerCalls = 0, sent = [], deny = false, failProvider = false, partial = false, preflightHook, revision = 'gw:hash-before';
 const dependencies = {
-  cachedNativeSnapshot: id => ({ Id: id, Type: 'MediaItem', revision }),
-  nativeSnapshot: async id => { trace.push('snapshot:' + id); return { Id: id, Type: 'MediaItem', revision }; },
+  nativeSnapshots: async (ids, options) => { assert.equal(options.includeImages, false); trace.push('snapshot:' + ids.join(',')); return ids.map(Id => ({ ...media(Id), MediaType: ['movie'], Type: 'MediaItem', revision })); },
   nativeRequest: async (_path, init) => {
     providerCalls++; trace.push('provider');
     if (failProvider) throw Object.assign(new Error('TMDB provider is not configured'), { status: 503 });
@@ -53,8 +52,9 @@ const serviceSource = read('client/services/mediaUpdateService.ts')
   .replace(/^import .* from '\.\/nativeApi';\r?\n/gm, '')
   .replace(/^import .* from '\.\/sensenet';\r?\n/gm, '')
   .replace(/^import .* from '\.\/mediaLibraryService';\r?\n/gm, '')
+  .replace("from './contentValues'", 'from ' + JSON.stringify(compile(read('client/services/contentValues.ts'))))
   .replace("from '../domain/content.mjs'", 'from ' + JSON.stringify(domainUrl));
-const prefix = 'const {acknowledgeNativeCommands,applyNativeCommands,cachedNativeSnapshot,nativeCoverPayload,nativeRequest,nativeSnapshot,assertOperations,captureOperationContext,resizeImageToDefault}=globalThis.__metadataDeps;\n';
+const prefix = 'const {acknowledgeNativeCommands,applyNativeCommands,nativeCoverPayload,nativeRequest,nativeSnapshots,assertOperations,captureOperationContext,resizeImageToDefault}=globalThis.__metadataDeps;\n';
 const service = (await import(compile(prefix + serviceSource))).MediaUpdateService;
 const options = { updateTitles: true, updateDescriptions: true, updateCoverImages: true, onlyMissing: true,
   preferredSources: ['tmdb'], coverImageMode: 'url' };
@@ -76,6 +76,16 @@ async function main() {
     assert.equal(results[0].proposal.fields.Year, 2001); assert.equal(results[0].expectedRevision, 'gw:hash-before');
     assert.deepEqual(results[0].proposal.sources, sources);
   });
+  await test('repeated occurrences review the latest media values and revision once', async () => {
+    const stale = { ...media(1), DisplayName: 'Old name', Description: 'Old text', Year: 2005, revision: 'old' };
+    const results = await service.processBulkUpdate([stale, stale], options);
+    assert.deepEqual(trace, ['preflight:1:update', 'snapshot:1', 'provider']);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].mediaItem.DisplayName, 'Existing');
+    assert.equal(results[0].mediaItem.MediaType, 'movie');
+    assert.equal(results[0].proposal.fields.Description, 'Metadata description');
+    assert.equal(results[0].expectedRevision, 'gw:hash-before');
+  });
   await test('shared missing-only rules preserve existing metadata and chronology', async () => {
     const item = { ...media(1), Description: 'Curated', Year: 2002, CoverImageUrl: 'https://image.tmdb.org/t/p/w500/existing.jpg' };
     assert.equal(service.analyzeChanges(item, { title: 'Replacement', year: 2001, description: 'Provider text',
@@ -91,6 +101,7 @@ async function main() {
   await test('binary bytes are prepared after entire Save/upload preflight and accompany metadata', async () => {
     const binary = await service.processBulkUpdate([media(1), media(2)], { ...options, coverImageMode: 'binary' });
     assert.equal(trace[0], 'preflight:1:update,1:upload,2:update,2:upload');
+    assert.deepEqual(trace.filter(value => value.startsWith('snapshot:')), ['snapshot:1,2']);
     assert.equal(trace.filter(value => value.startsWith('resize:')).length, 2);
     const reviewedBytes = binary[0].binaryCover.bytesBase64;
     trace = []; providerCalls = 0; await service.applyApprovedUpdates(binary);

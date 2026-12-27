@@ -1,7 +1,7 @@
-import { repository, assertOperations, captureOperationContext, patchContentWithRevision } from './sensenet';
+import { repository, reader, assertOperations, captureOperationContext, patchContentWithRevision } from './sensenet';
 import { mediaLibraryPath } from '../projectPaths';
 import { TIMELINE_ENTRY_CONTENT_TYPE } from '../contentTypes';
-import { readEntryDate, singleChoice } from './contentValues';
+import { lastContentPage, readEntryDate, singleChoice } from './contentValues';
 import { acknowledgeNativeCommands, applyNativeCommands, cachedNativeSnapshot, nativeSnapshots, NativeCreationIntent } from './nativeApi';
 import type { ImageDescriptor } from '../utils/imageVariants';
 
@@ -61,7 +61,7 @@ export class TimelineEntryService {
     const id = Number(entry.id);
     await assertOperations([{ target: entry.id, action: 'delete' }]);
     check();
-    // A direct field edit drops the old revision. Check the current parent before planning a delete.
+    // Confirm the current parent before a coordinated delete.
     const [current] = await nativeSnapshots([id]);
     check();
     if (current.Type !== TIMELINE_ENTRY_CONTENT_TYPE || current.Id !== id ||
@@ -76,12 +76,13 @@ export class TimelineEntryService {
   }
 
   // List all entries for a given timeline
-  static async listTimelineEntries(timelineId: number, parentPath: string, sortBy?: 'position' | 'publication-date' | 'chronological-date', client: Pick<typeof repository, 'loadCollection'> = repository): Promise<TimelineEntry[]> {
-    const results = [];
+  static async listTimelineEntries(timelineId: number, parentPath: string, sortBy: 'position' | 'publication-date' | 'chronological-date',
+    client: Pick<typeof reader, 'loadCollection'>, exportFields = false): Promise<TimelineEntry[]> {
+    const results: Record<string, unknown>[] = [];
     const checkContext = captureOperationContext();
-    for (let skip = 0; ; skip += 100) {
+    for (;;) {
       checkContext();
-      const result = await client.loadCollection({
+      const result = await client.loadCollection<{ Id: number; Name: string; Path: string; Type: string } & Record<string, unknown>>({
         path: parentPath,
         oDataOptions: {
           metadata: 'no',
@@ -92,7 +93,7 @@ export class TimelineEntryService {
             'Path',
             'Name',
             'DisplayName',
-            // 'MediaItem',
+            ...(exportFields ? ['MediaItem/Author', 'MediaItem/Publisher', 'MediaItem/ISBN', 'MediaItem/PublicationYear', 'MediaItem/Genre', 'MediaItem/Tags'] : []),
             'MediaItem/Id',
             'MediaItem/Type',
             'MediaItem/Path',
@@ -118,18 +119,21 @@ export class TimelineEntryService {
           ],
           expand: ['MediaItem'], // Expand the MediaItem reference
           orderby: sortBy === 'publication-date' ? ['MediaItem/PublicationYear','Id'] : sortBy === 'chronological-date' ? ['ChronologicalDate','Id'] : ['Position','Id'],
-          top: 100, skip,
+          top: 100, skip: results.length,
         },
       });
       results.push(...result.d.results);
-      if (result.d.results.length < 100 || (result.d.__count != null && results.length >= Number(result.d.__count))) break;
+      if (lastContentPage(result.d, results.length, 100)) break;
     }
     checkContext();
     return results.map((item: Record<string, unknown>) => {
+      if (exportFields && (item.Type !== TIMELINE_ENTRY_CONTENT_TYPE || (Array.isArray(item.MediaItem) && item.MediaItem.length > 1))) {
+        throw new Error('Invalid entry or ambiguous media reference in export.');
+      }
       const media = (Array.isArray(item.MediaItem) ? item.MediaItem[0] : item.MediaItem) as (Omit<MediaItemRef, 'MediaType'> & { MediaType?: string | string[] }) | undefined;
       return {        id: String(item.Id),
         path: item.Type === TIMELINE_ENTRY_CONTENT_TYPE ? item.Path as string : undefined,
-        revision: typeof item.revision === 'string' ? item.revision : cachedNativeSnapshot(Number(item.Id))?.revision,
+        revision: typeof item.revision === 'string' ? item.revision : undefined,
         name: item.Name as string,
         displayName: item.DisplayName as string,
         mediaItem: media ? { ...media, ReleaseDate: readEntryDate(media.ReleaseDate), MediaType: singleChoice(media.MediaType) } : null,
@@ -148,7 +152,6 @@ export class TimelineEntryService {
     });
   }
 
-  // Get a single timeline entry by id
   /**
    * Create a TimelineEntry under the given timeline path
    * @param data TimelineEntry data (excluding id)
@@ -160,7 +163,7 @@ export class TimelineEntryService {
     return intent.run({ kind: 'entry', parentPath, data }, async name => {
     await assertOperations([{ target: parentPath, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE }]);
     if (!data.mediaItem?.Id) throw new Error('An entry needs a local media reference');
-    const media = await repository.load({ idOrPath: data.mediaItem.Id, oDataOptions: { select: ['Path'] } });
+    const media = await reader.load({ idOrPath: data.mediaItem.Id, oDataOptions: { select: ['Path'] } });
     if (!media.d.Path?.startsWith(mediaLibraryPath + '/')) throw new Error('Media reference is outside the project library');
     checkContext();
     const result = await repository.post({

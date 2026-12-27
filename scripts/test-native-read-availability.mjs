@@ -133,7 +133,7 @@ async function fixture({ mode = 'production', discovery = 'html', lookupError, r
     .replace("from './nativeApi'", 'from ' + JSON.stringify(nativeUrl));
   const senseUrl = compile(senseSource + nonce);
   const sense = await import(senseUrl);
-  const load = () => sense.repository.load({ idOrPath: 1, oDataOptions: { select: ['Id', 'Title', 'DisplayName'] } });
+  const load = () => sense.coordinatedReader.load({ idOrPath: 1, oDataOptions: { select: ['Id', 'Title', 'DisplayName'] } });
   return { native, sense, nativeUrl, senseUrl, load, rawCalls, rawWrites, aclCalls, childTypeCalls, nativeCalls, environment, permissionState };
 }
 let checks = 0;
@@ -209,7 +209,7 @@ async function main() {
     assert.equal(f.rawCalls.length, 0);
     assert.equal(f.rawWrites.length, 0);
   });
-  await test('anonymous read uses the exact backend GET once and retains native snapshot reads', async () => {
+  await test('an explicit coordinated read uses one backend GET and retains its revision', async () => {
     const f = await fixture({ discovery: 'ready', token: '' });
     assert.equal((await f.load()).d.Title, 'Native title');
     assert.equal(f.rawCalls.length, 1);
@@ -221,9 +221,9 @@ async function main() {
     assert.equal(f.childTypeCalls.length, 0);
     assert.equal(f.rawWrites.length, 0);
   });
-  await test('anonymous permitted collection reads retain native batch snapshots', async () => {
+  await test('explicit coordinated collection reads retain native batch snapshots', async () => {
     const f = await fixture({ discovery: 'ready', token: '' });
-    const result = await f.sense.repository.loadCollection({ path: '/Root/Content/timelines/MediaLibrary' });
+    const result = await f.sense.coordinatedReader.loadCollection({ path: '/Root/Content/timelines/MediaLibrary' });
     assert.equal(result.d.results[0].Title, 'Native title');
     assert.ok(f.nativeCalls.some(call => call.path.endsWith('/snapshots')));
     assert.ok(f.rawCalls.every(call => call.method === 'GET' && call.token === undefined));
@@ -283,7 +283,7 @@ async function main() {
     assert.equal(f.rawCalls.length, 1, 'canonical Path and numeric Id aliases share the same loaded descriptor');
     assert.equal(await f.sense.canDisplayOperations([{ target: '/root/content/foreign/timelines/conan the barbarian', action: 'read' }]), false);
     assert.equal(f.rawCalls.length, 1, 'a foreign project is still rejected before transport');
-    const result = await f.sense.repository.load({ idOrPath: route, oDataOptions: { select: ['Id', 'Path'] } });
+    const result = await f.sense.coordinatedReader.load({ idOrPath: route, oDataOptions: { select: ['Id', 'Path'] } });
     assert.equal(result.d.Id, canonicalContent.Id); assert.equal(result.d.Path, canonicalContent.Path);
     assert.equal(f.rawCalls.length, 2);
     assert.equal(decodeURIComponent(new URL(f.rawCalls[1].url).pathname), "/odata.svc/root/content/timelines/timelines('conan the barbarian')");
@@ -382,7 +382,7 @@ async function main() {
     assert.equal(f.aclCalls.length, 0);
   });
   await test('collection reads preserve raw permitted content when gateway is absent', async () => {
-    const f = await fixture(); const data = await f.sense.repository.loadCollection({ path: '/Root/Content/timelines/MediaLibrary' });
+    const f = await fixture(); const data = await f.sense.coordinatedReader.loadCollection({ path: '/Root/Content/timelines/MediaLibrary' });
     assert.equal(data.d.results[0].Title, 'Raw permitted title'); assert.ok(f.rawCalls.every(call => call.method === 'GET'));
   });
   for (const discovery of ['401', '403', 'mismatch', 'protocol-mismatch', 'tls', 'invalid']) await test(discovery + ' discovery failure never falls back to raw content', async () => {
@@ -418,11 +418,22 @@ async function main() {
     assert.equal(f.aclCalls.length, 0);
     assertCompound(f.rawCalls.at(-1), [1]);
   });
-  await test('quoted exact SDK reads with default top retain their pre-read revision baseline', async () => {
+  await test('ordinary SDK reads and raw GETs never discover a gateway or acquire revisions', async () => {
     const f = await fixture({ discovery: 'ready' });
-    const result = await f.sense.repository.fetch('https://repo.test/odata.svc/Root/Content/timelines/MediaLibrary/(\'media1\')?$select=Id,Title&$top=1000');
-    const content = (await result.json()).d;
-    assert.equal(content.revision, 'gw:fixture-hash:4'); assert.equal(content.Title, 'Native title');
+    const exact = await f.sense.repository.load({ idOrPath: 1, oDataOptions: { select: ['DisplayName'] } });
+    const list = await f.sense.repository.loadCollection({ path: '/Root/Content/timelines/MediaLibrary' });
+    const result = await f.sense.repository.fetch("https://repo.test/odata.svc/Root/Content/timelines/MediaLibrary/('media1')?$select=Id,Title&$top=1000");
+    for (const row of [exact.d, list.d.results[0], (await result.json()).d]) {
+      assert.equal(row.revision, undefined);
+      assert.equal(row.Title, 'Raw permitted title');
+    }
+    assert.equal(f.rawCalls.length, 3);
+    assert.deepEqual(f.nativeCalls, []);
+  });
+  await test('quoted exact coordinated reads with default top retain their pre-read revision baseline', async () => {
+    const f = await fixture({ discovery: 'ready' });
+    const { d } = await f.sense.coordinatedReader.load({ idOrPath: '/Root/Content/timelines/MediaLibrary/media1', oDataOptions: { select: ['Id', 'Title'] } });
+    assert.equal(d.revision, 'gw:fixture-hash:4'); assert.equal(d.Title, 'Native title');
     assert.equal(f.nativeCalls.filter(call => call.path.endsWith('/lookup')).length, 1);
     assert.ok(!f.nativeCalls.some(call => call.path.endsWith('/snapshots')));
   });

@@ -112,31 +112,39 @@ test('invalid occurrence export data is rejected before optional provider reads'
   assert.equal(reads, 0);
 });
 
-async function browserImportFixture() {
+async function browserImportFixture(pageLimit = 100) {
   const root = '/Root/Content/timelines', parentPath = root + '/Timelines/test';
   const raw = new Map([[10, { Id: 10, Name: 'test', Type: 'Timeline', Path: parentPath, ModificationDate: 'initial', revision: 'opaque-parent-initial' }], [42, { ...media, Id: 42, DisplayName: 'A title', Type: 'BookMediaItem', Path: root + '/MediaLibrary/shared-media', ModificationDate: 'initial', revision: 'opaque-media-initial' }]]);
   const writes = [], acknowledged = []; let denied, applyFailure;
-  const repository = {
-    load: async ({ idOrPath }) => ({ d: structuredClone(raw.get(idOrPath === parentPath ? 10 : Number(idOrPath))) }),
-    post: async () => { throw new Error('Import must use a single native batch'); },
-    patch: async () => { throw new Error('Import must use a single native batch'); },
+  const batches = [], lists = [];
+  const reader = {
+    loadCollection: async ({ path, oDataOptions }) => {
+      assert.equal(path, parentPath);
+      assert.deepEqual(oDataOptions.select, ['Id', 'Name']);
+      lists.push(oDataOptions.skip);
+      const rows = [...raw.values()].filter(item => item.Type === 'TimelineEntry').map(({ Id, Name }) => ({ Id, Name }));
+      return { d: { results: rows.slice(oDataOptions.skip, oDataOptions.skip + Math.min(pageLimit, oDataOptions.top)), __count: rows.length } };
+    },
   };
   class NativeApiError extends Error {}
   const assertOperations = async operations => { if (operations.some(operation => operation.target === denied)) throw new Error('Permission denied'); };
-  const TimelineEntryService = { listTimelineEntries: async () => [...raw.values()].filter(value => value.Type === 'TimelineEntry').map(value => ({ id: String(value.Id), name: value.Name, displayName: value.DisplayName, timelineId: 10, position: value.Position, mediaItem: media })) };
   const ts = require('typescript');
   const source = await readFile(new URL('../client/services/timelineImportService.ts', import.meta.url), 'utf8');
   const transpiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
+  const values = {};
+  const valuesSource = await readFile(new URL('../client/services/contentValues.ts', import.meta.url), 'utf8');
+  new Function('exports', ts.transpileModule(valuesSource, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText)(values);
   const mockRequire = name => {
+    if (name === './contentValues') return values;
     if (name === 'jszip') return JSZip;
-    if (name === './timelineEntryService') return { TimelineEntryService };
     if (name === './nativeApi') return {
       NativeApiError,
+      nativeSnapshots: async (ids, options) => { assert.equal(options.includeImages, false); batches.push(ids); return ids.map(id => structuredClone(raw.get(id))); },
       nativeCoverPayload: async (blob, fileName) => ({ bytesBase64: Buffer.from(await blob.arrayBuffer()).toString('base64'), mimeType: blob.type, fileName }),
       applyNativeCommands: async commands => { writes.push(structuredClone(commands)); if (applyFailure) { const error = new NativeApiError('Repository write stopped'); error.applyResult = applyFailure; throw error; } return { ok: true, completed: commands.map((command, index) => ({ index, result: { id: command.targetId || 100 + index } })) }; },
       acknowledgeNativeCommands: commands => acknowledged.push(structuredClone(commands)),
     };
-    if (name === './sensenet') return { repository, assertOperations, captureOperationContext: () => () => {} };
+    if (name === './sensenet') return { reader, assertOperations, captureOperationContext: () => () => {} };
     if (name === '../projectPaths') return { mediaLibraryPath: root + '/MediaLibrary', timelinesPath: root + '/Timelines' };
     if (name === '../domain/exchange.mjs') return exchange;
     throw new Error('Unexpected module ' + name);
@@ -144,12 +152,31 @@ async function browserImportFixture() {
   const module = { exports: {} };
   new Function('require', 'module', 'exports', transpiled)(mockRequire, module, module.exports);
   const prepare = async input => module.exports.prepareTimelineImport(new Blob([input || await archive()]), 10, parentPath);
-  return { prepare, raw, writes, acknowledged, deny: target => { denied = target; }, fail: receipt => { applyFailure = receipt; } };
+  return { prepare, raw, batches, lists, writes, acknowledged, deny: target => { denied = target; }, fail: receipt => { applyFailure = receipt; } };
 }
 test('browser preview mutations cannot remove later denied private-plan targets', async () => {
   const fixture = await browserImportFixture(); const prepared = await fixture.prepare();
   prepared.operations.length = 0; fixture.deny('/Root/Content/timelines/Timelines/test');
   await assert.rejects(prepared.execute(), /Permission denied/); assert.equal(fixture.writes.length, 0);
+});
+test('browser import pages through names and reads only the archive targets in each batch', async () => {
+  const fixture = await browserImportFixture(50);
+  for (let id = 100; id < 200; id++) fixture.raw.set(id, { Id: id, Name: 'other-' + id, Type: 'TimelineEntry' });
+  fixture.raw.set(200, { Id: 200, Name: 'second-occurrence', Type: 'TimelineEntry', Path: '/Root/Content/timelines/Timelines/test/second-occurrence', MediaItem: 42, revision: 'original' });
+  const plan = await fixture.prepare();
+  fixture.raw.get(200).revision = 'changed';
+  await assert.rejects(plan.execute(), /changed after preparation/);
+  assert.deepEqual(fixture.lists, [0, 50, 100, 0, 50, 100]);
+  assert.deepEqual(fixture.batches, [[10, 42, 200], [10, 42, 200]]);
+  assert.equal(fixture.writes.length, 0);
+});
+test('browser import rejects a moved parent or media outside the project before writing', async () => {
+  for (const id of [10, 42]) {
+    const fixture = await browserImportFixture();
+    fixture.raw.get(id).Path = '/Root/Content/other/item';
+    await assert.rejects(fixture.prepare(), /selected local timeline|outside this library/);
+    assert.equal(fixture.writes.length, 0);
+  }
 });
 test('browser import checks every target revision before the first write', async () => {
   const fixture = await browserImportFixture(); const prepared = await fixture.prepare();
@@ -161,6 +188,8 @@ test('browser import preserves distinct Names sharing media and prevents plan re
   const result = await prepared.execute(); assert.equal(result.entriesCreated, 2);
   assert.equal(fixture.writes.length, 1); assert.deepEqual(fixture.writes[0].map(command => [command.fields.Name, command.fields.MediaItem]), [['first-occurrence', 42], ['second-occurrence', 42]]);
   assert.equal(fixture.acknowledged.length, 1);
+  assert.deepEqual(fixture.batches, [[10, 42], [10, 42]]);
+  assert.deepEqual(fixture.lists, [0, 0]);
   await assert.rejects(prepared.execute(), /already been executed/); assert.equal(fixture.writes.length, 1);
 });
 test('an occurrence created during review invalidates the entire browser import before writes', async () => {
@@ -203,40 +232,125 @@ test('browser uncertain import distinguishes unconfirmed creates from confirmed 
   assert.equal(fixture.writes.length, 1); assert.equal(fixture.acknowledged.length, 0);
 });
 
-async function browserExportFixture({ binary = false, failure } = {}) {
+async function browserExportFixture({ pageLimit = 100, binary = false, failure, changeSession = false } = {}) {
   const root = '/Root/Content/timelines', parentPath = root + '/Timelines/test';
   const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const exportedMedia = { ...media, DisplayName: 'Media', Type: 'BookMediaItem', Path: root + '/MediaLibrary/shared-media', CoverImageUrl: 'https://covers.openlibrary.org/b/id/1-L.jpg', ...(binary ? { CoverImageBin: { __mediaresource: { media_src: '/binaryhandler.ashx?nodeid=42&propertyname=CoverImageBin' } } } : {}) };
-  const nativeCalls = [], repositoryCalls = [];
+  const parent = { Id: 10, Type: 'Timeline', Path: parentPath };
+  const rows = [1, 2].map(n => ({
+    Id: 49 + n, Type: 'TimelineEntry', Name: 'entry-' + n, Path: parentPath + '/entry-' + n,
+    DisplayName: 'Entry ' + n, Position: n, MediaItem: [exportedMedia],
+  }));
+  const nativeCalls = [], repositoryCalls = [], reads = [];
   class NativeApiError extends Error { constructor(status, code) { super(code); this.status = status; this.code = code; } }
-  const repository = {
-    configuration: { repositoryUrl: 'https://localhost:41016' },
-    load: async ({ idOrPath }) => ({ d: idOrPath === 10 ? { Id: 10, Type: 'Timeline', Path: parentPath } : { ...exportedMedia } }),
-    fetch: async url => { repositoryCalls.push(url); return new Response(bytes, { headers: { 'Content-Type': 'image/png' } }); },
+  const image = () => new Response(bytes, { headers: { 'Content-Type': 'image/png' } });
+  class Repository {
+    configuration = { token: 'fixture' };
+    async awaitReadyState() {}
+    async load({ idOrPath }) { reads.push(idOrPath); return { d: parent }; }
+    async loadCollection({ path, oDataOptions }) {
+      reads.push(path);
+      assert.deepEqual(oDataOptions.expand, ['MediaItem']);
+      assert.deepEqual(oDataOptions.orderby, ['Position', 'Id']);
+      for (const key of Object.keys(exportedMedia)) assert.ok(oDataOptions.select.includes('MediaItem/' + key), key);
+      return { d: { results: rows.slice(oDataOptions.skip, oDataOptions.skip + pageLimit), __count: rows.length } };
+    }
+    async fetch(url, init) {
+      repositoryCalls.push(url);
+      assert.equal(init.redirect, 'error');
+      assert.equal(init.credentials, 'omit');
+      return image();
+    }
+  }
+  const imports = {
+    jszip: JSZip, '@sensenet/client-core': { Repository },
+    '../configuration': { repositoryUrl: 'https://localhost:41016' },
+    '../projectPaths': { mediaLibraryPath: root + '/MediaLibrary', timelinesPath: root + '/Timelines' },
+    '../domain/exchange.mjs': exchange, '../domain/content.mjs': await import('../client/domain/content.mjs'),
+    './nativeApi': { NativeApiError, nativeResponse: async route => {
+      nativeCalls.push(route);
+      if (changeSession) imports['./displayRepository'].invalidatePermissions();
+      if (failure) throw new NativeApiError(failure.status, failure.code);
+      return image();
+    } },
   };
-  const TimelineEntryService = { listTimelineEntries: async () => [{ id: '50', name: 'entry', displayName: 'Entry', mediaItem: { Id: 42 }, position: 1 }] };
-  const source = await readFile(new URL('../client/services/timelineExportService.ts', import.meta.url), 'utf8');
-  const ts = require('typescript'), transpiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
-  const mockRequire = name => {
-    if (name === 'jszip') return JSZip;
-    if (name === './timelineEntryService') return { TimelineEntryService };
-    if (name === './sensenet') return { repository, assertOperations: async () => {}, captureOperationContext: () => () => {} };
-    if (name === '../projectPaths') return { mediaLibraryPath: root + '/MediaLibrary', timelinesPath: root + '/Timelines' };
-    if (name === '../domain/exchange.mjs') return exchange;
-    if (name === './nativeApi') return { NativeApiError, nativeResponse: async route => { nativeCalls.push(route); if (failure) throw new NativeApiError(failure.status, failure.code); return new Response(bytes, { headers: { 'Content-Type': 'image/png' } }); } };
-    throw new Error('Unexpected module ' + name);
-  };
-  const module = { exports: {} }; new Function('require', 'module', 'exports', transpiled)(mockRequire, module, module.exports);
-  return { nativeCalls, repositoryCalls, bytes, export: () => module.exports.exportTimelineAsZip(10, 'test', parentPath, repository) };
+  const ts = require('typescript');
+  for (const name of ['../contentTypes', './contentValues', './displayRepository', './timelineEntryService', './timelineExportService']) {
+    const source = await readFile(new URL('../client/services/' + name + '.ts', import.meta.url), 'utf8');
+    const transpiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
+    const module = { exports: {} };
+    new Function('require', 'module', 'exports', transpiled)(id => {
+      if (!(id in imports)) throw new Error('Unexpected module ' + id);
+      return imports[id];
+    }, module, module.exports);
+    imports[name] = module.exports;
+    if (name === './displayRepository') imports['./sensenet'] = { captureOperationContext: module.exports.captureOperationContext };
+  }
+  return { nativeCalls, repositoryCalls, bytes, reads, parent, rows, exportedMedia, export: () => imports['./timelineExportService'].exportTimelineAsZip(10, 'test', parentPath) };
 }
-test('browser URL-only cover export uses the bound gateway and embeds its actual image bytes', async () => {
+test('browser export honors the reported count on capped pages and refuses a truncated archive', async () => {
+  const fixture = await browserExportFixture({ pageLimit: 1 });
+  const result = await fixture.export();
+  assert.deepEqual(fixture.reads, [10, fixture.parent.Path, fixture.parent.Path]);
+  assert.equal((await exchange.decodeTimelineArchive(JSZip, result.blob)).entries.length, 2);
+  const incomplete = await browserExportFixture({ pageLimit: 0 });
+  await assert.rejects(incomplete.export(), /Incomplete timeline entries/);
+  assert.deepEqual(incomplete.nativeCalls, []);
+});
+test('browser export reads expanded media in one page and downloads a shared URL cover once via the gateway', async () => {
   const fixture = await browserExportFixture(), exported = await fixture.export();
+  assert.deepEqual(fixture.reads, [10, fixture.parent.Path]);
   assert.deepEqual(fixture.nativeCalls, ['/content/42/cover']); assert.equal(fixture.repositoryCalls.length, 0); assert.equal(exported.skippedImagesCount, 0);
-  const decoded = await decodeArchive(Buffer.from(await exported.blob.arrayBuffer())); assert.deepEqual(decoded.covers.get('cover_0.png'), fixture.bytes);
+  const decoded = await decodeArchive(Buffer.from(await exported.blob.arrayBuffer()));
+  assert.deepEqual(decoded.entries.map(row => row.entryName), ['entry-1', 'entry-2']);
+  for (const row of decoded.entries) {
+    for (const key of ['Title', 'Description', 'Author', 'Publisher', 'ISBN', 'PublicationYear', 'Genre']) assert.deepEqual(row[key], media[key]);
+    assert.deepEqual(row.Tags, ['one', 'two']);
+    assert.deepEqual(decoded.covers.get(row.coverImageFilename), fixture.bytes);
+  }
+});
+test('browser export without covers only reads the parent and the expanded page', async () => {
+  const fixture = await browserExportFixture();
+  fixture.exportedMedia.CoverImageUrl = '';
+  fixture.rows[1].MediaItem = [{ ...fixture.exportedMedia, Id: 43, Name: 'other', Type: 'MediaItem', Path: '/Root/Content/timelines/MediaLibrary/other' }];
+  const exported = await fixture.export();
+  const decoded = await decodeArchive(Buffer.from(await exported.blob.arrayBuffer()));
+  assert.deepEqual(decoded.entries.map(row => row.mediaId), ['42', '43']);
+  assert.deepEqual(fixture.reads, [10, fixture.parent.Path]);
+  assert.deepEqual(fixture.nativeCalls, []);
+  assert.deepEqual(fixture.repositoryCalls, []);
 });
 test('browser binary covers take preference over URL fallback, and optional failures are counted', async () => {
   const binary = await browserExportFixture({ binary: true }); await binary.export();
-  assert.equal(binary.nativeCalls.length, 0); assert.ok(binary.repositoryCalls[0].startsWith('https://localhost:41016/'));
-  const skipped = await browserExportFixture({ failure: { status: 404, code: 'cover_unavailable' } }); assert.equal((await skipped.export()).skippedImagesCount, 1);
+  assert.equal(binary.nativeCalls.length, 0); assert.deepEqual(binary.repositoryCalls, ['https://localhost:41016/binaryhandler.ashx?nodeid=42&propertyname=CoverImageBin']);
+  const skipped = await browserExportFixture({ failure: { status: 404, code: 'cover_unavailable' } }); assert.equal((await skipped.export()).skippedImagesCount, 2);
   const denied = await browserExportFixture({ failure: { status: 403, code: 'permission_denied' } }); await assert.rejects(denied.export(), /permission_denied/);
+});
+test('browser export validates the parent, all occurrences and expanded references before reading covers', async () => {
+  const fixture = await browserExportFixture();
+  fixture.parent.Id = 11;
+  await assert.rejects(fixture.export(), /selected local timeline/);
+  assert.deepEqual(fixture.reads, [10]);
+  fixture.parent.Id = 10;
+  const last = fixture.rows[1], original = last.Path;
+  last.Path = '/Root/Content/other/entry-2';
+  await assert.rejects(fixture.export(), /outside the selected timeline/);
+  last.Path = original;
+  last.MediaItem = [fixture.exportedMedia, fixture.exportedMedia];
+  await assert.rejects(fixture.export(), /ambiguous media reference/);
+  for (const reference of [null, { Id: 42 }, { ...fixture.exportedMedia, Path: '/Root/Content/other/shared-media' }, { ...fixture.exportedMedia, Type: 'Folder' }]) {
+    last.MediaItem = [reference];
+    await assert.rejects(fixture.export(), /readable local media/);
+  }
+  assert.deepEqual(fixture.nativeCalls, []);
+  assert.deepEqual(fixture.repositoryCalls, []);
+});
+test('browser export rejects foreign binary URLs and a changed session during a cover read', async () => {
+  const binary = await browserExportFixture({ binary: true });
+  binary.exportedMedia.CoverImageBin.__mediaresource.media_src = 'https://other.invalid/binary';
+  await assert.rejects(binary.export(), /Unexpected image origin/);
+  assert.deepEqual(binary.repositoryCalls, []);
+  assert.deepEqual(binary.nativeCalls, []);
+  const changed = await browserExportFixture({ changeSession: true });
+  await assert.rejects(changed.export(), /Operation context changed/);
 });

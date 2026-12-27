@@ -1,5 +1,6 @@
-import { acknowledgeNativeCommands, applyNativeCommands, cachedNativeSnapshot, nativeCoverPayload, nativeRequest, nativeSnapshot } from './nativeApi';
+import { acknowledgeNativeCommands, applyNativeCommands, nativeCoverPayload, nativeRequest, nativeSnapshots } from './nativeApi';
 import type { NativeApplyResult, NativeCommand, NativeCoverPayload } from './nativeApi';
+import { singleChoice } from './contentValues';
 import { metadataDiff } from '../domain/content.mjs';
 import { assertOperations, captureOperationContext } from './sensenet';
 import { resizeImageToDefault } from './mediaLibraryService';
@@ -35,8 +36,10 @@ export interface MediaUpdateData {
   _binaryCoverImageUploaded?: boolean; // Internal flag for binary upload
 }
 
+type PreviewMedia = Pick<MediaItem, 'Id' | 'Type' | 'DisplayName' | 'Description' | 'Title' | 'Subtitle' | 'Year' | 'MediaType' | 'ExternalLinks' | 'CoverImageUrl'>;
+
 export interface MediaUpdateResult {
-  mediaItem: MediaItem;
+  mediaItem: PreviewMedia;
   updateData: MediaUpdateData | null;
   error?: string;
   hasChanges: boolean;
@@ -86,7 +89,7 @@ export class MediaUpdateService {
   private static rateLimitState: Map<DataSourceType, RateLimitInfo> = new Map();
 
   /** Preference, identity validation, fallback and bounded retry run on the gateway. */
-  static async fetchUpdateData(mediaItem: MediaItem, options?: UpdateOptions): Promise<MediaUpdateData | null> {
+  static async fetchUpdateData(mediaItem: PreviewMedia, options?: UpdateOptions): Promise<MediaUpdateData | null> {
     try {
       const data = await nativeRequest<MediaUpdateData | null>('/api/v1/providers/media/lookup', {
         method: 'POST',
@@ -135,14 +138,14 @@ export class MediaUpdateService {
   }
 
   /** The browser and gateway use the same missing-only and protected-field rules. */
-  static analyzeChanges(mediaItem: MediaItem, updateData: MediaUpdateData, options: UpdateOptions & { coverImageMode?: 'url' | 'binary' }): MediaUpdateData | null {
+  static analyzeChanges(mediaItem: PreviewMedia, updateData: MediaUpdateData, options: UpdateOptions & { coverImageMode?: 'url' | 'binary' }): MediaUpdateData | null {
     const selected: Record<string, unknown> = {};
     if (options.updateTitles && updateData.title) selected.DisplayName = updateData.title;
     if (options.updateTitles && updateData.year !== undefined) selected.Year = updateData.year;
     if (options.updateDescriptions && updateData.description) selected.Description = updateData.description;
     if (options.updateCoverImages && updateData.coverImageUrl) selected.CoverImageUrl = updateData.coverImageUrl;
     if (!Object.keys(selected).length) return null;
-    const type = cachedNativeSnapshot(mediaItem.Id)?.Type || (mediaItem.MediaType === 'book' ? 'BookMediaItem' : 'MediaItem');
+    const type = mediaItem.Type || (mediaItem.MediaType === 'book' ? 'BookMediaItem' : 'MediaItem');
     const result = metadataDiff({ ...mediaItem, Type: type }, { fields: selected, sources: this.metadataSources(updateData) }, { overwrite: !options.onlyMissing });
     const fields = Object.fromEntries(result.diff.map(change => [change.field, change.after]));
     const binaryConversion = options.coverImageMode === 'binary' && Object.hasOwn(result.fields, 'CoverImageUrl');
@@ -159,29 +162,37 @@ export class MediaUpdateService {
 
   /** Check the entire batch before the first provider request, including preview. */
   static async processBulkUpdate(
-    mediaItems: MediaItem[],
+    mediaItems: Pick<MediaItem, 'Id'>[],
     options: UpdateOptions & { coverImageMode?: 'url' | 'binary' },
     onProgress?: ProgressCallback,
     isPreview: boolean = true
   ): Promise<MediaUpdateResult[]> {
     const checkContext = captureOperationContext();
-    const selectedItems = mediaItems.map(item => ({ ...item }));
+    const ids = [...new Set(mediaItems.map(item => item.Id))];
     const selectedOptions = { ...options, preferredSources: [...options.preferredSources] };
-    const operations = selectedItems.flatMap(item => [
-      { target: item.Id, action: 'update' as const },
-      ...(selectedOptions.updateCoverImages && selectedOptions.coverImageMode === 'binary' ? [{ target: item.Id, action: 'upload' as const }] : []),
+    const operations = ids.flatMap(target => [
+      { target, action: 'update' as const },
+      ...(selectedOptions.updateCoverImages && selectedOptions.coverImageMode === 'binary' ? [{ target, action: 'upload' as const }] : []),
     ]);
     await assertOperations(operations);
     checkContext();
-    const revisions = new Map<number, string>();
-    for (const item of selectedItems) {
-      const snapshot = await nativeSnapshot(item.Id);
-      checkContext(); revisions.set(item.Id, snapshot.revision);
-    }
+    const snapshots = await nativeSnapshots(ids, { includeImages: false });
+    checkContext();
     const results: MediaUpdateResult[] = [];
-    for (const [index, mediaItem] of selectedItems.entries()) {
+    // The preview and the approved command must describe the same CMS values.
+    for (const [index, snapshot] of snapshots.entries()) {
       checkContext();
-      const progress: BulkUpdateProgress = { current: index + 1, total: selectedItems.length, currentItem: mediaItem.DisplayName || 'Unknown' };
+      if (snapshot.Type !== 'MediaItem' && snapshot.Type !== 'BookMediaItem') throw new Error('Expected a media item for the preview.');
+      const mediaItem: PreviewMedia = {
+        Id: snapshot.Id, Type: snapshot.Type, DisplayName: String(snapshot.DisplayName ?? snapshot.Name),
+        Description: String(snapshot.Description ?? ''), Year: typeof snapshot.Year === 'number' ? snapshot.Year : undefined,
+        Title: typeof snapshot.Title === 'string' ? snapshot.Title : undefined,
+        Subtitle: typeof snapshot.Subtitle === 'string' ? snapshot.Subtitle : undefined,
+        ExternalLinks: typeof snapshot.ExternalLinks === 'string' ? snapshot.ExternalLinks : undefined,
+        CoverImageUrl: typeof snapshot.CoverImageUrl === 'string' ? snapshot.CoverImageUrl : undefined,
+        MediaType: singleChoice(snapshot.MediaType as string | string[]) || 'other',
+      };
+      const progress: BulkUpdateProgress = { current: index + 1, total: snapshots.length, currentItem: mediaItem.DisplayName || 'Unknown' };
       onProgress?.(progress);
       try {
         const updateData = await this.fetchUpdateData(mediaItem, selectedOptions);
@@ -200,7 +211,7 @@ export class MediaUpdateService {
         if (binaryCoverUrl) fields.CoverImageUrl = '';
         results.push({
           mediaItem, updateData: changes, hasChanges: true,
-          expectedRevision: revisions.get(mediaItem.Id), overwrite: !selectedOptions.onlyMissing,
+          expectedRevision: snapshot.revision, overwrite: !selectedOptions.onlyMissing,
           proposal: { fields, sources: changes.sources! }, binaryCoverUrl, binaryCover,
         });
       } catch (error) {
@@ -235,7 +246,7 @@ export class MediaUpdateService {
     for (const result of approved) {
       if (!result.proposal || !result.expectedRevision) throw new Error('Metadata has no reviewed proposal and revision; generate a new preview');
       if (result.binaryCoverUrl && !result.binaryCover) throw new Error('The binary cover has no reviewed image bytes; generate a new preview');
-      const type = cachedNativeSnapshot(result.mediaItem.Id)?.Type || (result.mediaItem.MediaType === 'book' ? 'BookMediaItem' : 'MediaItem');
+      const type = result.mediaItem.Type || (result.mediaItem.MediaType === 'book' ? 'BookMediaItem' : 'MediaItem');
       metadataDiff({ ...result.mediaItem, Type: type }, result.proposal, { overwrite: result.overwrite === true });
     }
     await assertOperations(approved.flatMap(result => [

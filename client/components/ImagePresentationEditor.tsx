@@ -3,7 +3,7 @@ import { LazyImage } from './LazyImage';
 import { TimelineCover } from './TimelineCover';
 import { PosterFan } from './PosterFan';
 import { PendingImageRecovery } from './PendingImageRecovery';
-import { imageCapabilities, imagePresentation, imageSets, resumeImageSet, deleteImageSet, ImagePreviewSourceSession, ImagePublication, OriginalImageUpload, restoreOriginalPresentation, type ImagePresentation, type ImageSetSummary } from '../services/imageVariantService';
+import { imageCapabilities, editorImagePresentation, imageSets, resumeImageSet, deleteImageSet, ImagePreviewSourceSession, ImagePublication, OriginalImageUpload, restoreOriginalPresentation, type ImagePresentation, type ImageSetSummary } from '../services/imageVariantService';
 import { captureOperationContext, invalidatePermissions, subscribePermissions } from '../services/sensenet';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { generateImageVariants, type GeneratedImageSet } from '../utils/imageGenerator';
@@ -40,7 +40,6 @@ function ImagePresentationEditorSession({ allowOriginalUpload = true, ownerId, k
   const controller = useRef<AbortController | undefined>(undefined), intent = useRef<ImagePublication | undefined>(undefined);
   const previewOwner = useRef<NativeSnapshot | undefined>(undefined);
   const sourceSession = useRef<ImagePreviewSourceSession>();
-  sourceSession.current ??= new ImagePreviewSourceSession(ownerId);
   const originalIntent = useRef<OriginalImageUpload | undefined>(undefined);
   const [originalPending, setOriginalPending] = useState(false);
   const deletionKeys = useRef(new Map<number, string>());
@@ -49,15 +48,19 @@ function ImagePresentationEditorSession({ allowOriginalUpload = true, ownerId, k
   const poolKey = pool.map(candidate => candidate.id).join(',');
 
   useEffect(() => {
-    const abort = new AbortController(); let live = true;
+    const abort = new AbortController();
+    sourceSession.current = new ImagePreviewSourceSession(ownerId);
     setReady(false); setUnavailable(false); setSelected([]); setGenerated(undefined); intent.current = undefined;
     void imageCapabilities(abort.signal).then(async capability => {
-      if (!capability.available) { if (live) setUnavailable(true); return; }
-      const image = await imagePresentation(ownerId, abort.signal, true);
-      const availableSets = await imageSets(ownerId, abort.signal);
-      if (live) { setCurrent(image); setSets(availableSets); if (!media && image.recipe) setSelected(image.recipe.sourceIds); setReady(true); }
-    }).catch(caught => { if (live && !abort.signal.aborted) setError(caught instanceof Error ? caught.message : 'Image tools could not be loaded.'); });
-    return () => { live = false; abort.abort(); controller.current?.abort(); sourceSession.current?.dispose(); };
+      if (abort.signal.aborted) return;
+      if (!capability.available) { setUnavailable(true); return; }
+      const [image, availableSets] = await Promise.all([
+        editorImagePresentation(ownerId, abort.signal), imageSets(ownerId, abort.signal),
+      ]);
+      if (abort.signal.aborted) return;
+      setCurrent(image); setSets(availableSets); if (!media && image.recipe) setSelected(image.recipe.sourceIds); setReady(true);
+    }).catch(caught => { if (!abort.signal.aborted) setError(caught instanceof Error ? caught.message : 'Image tools could not be loaded.'); });
+    return () => { abort.abort(); controller.current?.abort(); sourceSession.current?.dispose(); };
   }, [ownerId, media]);
   useEffect(() => { if (media) setSelected(poolKey ? [Number(poolKey.split(',')[0])] : []); }, [media, poolKey]);
   useEffect(() => {
@@ -102,6 +105,12 @@ function ImagePresentationEditorSession({ allowOriginalUpload = true, ownerId, k
     }
     changeSelection(chosen); void prepare(chosen);
   }
+  async function finishSave(owner: NativeSnapshot, signal: AbortSignal) {
+    signal.throwIfAborted();
+    await onSaved(owner);
+    // Permission invalidation remounts this session and reloads the recipe and drafts together.
+    if (!signal.aborted) invalidatePermissions();
+  }
   async function publish() {
     if (!generated || busy) return;
     const abort = new AbortController(); controller.current = abort;
@@ -110,9 +119,7 @@ function ImagePresentationEditorSession({ allowOriginalUpload = true, ownerId, k
     setBusy(true); setError(''); setTerminal(false); setStoppedConfirmed(false);
     try {
       const owner = await intent.current.publish(abort.signal, setStatus);
-      const image = await imagePresentation(ownerId, abort.signal, true);
-      if (abort.signal.aborted) return;
-      await onSaved(owner); setCurrent(image); intent.current = undefined; setGenerated(undefined); setStatus('Published. The original images are preserved.'); invalidatePermissions();
+      await finishSave(owner, abort.signal);
     } catch (caught) { if (!abort.signal.aborted) {
       const blockedBeforeWrite = intent.current?.blockedBeforeWrite === true;
       const beforeDispatch = !intent.current?.hasStartedMutation;
@@ -151,10 +158,11 @@ function ImagePresentationEditorSession({ allowOriginalUpload = true, ownerId, k
   }
   async function restore() {
     if (busy || intent.current) return;
+    const abort = new AbortController(); controller.current = abort;
     setBusy(true); setError('');
-    try { const owner = await restoreOriginalPresentation(ownerId); await onSaved(owner); setCurrent(await imagePresentation(ownerId)); setStatus('Original presentation restored.'); invalidatePermissions(); }
-    catch (caught) { setError(caught instanceof Error ? caught.message : 'Could not restore the original presentation.'); }
-    finally { setBusy(false); }
+    try { await finishSave(await restoreOriginalPresentation(ownerId, abort.signal), abort.signal); }
+    catch (caught) { if (!abort.signal.aborted) setError(caught instanceof Error ? caught.message : 'Could not restore the original presentation.'); }
+    finally { if (!abort.signal.aborted) setBusy(false); }
   }
   const inactive = sets.filter(set => set.deletable && set.state === 'inactive');
   const drafts = sets.filter(set => set.ownDraft && set.state === 'draft');
@@ -180,8 +188,7 @@ function ImagePresentationEditorSession({ allowOriginalUpload = true, ownerId, k
     const abort = new AbortController(); controller.current = abort; setBusy(true); setOriginalPending(true); setError(''); setStatus('Uploading the original image…');
     try {
       const owner = await originalIntent.current.upload(abort.signal);
-      if (abort.signal.aborted) return;
-      await onSaved(owner); setStatus('Original uploaded. You can now prepare its image sizes.'); invalidatePermissions();
+      await finishSave(owner, abort.signal);
     } catch (caught) { if (!abort.signal.aborted) { setError((caught instanceof Error ? caught.message : 'Original upload could not finish.') + ' Retry uses the same saved upload.'); setStatus(''); } }
     finally { if (!abort.signal.aborted) setBusy(false); }
   }

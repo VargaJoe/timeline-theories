@@ -10,8 +10,8 @@ export interface ImagePresentation extends ImageDescriptor { setId?: number; rec
 export interface ImageCapabilities { available: boolean; protocol?: string; }
 export const imageCapabilities = async (signal?: AbortSignal) =>
   nativeRequest<ImageCapabilities>('/images/capabilities', { signal });
-export const imagePresentation = async (id: number, signal?: AbortSignal, editor = false) =>
-  nativeRequest<ImagePresentation>(`/content/${id}/image-presentation${editor ? '/editor' : ''}`, { signal });
+export const editorImagePresentation = (id: number, signal: AbortSignal) =>
+  nativeRequest<ImagePresentation>(`/content/${id}/image-presentation/editor`, { signal });
 export interface ImageSetSummary { setId: number; generationId?: string; state: string; deletable: boolean; ownDraft?: boolean; }
 type SavedVariant = Omit<GeneratedImageSet['variants'][number], 'blob'> & { id: number };
 interface SavedImageSet {
@@ -38,15 +38,7 @@ export async function resumeImageSet(ownerId: number, setId: number, generationI
 export const imageSets = (ownerId: number, signal?: AbortSignal) => nativeRequest<ImageSetSummary[]>(`/content/${ownerId}/image-sets`, { signal });
 export const deleteImageSet = (ownerId: number, setId: number, key: string) => post(`/images/drafts/${setId}/delete`, { ownerId }, key);
 
-export async function sourceForGeneration(id: number, signal: AbortSignal): Promise<ImageGenerationSource> {
-  signal.throwIfAborted();
-  const source = await nativeSnapshot(id, { refresh: true });
-  signal.throwIfAborted();
-  const binary = source.CoverImageBin as { ContentType?: string } | undefined;
-  if (!binary || !['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'].includes(binary.ContentType || '')) throw new Error('Upload an original cover in the media editor before preparing image sizes.');
-  return { id, url: `/api/v1/content/${id}/cover` };
-}
-export async function originalImageBlob(source: ImageGenerationSource, signal: AbortSignal, assertContext = captureOperationContext()): Promise<Blob> {
+async function originalImageBlob(source: ImageGenerationSource, signal: AbortSignal, assertContext: () => void): Promise<Blob> {
   return readImage(async requestSignal => {
     const response = await nativeResponse(`/content/${source.id}/cover`, { signal: requestSignal, cache: 'no-store' });
     if (!response.ok) throw Object.assign(new Error('The original cover is unavailable with your current permissions.'), { status: response.status });
@@ -109,7 +101,8 @@ export class ImagePreviewSourceSession {
       const sources = result.sources.map(({ id, url }) => ({ id, url }));
       return { owner: result.owner, sources, fetchSource: async (source, sourceSignal) => {
         try {
-          this.check(signal, epoch); this.check(sourceSignal, epoch);
+          const check = () => { this.check(signal, epoch); sourceSignal.throwIfAborted(); };
+          check();
           const original = metadata.get(source.id);
           if (!original || source.url !== original.url) throw new Error('Prepare the current image sources before generating a preview.');
           const cached = this.cache.get(source.id);
@@ -117,8 +110,8 @@ export class ImagePreviewSourceSession {
             // Touch only after this preparation's fresh caller-authorized read.
             this.cache.delete(source.id); this.cache.set(source.id, cached); return cached.blob;
           }
-          const blob = await originalImageBlob(source, sourceSignal, () => { this.check(signal, epoch); this.check(sourceSignal, epoch); });
-          this.check(signal, epoch); this.check(sourceSignal, epoch);
+          const blob = await originalImageBlob(source, sourceSignal, check);
+          check();
           if (this.maxEntries > 0 && blob.size > 0 && blob.size <= this.maxBytes) {
             this.remove(source.id);
             while (this.cache.size >= this.maxEntries || this.cacheBytes + blob.size > this.maxBytes) this.remove(this.cache.keys().next().value!);
@@ -140,6 +133,17 @@ async function base64(blob: Blob): Promise<string> {
   return btoa(text);
 }
 
+/** Keep the command pending until the editor has the saved revision and cover. */
+async function applyCoverChange(ownerId: number, command: NativeCommand, check: () => void): Promise<NativeSnapshot> {
+  const commands = [command];
+  await applyNativeCommands(commands, check);
+  check();
+  const current = await nativeSnapshot(ownerId, { refresh: true });
+  check();
+  acknowledgeNativeCommands(commands);
+  return current;
+}
+
 /** Retain this instance on retry: each uncertain step uses the same exact request key. */
 export class ImagePublication {
   readonly generationId: string;
@@ -147,7 +151,7 @@ export class ImagePublication {
   readonly ownerId: number;
   readonly generated: GeneratedImageSet;
   readonly kind: 'timeline-composite' | 'media-sizes';
-  private owner?: NativeSnapshot;
+  private ownerRevision: string;
   private setId?: number;
   private uploaded: Record<string, unknown>[] = [];
   private sealed = false;
@@ -160,7 +164,7 @@ export class ImagePublication {
   get recovery(): Readonly<{ operationId: string; stoppedRequestId: string }> | undefined { return this.recoveryStep && { operationId: this.recoveryStep.operationId, stoppedRequestId: this.recoveryStep.stoppedRequestId }; }
   private readonly checkContext = captureOperationContext();
   constructor(ownerId: number, generated: GeneratedImageSet, kind: 'timeline-composite' | 'media-sizes', owner: NativeSnapshot, saved?: SavedImageSet) {
-    this.ownerId = ownerId; this.generated = generated; this.kind = kind; this.owner = owner;
+    this.ownerId = ownerId; this.generated = generated; this.kind = kind; this.ownerRevision = owner.revision;
     this.generationId = saved?.generationId ?? crypto.randomUUID();
     this.resumed = !!saved;
     if (saved) {
@@ -173,7 +177,7 @@ export class ImagePublication {
   private restoreFiles(saved: SavedImageSet, live = false) {
     const { manifest, uploaded } = saved, { recipe, sources, variants } = this.generated;
     const ids = JSON.stringify(sources.map(source => source.id));
-    if (saved.ownerRevision !== this.owner?.revision || saved.ownerId !== this.ownerId || saved.setId !== this.setId || saved.generationId !== this.generationId ||
+    if (saved.ownerRevision !== this.ownerRevision || saved.ownerId !== this.ownerId || saved.setId !== this.setId || saved.generationId !== this.generationId ||
         manifest.kind !== this.kind || manifest.recipe.template !== recipe.template || manifest.recipe.seed !== recipe.seed ||
         JSON.stringify(manifest.sourceIds) !== ids || JSON.stringify(manifest.recipe.sourceIds) !== ids || manifest.sourceStamps.length !== sources.length ||
         sources.some(({ id, stamp }, i) => id !== manifest.sourceStamps[i]?.id || stamp !== manifest.sourceStamps[i]?.stamp)) {
@@ -227,7 +231,6 @@ export class ImagePublication {
     if (this.completed) return this.completed;
     await assertOperations([{ target: this.ownerId, action: 'update' }, ...this.generated.sources.map(source => ({ target: source.id, action: 'read' as const }))]);
     check();
-    this.owner ??= await nativeSnapshot(this.ownerId, { refresh: true });
     if (!this.setId) {
       progress('Preparing a new image set…');
       const manifest = { schemaVersion: 1, kind: this.kind, projectPath: environment.projectRoot,
@@ -236,10 +239,10 @@ export class ImagePublication {
       // From this point a lost response may follow committed repository work.
       // Preflight failures above it do not need to lock the source selection.
       this.mutationStarted = true;
-      const draft = await this.write<{ setId: number; ownerRevision: string }>('/images/drafts', { ownerId: this.ownerId, generationId: this.generationId, expectedRevision: this.owner.revision, manifest }, `${this.generationId}:draft`, signal);
-      if (!Number.isSafeInteger(draft.setId) || draft.setId < 1 || typeof draft.ownerRevision !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(draft.ownerRevision)) throw new Error('The image service returned an invalid draft. Retry this same publication.');
+      const draft = await this.write<{ setId: number; ownerRevision: string }>('/images/drafts', { ownerId: this.ownerId, generationId: this.generationId, expectedRevision: this.ownerRevision, manifest }, `${this.generationId}:draft`, signal);
+      if (!Number.isSafeInteger(draft.setId) || draft.setId < 1 || !previewVersion(draft.ownerRevision)) throw new Error('The image service returned an invalid draft. Retry this same publication.');
       this.setId = draft.setId;
-      this.owner = { ...this.owner, revision: draft.ownerRevision };
+      this.ownerRevision = draft.ownerRevision;
     }
     for (let index = this.uploaded.length; index < this.generated.variants.length; index++) {
       check();
@@ -278,22 +281,21 @@ export class ImagePublication {
       this.sealed = true;
     }
     check(); progress('Publishing…');
-    const commands = [{ action: 'cover-presentation', targetId: this.ownerId, expectedRevision: this.owner.revision, setId: this.setId }];
-    await applyNativeCommands(commands, check);
-    const current = await nativeSnapshot(this.ownerId, { refresh: true });
-    check(); this.completed = current; this.recoveryStep = undefined; acknowledgeNativeCommands(commands);
-    return current;
+    this.completed = await applyCoverChange(this.ownerId, {
+      action: 'cover-presentation', targetId: this.ownerId, expectedRevision: this.ownerRevision, setId: this.setId,
+    }, check);
+    this.recoveryStep = undefined;
+    return this.completed;
   }
 }
 
-export async function restoreOriginalPresentation(ownerId: number): Promise<NativeSnapshot> {
+export async function restoreOriginalPresentation(ownerId: number, signal: AbortSignal): Promise<NativeSnapshot> {
   const checkContext = captureOperationContext();
+  const check = () => { checkContext(); signal.throwIfAborted(); };
+  check();
   const owner = await nativeSnapshot(ownerId, { refresh: true });
-  const commands = [{ action: 'cover-presentation', targetId: ownerId, expectedRevision: owner.revision, setId: null }];
-  await applyNativeCommands(commands, checkContext);
-  const current = await nativeSnapshot(ownerId, { refresh: true });
-  checkContext(); acknowledgeNativeCommands(commands);
-  return current;
+  check();
+  return applyCoverChange(ownerId, { action: 'cover-presentation', targetId: ownerId, expectedRevision: owner.revision, setId: null }, check);
 }
 
 /** Uses the existing original-cover writer without resizing the selected file. */
@@ -309,12 +311,12 @@ export class OriginalImageUpload {
     check(); if (this.completed) return this.completed;
     if (!this.command) {
       await assertOperations([{ target: this.ownerId, action: 'upload' }]);
+      check();
       const owner = await nativeSnapshot(this.ownerId, { refresh: true }); check();
       const payload = await nativeCoverPayload(this.file, this.file.name); check();
       this.command = { action: 'cover', targetId: this.ownerId, expectedRevision: owner.revision, ...payload };
     }
-    await applyNativeCommands([this.command], check);
-    const current = await nativeSnapshot(this.ownerId, { refresh: true }); check();
-    this.completed = current; acknowledgeNativeCommands([this.command]); return current;
+    this.completed = await applyCoverChange(this.ownerId, this.command, check);
+    return this.completed;
   }
 }

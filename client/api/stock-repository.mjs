@@ -193,7 +193,7 @@ export class StockRepository extends Repository {
     }
     const revisionBase = structuredClone(snapshot);
     const enrichments = [];
-    if (binaryToken?.content_type) {
+    if (binaryToken?.content_type && options.binarySize !== false) {
       enrichments.push((async () => {
         const response = await this.request(this.binaryUrl(snapshot.Id), { method: 'HEAD', maxBytes: 0 });
         const size = response.headers['content-length'] === undefined ? null : Number(response.headers['content-length']);
@@ -201,7 +201,7 @@ export class StockRepository extends Repository {
         // not an empty binary; the caller can use ContentType and a bounded GET.
         snapshot.CoverImageBin.Size = Number.isSafeInteger(size) && size >= 0 ? size : null;
       })());
-    } else if (snapshot.CoverImageBin) snapshot.CoverImageBin.Size = 0;
+    } else if (snapshot.CoverImageBin && options.binarySize !== false) snapshot.CoverImageBin.Size = 0;
     if (COVER_TYPES.has(data.Type)) {
       enrichments.push((async () => {
         const selection = await this.images.selection(snapshot);

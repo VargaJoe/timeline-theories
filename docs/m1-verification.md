@@ -2,7 +2,9 @@
 
 Latest local React+Functions acceptance and image-publication recovery: [2026-11-15/16 verification](agent-api-cover-publication-verification.md). Historical results below remain dated evidence.
 
-The native API runs in the existing Netlify app's Functions. UI and native clients share plans, validation, permission checks and receipts; SenseNet stores the content. Private app Blobs store grants, reviewed plans, jobs and durable results. All content-writing acceptance tests use the isolated M0 repository and owned UUID fixtures. Production SenseNet inspection is read-only.
+For the current single-editor SNAuth profile, see [SNAuth editor](local-editor-prototype.md). The operation map below covers the agent and coordinated workflows.
+
+The native API runs in the existing Netlify app's Functions. Coordinated UI operations and native clients share plans, validation, permission checks and receipts; SenseNet stores the content. Private app Blobs store grants, reviewed plans, jobs and durable results. All content-writing acceptance tests use the isolated M0 repository and owned UUID fixtures. Production SenseNet inspection is read-only.
 
 ## Operation map
 

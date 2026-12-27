@@ -13,12 +13,11 @@ const jsx = moduleUrl('export const jsx=(type,props,key)=>({type,props:{...props
 const widget = name => moduleUrl(`export const ${name}='${name}';`);
 const forbidden = '()=>{throw Error("Preview tests must not write or fetch image bytes");}';
 const services = moduleUrl(`
-export const imageCapabilities=async()=>({available:true});
-export const imagePresentation=async()=>globalThis.__editorPreviewState.current;
-export const imageSets=async()=>globalThis.__editorPreviewState.sets??[];
+export const imageCapabilities=async()=>({available:globalThis.__editorPreviewState.available??true});
+export const editorImagePresentation=async(...args)=>globalThis.__editorPreviewState.presentation(...args);
+export const imageSets=async(...args)=>globalThis.__editorPreviewState.drafts(...args);
 export const resumeImageSet=async(...args)=>globalThis.__editorPreviewState.resume(...args);
-export const sourceForGeneration=async id=>({id});
-export const originalImageBlob=${forbidden},deleteImageSet=${forbidden},restoreOriginalPresentation=${forbidden};
+export const deleteImageSet=${forbidden},restoreOriginalPresentation=(...args)=>globalThis.__editorPreviewState.restoreOriginal(...args);
 export class ImagePreviewSourceSession{
   constructor(ownerId){this.ownerId=ownerId;globalThis.__editorPreviewState.sourceSessions.push(this);}
   async prepare(ids,signal){const state=globalThis.__editorPreviewState;state.sourcePrepares.push({ownerId:this.ownerId,ids:[...ids],signal});return{owner:{Id:this.ownerId,revision:'fixture-revision'},sources:ids.map(id=>({id})),fetchSource:${forbidden}};}
@@ -31,12 +30,12 @@ const imports = {
   react, 'react/jsx-runtime': jsx, './LazyImage': widget('LazyImage'), './PosterFan': widget('PosterFan'), './TimelineCover': widget('TimelineCover'),
   './PendingImageRecovery': widget('PendingImageRecovery'),
   '../services/imageVariantService': services,
-  '../services/sensenet': moduleUrl(`export const captureOperationContext=()=>()=>{};export const invalidatePermissions=${forbidden};
+  '../services/sensenet': moduleUrl(`export const captureOperationContext=()=>()=>{};export const invalidatePermissions=()=>globalThis.__editorPreviewState.invalidate();
 export const subscribePermissions=listener=>{const state=globalThis.__editorPreviewState;state.listeners.add(listener);return()=>state.listeners.delete(listener);};`),
   '../context/useSharedAuth': moduleUrl('export const useSharedAuth=()=>({accessToken:"fixture-owner",user:{sub:"fixture-owner"},isLoading:false});'),
   '../utils/imageGenerator': moduleUrl('export const generateImageVariants=input=>globalThis.__editorPreviewState.generate(input);'),
   '../utils/posterStripLayout.mjs': new URL('../client/utils/posterStripLayout.mjs', import.meta.url).href,
-  '../services/nativeApi': moduleUrl('export class NativeApiError extends Error{};export const nativeSnapshot=async Id=>({Id,revision:"fixture-revision"});'),
+  '../services/nativeApi': moduleUrl('export class NativeApiError extends Error{};'),
 };
 let compiled = ts.transpileModule(fs.readFileSync(new URL('../client/components/ImagePresentationEditor.tsx', import.meta.url), 'utf8')
   .replace("import './ImagePresentationEditor.css';", ''), { compilerOptions: {
@@ -79,6 +78,9 @@ function fixture() {
   const previous = { create: URL.createObjectURL, revoke: URL.revokeObjectURL, fetch: globalThis.fetch };
   const state = { current: { state: 'active', generationId: 'published-set', recipe: { sourceIds: [11, 12] }, variants: [] },
     listeners: new Set(), sourceSessions: [], sourcePrepares: [], generations: [], created: [], revoked: [],
+    reads: [],
+    presentation(id, signal) { this.reads.push(['presentation', id, signal]); return this.current; },
+    drafts(id, signal) { this.reads.push(['sets', id, signal]); return this.sets ?? []; },
     generate(input) { return new Promise(resolve => this.generations.push({ input, resolve })); },
     result(index) { const input = this.generations[index].input; return { recipe: { sourceIds: input.sources.map(source => source.id) },
       variants: [{ name: 'w1200', width: 1200, height: 600, mimeType: 'image/webp', byteLength: 4, blob: new Blob(['set' + index]) }] }; },
@@ -90,6 +92,47 @@ function fixture() {
   globalThis.__editorPreviewState = state;
   return state;
 }
+
+test('editor reads presentation and saved sets concurrently only when image tools are available', async () => {
+  const state = fixture(), props = { ownerId: 90, kind: 'timeline-composite', candidates: [] };
+  let ui = host(props);
+  try {
+    state.available = false;
+    ui.flush(); await tick();
+    assert.deepEqual(state.reads, []);
+    ui.unmount();
+    state.available = true;
+    const presentation = state.presentation;
+    let release;
+    state.presentation = (...args) => new Promise(resolve => { release = () => resolve(presentation.call(state, ...args)); });
+    ui = host(props);
+    ui.flush(); await tick();
+    assert.deepEqual(state.reads.map(([name, id]) => [name, id]), [['sets', 90]], 'Saved drafts do not wait for the recipe');
+    assert.equal(byType(ui.flush(), 'TimelineCover'), undefined);
+    release(); await tick();
+    assert.equal(byType(ui.flush(), 'TimelineCover').props.image, state.current);
+    assert.equal(state.reads[0][2], state.reads[1][2]);
+    ui.unmount(); assert.equal(state.reads[0][2].aborted, true);
+  } finally { ui.unmount(); state.restore(); }
+});
+
+for (const action of ['Publish', 'Use original presentation']) test(`${action} passes the saved owner to the parent without refreshing the outgoing session`, async () => {
+  const state = fixture(), owner = { Id: 90, revision: 'saved' }, events = [];
+  state.publication = { async publish() { return owner; } };
+  state.restoreOriginal = async () => owner;
+  state.invalidate = () => { events.push('invalidate'); for (const listener of state.listeners) listener(); };
+  const ui = host({ ownerId: 90, kind: 'timeline-composite', candidates: [], onSaved: value => events.push(value) });
+  try {
+    ui.flush(); await tick();
+    if (action === 'Publish') {
+      button(ui.flush(), 'Generate preview').props.onClick(); await tick();
+      state.generations[0].resolve(state.result(0)); await tick();
+    }
+    button(ui.flush(), action).props.onClick(); await tick();
+    assert.deepEqual(events, [owner, 'invalidate']);
+    assert.deepEqual(state.reads.map(([name]) => name), ['presentation', 'sets']);
+  } finally { ui.unmount(); state.restore(); }
+});
 
 test('only an owned draft offers resume and the saved order and seed are restored before explicit confirmation', async () => {
   const state = fixture(), generationId = crypto.randomUUID();

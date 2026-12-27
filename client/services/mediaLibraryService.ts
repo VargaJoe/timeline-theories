@@ -23,27 +23,9 @@ export async function resizeImageToDefault(url: string): Promise<Blob> {
   });
 }
 
-// Upload cover image as binary to SenseNet
-/**
- * Upload cover image as binary to SenseNet
- * @param mediaItemRef - number (content ID) or string (full path)
- * @param imageBlob - image data
- * @param fileName - optional file name
- */
-export async function uploadCoverImageBinary(
-  mediaItemRef: number | string,
-  imageBlob: Blob,
-  fileName: string = 'cover.jpg',
-  expectedRevision?: string
-): Promise<void> {
-  await uploadBinary(mediaItemRef, imageBlob, fileName, expectedRevision);
-}
-
-// src/client/services/mediaLibraryService.ts
-import { repository, reader, captureOperationContext, uploadBinary, patchContentWithRevision } from './sensenet';
+import { repository, reader, coordinatedReader, captureOperationContext, uploadBinary, patchContentWithRevision } from './sensenet';
 import { mediaLibraryPath } from '../projectPaths';
 import { MEDIA_ITEM_CONTENT_TYPE, BOOK_CONTENT_TYPE } from '../contentTypes';
-import { repositoryUrl } from '../configuration';
 import { singleChoice } from './contentValues';
 import { NativeApiError, NativeCreationIntent } from './nativeApi';
 import type { ImageDescriptor } from '../utils/imageVariants';
@@ -287,7 +269,7 @@ export class MediaLibraryService {
     try {
       console.log('Fetching media item with ID:', id);
 
-      const response = await repository.load({
+      const response = await coordinatedReader.load<SenseNetContent & { Path: string; Type: string } & Record<string, unknown>>({
         idOrPath: id,
         oDataOptions: {
           select: ['Id', 'ParentId', 'Name', 'DisplayName', 'Title', 'Subtitle', 'Description', 'MediaType', 'ReleaseDate', 'Year', 'ChronologicalDate', 'CoverImageUrl', 'CoverImageBin', 'Duration', 'Genre', 'Rating', 'ExternalLinks', 'Tags', 'CreationDate', 'CreatedBy/DisplayName', 'Author', 'Publisher', 'ISBN', 'PublicationYear', 'BookSeriesNumber', 'SeriesName'],
@@ -503,37 +485,9 @@ export class MediaLibraryService {
    * @param mediaItemId - The ID of the media item
    * @param file - The image file to upload
    */
-  static async uploadMediaItemCoverImage(mediaItemId: number, file: File, expectedRevision?: string): Promise<void> {
-    try {
-      // Convert File to Blob
-      const imageBlob = new Blob([file], { type: file.type });
-      
-      // Use the existing uploadCoverImageBinary function
-      await uploadCoverImageBinary(mediaItemId, imageBlob, file.name, expectedRevision);
-    } catch (error) {
-      console.error('Failed to upload media item cover image:', error);
-      throw error instanceof Error ? error : new Error('Failed to upload cover image');
-    }
+  static uploadMediaItemCoverImage(mediaItemId: number, file: File, expectedRevision?: string): Promise<void> {
+    return uploadBinary(mediaItemId, file, file.name, expectedRevision);
   }
-
-  /**
-   * Gets the cover image URL for a media item, preferring binary over URL
-   */
-  static getCoverImageUrl(mediaItem: MediaItem): string | null {
-    // First check if we have a binary image (preferred)
-    if (mediaItem.CoverImageBin && mediaItem.CoverImageBin.__mediaresource && mediaItem.CoverImageBin.__mediaresource.content_type !== '') {
-      const relativePath = mediaItem.CoverImageBin.__mediaresource.media_src;
-      return `${repositoryUrl}${relativePath}`;
-    }
-    
-    // Otherwise, check if we have a URL
-    if (mediaItem.CoverImageUrl) {
-      return mediaItem.CoverImageUrl;
-    }
-    
-    return null;
-  }
-
 }
 
 export default MediaLibraryService;
