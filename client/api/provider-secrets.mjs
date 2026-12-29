@@ -1,5 +1,6 @@
 import { Repository } from './repository.mjs';
 import { DomainError } from '../domain/content.mjs';
+import { DEFAULT_MEDIA_SOURCES } from '../domain/media-sources.mjs';
 const defaults={omdb:'/(structure)/apikeys/omdb',tmdb:'/(structure)/apikeys/tmdb',trakt:'/(structure)/apikeys/trakt'};
 export function configuredKeyPaths(env=process.env) {
   const paths={};
@@ -10,15 +11,16 @@ export function configuredKeyPaths(env=process.env) {
   }
   return paths;
 }
-export async function resolveProviderKeys(context,config,operation,input,beforeFetch) {
-  const keys={omdb:process.env.OMDB_API_KEY,tmdb:process.env.TMDB_API_KEY,trakt:process.env.TRAKT_API_KEY,googlebooks:process.env.GOOGLE_BOOKS_API_KEY};
-  if(operation.startsWith('books.'))return keys;
-  const names=operation==='trakt.list'?['trakt']:input.preferredSources || ['omdb','tmdb','trakt'];
-  if(!Array.isArray(names)||names.some(name=>!Object.hasOwn(defaults,name)))throw new DomainError('invalid_provider_input','Unsupported metadata provider preference.');
+export async function resolveProviderKeys(context,config,operation,input,beforeFetch,env=process.env) {
+  if(operation.startsWith('books.'))return {googlebooks:env.GOOGLE_BOOKS_API_KEY};
+  const keys={};
+  const names=operation==='trakt.list'?['trakt']:input.preferredSources ?? DEFAULT_MEDIA_SOURCES;
+  if(!Array.isArray(names)||names.some(name=>typeof name!=='string'||!Object.hasOwn(defaults,name)))throw new DomainError('invalid_provider_input','Unsupported metadata provider preference.');
   const source=config.providerKeySource;
   const repo=source?new Repository({...config,repositoryUrl:source.repositoryUrl,projectRoot:source.projectRoot,ca:undefined,readOnly:true},source.credential):context.repo;
   const root=source?.projectRoot||config.projectRoot;
   for(const name of names) {
+    keys[name] ||= env[name.toUpperCase()+'_API_KEY'];
     if(keys[name])continue;
     await beforeFetch();
     const target=root+config.providerKeyPaths[name];

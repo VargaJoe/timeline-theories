@@ -4,6 +4,7 @@ import type { UpdateOptions, MediaUpdateResult, BulkUpdateProgress } from '../se
 import type { MediaItem } from '../services/mediaLibraryService';
 import type { Operation } from '../services/sensenet';
 import { usePermissions } from '../hooks/usePermissions';
+import { DEFAULT_MEDIA_SOURCES } from '../domain/media-sources.mjs';
 
 interface BulkUpdateDialogProps {
   mediaItems: Pick<MediaItem, 'Id'>[];
@@ -30,7 +31,7 @@ export const BulkUpdateDialog: React.FC<BulkUpdateDialogProps> = ({
     updateDescriptions: true,
     updateCoverImages: true,
     onlyMissing: true,
-    preferredSources: [DataSource.OMDB, DataSource.TMDB, DataSource.TRAKT],
+    preferredSources: [...DEFAULT_MEDIA_SOURCES],
     coverImageMode: 'url' // default to url, admin can change to binary
   });
   const [previewResults, setPreviewResults] = useState<ValidatedUpdateResult[]>([]);
@@ -316,7 +317,7 @@ export const BulkUpdateDialog: React.FC<BulkUpdateDialogProps> = ({
                     }}
                     style={{ marginRight: 8 }}
                   />
-                  Trakt (Production only)
+                  Trakt (optional, production only)
                 </label>
               </div>
               

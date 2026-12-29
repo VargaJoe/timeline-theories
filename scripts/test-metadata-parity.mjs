@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import ts from '../client/node_modules/typescript/lib/typescript.js';
 import { createProviderService } from '../client/api/providers.mjs';
+import { configuredKeyPaths, resolveProviderKeys } from '../client/api/provider-secrets.mjs';
 
 // Contract tests exercise the real shared domain and browser service; external effects are injected.
 const root = new URL('../', import.meta.url);
@@ -143,6 +144,48 @@ async function main() {
   await test('an absent live provider key is reported explicitly', async () => {
     failProvider = true; const results = await service.processBulkUpdate([media(1)], options);
     assert.equal(results[0].error, 'TMDB provider is not configured'); assert.equal(results[0].hasChanges, false);
+  });
+  await test('default metadata lookup skips Trakt IDs and title fallback even with a configured key', async () => {
+    const calls = [];
+    const provider = createProviderService({ keys: { omdb: 'fixture', tmdb: 'fixture', trakt: 'fixture' },
+      fetchImpl: async url => {
+        const { hostname, pathname } = new URL(url);
+        calls.push(hostname + pathname);
+        return Response.json(hostname === 'www.omdbapi.com' ? { Response: 'False', Error: 'Movie not found!' } : { results: [] });
+      } });
+    const mediaItem = { Title: 'Existing', MediaType: 'movie', ExternalLinks: '{"trakt":123}' };
+    assert.equal(await provider.execute('media.lookup', { mediaItem }), null);
+    assert.deepEqual(calls, ['www.omdbapi.com/', 'api.themoviedb.org/3/search/movie']);
+    calls.length = 0;
+    const unavailable = createProviderService({ keys: { trakt: 'fixture' }, fetchImpl: async url => {
+      calls.push(new URL(url).hostname);
+      return Response.json({ title: 'Existing' });
+    } });
+    await assert.rejects(unavailable.execute('media.lookup', { mediaItem }), /OMDB provider is not configured/);
+    assert.deepEqual(calls, []);
+  });
+  await test('default key reads exclude Trakt and explicit Trakt preferences still resolve linked metadata', async () => {
+    const reads = [];
+    const context = { repo: { assert: async () => {}, api: async target => {
+      reads.push(target);
+      return { ApiKey: 'fixture' };
+    } } };
+    const config = { projectRoot: '/Root', providerKeyPaths: configuredKeyPaths({}) };
+    const resolve = (operation, input, env = {}) => resolveProviderKeys(context, config, operation, input, async () => {}, env);
+    assert.deepEqual(await resolve('media.lookup', {}, { TRAKT_API_KEY: 'fixture' }), { omdb: 'fixture', tmdb: 'fixture' });
+    assert.deepEqual(reads, ['/Root/(structure)/apikeys/omdb', '/Root/(structure)/apikeys/tmdb']);
+    reads.length = 0;
+    const input = { mediaItem: { Title: 'Existing', MediaType: 'movie', ExternalLinks: '{"trakt":123}' }, preferredSources: ['trakt'] };
+    const keys = await resolve('media.lookup', input);
+    assert.deepEqual(reads, ['/Root/(structure)/apikeys/trakt']);
+    const calls = [];
+    const provider = createProviderService({ keys, fetchImpl: async url => {
+      calls.push(new URL(url).pathname);
+      return Response.json({ title: 'Existing' });
+    } });
+    assert.equal((await provider.execute('media.lookup', input)).source, 'TRAKT');
+    assert.deepEqual(calls, ['/movies/123']);
+    assert.deepEqual(await resolve('trakt.list', {}), { trakt: 'fixture' });
   });
   await test('provider provenance carries uncertainty and excludes credential URLs', async () => {
     const provider = createProviderService({ keys: { tmdb: 'fixture-key' },

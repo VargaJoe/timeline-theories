@@ -8,6 +8,7 @@
 // https://developer.themoviedb.org/docs/rate-limiting
 // https://developer.trakt.tv/ (current; legacy endpoint reference: https://trakt.docs.apiary.io/)
 import { validatePublicUrl } from '../domain/content.mjs';
+import { DEFAULT_MEDIA_SOURCES, MEDIA_SOURCES } from '../domain/media-sources.mjs';
 
 const ORIGINS = Object.freeze({
   openlibrary: 'https://openlibrary.org',
@@ -16,7 +17,6 @@ const ORIGINS = Object.freeze({
   tmdb: 'https://api.themoviedb.org',
   trakt: 'https://api.trakt.tv',
 });
-const MEDIA_SOURCES = ['omdb', 'tmdb', 'trakt'];
 const BOOK_SOURCES = ['openlibrary', 'googlebooks'];
 
 export class ProviderError extends Error {
@@ -475,7 +475,7 @@ export function createProviderService({
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw invalid('Invalid media item');
     inputText(item.Title || item.DisplayName, 'media title');
     for (const name of ['Subtitle', 'DisplayName', 'Title']) if (item[name] !== undefined && (typeof item[name] !== 'string' || item[name].length > 1000)) throw invalid(`Invalid media ${name}`);
-    const preferred = sources(input.preferredSources, [...MEDIA_SOURCES, 'imdb', 'tvdb'], MEDIA_SOURCES).map(source => source === 'imdb' ? 'omdb' : source);
+    const preferred = sources(input.preferredSources, [...MEDIA_SOURCES, 'imdb', 'tvdb'], DEFAULT_MEDIA_SOURCES).map(source => source === 'imdb' ? 'omdb' : source);
     const selected = [...new Set(preferred)].filter(source => MEDIA_SOURCES.includes(source));
     const links = externalIds(item.ExternalLinks);
     const errors = [];
