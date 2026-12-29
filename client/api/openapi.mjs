@@ -10,7 +10,37 @@ export function openApi(capabilities) {
   const responses = {'200':{description:'Success',...json({type:'object'})},'400':{description:'Invalid input'},'401':{description:'Invalid, expired or revoked credential'},'403':{description:'Scope, backend ACL, project or read-only denial'},'409':{description:'Revision, membership, reference or idempotency conflict'},'410':{description:'Private transfer expired; prepare a fresh transfer.'},'413':{description:'Input or response exceeds its wire or transfer limit.'},'415':{description:'Unsupported request content type.'},'502':{description:'Repository/provider transport failure'},'503':{description:'Required backend/provider capability unavailable'}};
   const post = (description,schema)=>({description,parameters:binding,requestBody:{required:true,...json(schema)},responses});
   const get = description=>({description,parameters:binding,responses});
+  const progressId = { type: 'integer', minimum: 1 };
+  const progressFields = { entryId: progressId, status: { enum: ['read', 'watched', null] }, rating: { enum: [1, 2, 3, 4, 5, null] } };
+  const progressCount = { type: 'integer', minimum: 0 };
+  const progressResponses = { ...responses, 200: {
+    description: 'Private completion and ratings for accessible occurrences. nextEntryId follows Position then Id, or null when finished.',
+    ...json({ type: 'object', additionalProperties: false, required: ['data'], properties: { data: {
+      type: 'object', additionalProperties: false, required: ['timelineId', 'version', 'items', 'completed', 'total', 'nextEntryId'],
+      properties: {
+        timelineId: progressId, version: progressCount, completed: progressCount, total: progressCount,
+        nextEntryId: { anyOf: [progressId, { type: 'null' }] },
+        items: { type: 'array', maxItems: 10000, items: {
+          type: 'object', additionalProperties: false, required: ['entryId', 'status', 'rating', 'completedAt'],
+          properties: { ...progressFields, completedAt: { anyOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] } },
+        } },
+      },
+    } } }),
+  } };
   const paths = {
+    '/progress/{timelineId}': {
+      get: { ...get('Read your own progress with content:read and progress:read. Supports up to 10,000 occurrences.'), responses: progressResponses },
+      post: {
+        ...post('Requires content:read, progress:read and progress:write. Update each occurrence at most once. Omit a field to retain it or send null to clear it. Reload before retrying an uncertain save or a 409 conflict.', {
+          type: 'object', additionalProperties: false, required: ['expectedVersion', 'changes'],
+          properties: { expectedVersion: progressCount, changes: { type: 'array', minItems: 1, maxItems: 100, items: {
+            type: 'object', additionalProperties: false, required: ['entryId'], properties: progressFields,
+            anyOf: [{ required: ['status'] }, { required: ['rating'] }],
+          } } },
+        }),
+        responses: progressResponses,
+      },
+    },
     '/capabilities':{get:{description:'Discover implemented operations, target binding, auth and limits.',security:[],responses:{200:{description:'Capabilities',...json({type:'object'})}}}},
     '/openapi.json':{get:{description:'This implementation-generated OpenAPI document.',security:[],responses:{200:{description:'OpenAPI 3.1 document'}}}},
     '/schemas/{type}':{get:get('Read actual support/writability/required flags for each application field. Older repositories may omit optional Year/SeriesName; reads work, but unsupported writes fail the complete plan preflight.')},
@@ -92,6 +122,10 @@ export function openApi(capabilities) {
   for (const [route,item] of Object.entries(paths)) for(const method of ['get','post']) {
     const operation=item[method];if(!operation)continue;
     if(operation.requestBody)operation.requestBody['x-max-bytes']=['/images/recovery','/images/preview-sources'].includes(route)?16384:route.startsWith('/images/drafts')?route.includes('/variants/')?1500000:32768:route==='/uploads/{id}/chunks/{index}'?limits.chunkBytes:route==='/uploads'||route==='/uploads/{id}/complete'?16384:limits.jsonBytes;
+    if (route === '/progress/{timelineId}') {
+      if (operation.requestBody) operation.requestBody['x-max-bytes'] = 16384;
+      continue;
+    }
     if (route === '/images/resume') operation.requestBody['x-max-bytes'] = 1024;
     if(['/capabilities','/openapi.json','/images/resume','/images/recovery/pending','/uploads','/uploads/{id}/chunks/{index}','/uploads/{id}/complete','/downloads/{id}/chunks/{index}'].includes(route))continue;
     const success=operation.responses[200];

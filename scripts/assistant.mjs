@@ -11,6 +11,8 @@ function needsCover(row) {
 
 export async function execute(site, task) {
   switch (task.action) {
+    case 'progress':
+      return site.progress((await site.lookup(task.link)).Id, task.changes);
     case 'quality':
       return scanPortableQuality(site, (await site.lookup(task.link)).Id);
     case 'export':

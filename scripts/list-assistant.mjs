@@ -101,7 +101,14 @@ export async function connect(config, token, saveReceipt, options = {}) {
     if (!mimeType) throw new Error('Unsupported cover.');
     return { mimeType, bytesBase64: bytes.toString('base64') };
   };
-  return { read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover };
+  async function progress(timelineId, changes) {
+    const route = '/progress/' + timelineId;
+    const { data } = await call(route);
+    if (changes === undefined) return data;
+    const result = await call(route, { method: 'POST', body: { expectedVersion: data.version, changes } });
+    return result.data;
+  }
+  return { read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover, progress };
 }
 
 function filmYear(film) {

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { personalProgress } from './progress.mjs';
 import { repositoryFailureDetails } from './repository-diagnostics.mjs';
 import { currentMutationScope as mutationScope, mergeScopes } from './mutation-scopes.mjs';
 import { Store, WRITER_REQUEST_DISCOVERY_LIMIT, pendingMutationScope } from './store.mjs';
@@ -24,7 +25,7 @@ import { imageJobAction } from './image-jobs.mjs';
 import { resumeImageSet } from './image-resume.mjs';
 import { discoverPendingImageDrafts } from './image-recovery-discovery.mjs';
 
-const routes = ['capabilities','openapi.json','schemas/{type}','lookup','snapshots','content/{id}','content/{id}/cover','content/{id}/image-presentation','content/{id}/image-presentation/editor','content/{id}/image-sets','images/capabilities','images/preview-sources','images/resume','images/recovery','images/recovery/pending','images/drafts','images/drafts/{setId}/variants/{name}','images/drafts/{setId}/seal','images/drafts/{setId}/delete','images/{ownerId}/{generationId}/{name}','timelines','media','books','entries','plans','plans/{id}/apply','recovery','providers/books/search','providers/books/details','providers/media/lookup','providers/trakt/list','exchange/{timelineId}/export','exchange/{timelineId}/preview','grants','grants/{id}/revoke','jobs/{id}','jobs/{id}/cancel','uploads','uploads/{id}/chunks/{index}','uploads/{id}/complete','downloads/{id}/chunks/{index}'];
+const routes = ['capabilities','progress/{timelineId}','openapi.json','schemas/{type}','lookup','snapshots','content/{id}','content/{id}/cover','content/{id}/image-presentation','content/{id}/image-presentation/editor','content/{id}/image-sets','images/capabilities','images/preview-sources','images/resume','images/recovery','images/recovery/pending','images/drafts','images/drafts/{setId}/variants/{name}','images/drafts/{setId}/seal','images/drafts/{setId}/delete','images/{ownerId}/{generationId}/{name}','timelines','media','books','entries','plans','plans/{id}/apply','recovery','providers/books/search','providers/books/details','providers/media/lookup','providers/trakt/list','exchange/{timelineId}/export','exchange/{timelineId}/preview','grants','grants/{id}/revoke','jobs/{id}','jobs/{id}/cancel','uploads','uploads/{id}/chunks/{index}','uploads/{id}/complete','downloads/{id}/chunks/{index}'];
 const longRoute = (method, route) => method === 'POST' && (imageJobAction(route) || route === 'plans' || /^plans\/[0-9a-f-]{36}\/apply$/.test(route) || route.startsWith('providers/') || /^exchange\/\d+\/preview$/.test(route)) || method === 'GET' && /^exchange\/\d+\/export$/.test(route);
 const descriptor = (status, value, readTargets = []) => ({ status, headers: {'Content-Type':'application/json; charset=utf-8'}, body: Buffer.from(JSON.stringify(value)), readTargets });
 function failure(error, requestId) {
@@ -300,6 +301,12 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
       else if(revoke && method==='POST'){if(Object.keys(await bodyJson(request)).length)throw new DomainError('invalid_input','Revoke accepts an empty object.');await context.check();if(context.grant&&revoke[1]!==context.grant.id)throw new DomainError('grant_admin_denied','A delegated grant may revoke only itself.',403);if(!await store.revoke(revoke[1],context.identity.Id))throw new DomainError('grant_unavailable','Grant is unavailable for this identity.',404);await store.audit(context.principal,'grant','revoked',[]);response=new Response(JSON.stringify({revoked:true}),{headers:{'Content-Type':'application/json'}});}
       else if(route==='grants' && method==='POST')response=await transfers.prepareResponse(descriptor(201,await issueGrant(context,await bodyJson(request),config,store)),context);
       else if(route==='recovery' && method==='POST')response=await transfers.prepareResponse(await recovery(request,context),context);
+      else if (/^progress\/[1-9]\d*$/.test(route) && (method === 'GET' || method === 'POST')) {
+        if (url.search) throw new DomainError('invalid_query', 'Personal progress accepts no query parameters.');
+        const input = method === 'POST' ? await bodyJson(request, 16384) : undefined;
+        const data = await personalProgress(context, store, Number(route.split('/')[1]), input);
+        response = Response.json({ data });
+      }
       else if (route === 'images/resume' && method === 'POST') {
         const data = await resumeImageSet(context, await bodyJson(request, 1024), store, coordinator);
         response = Response.json({ data }, { headers: { 'Cache-Control': 'no-store' } });

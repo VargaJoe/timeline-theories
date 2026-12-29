@@ -17,6 +17,7 @@ const config = { baseUrl: origin + '/api/v1', repository: local.REPOSITORY, auth
 assert.equal(config.repository, 'https://localhost:41016');
 assert.equal(config.authority, 'https://localhost:41017');
 let client, handlers;
+const extended = process.argv.includes('--extended');
 const prefix = 'club-' + randomUUID();
 const dir = path.join(local.ROOT, prefix);
 const receipts = [], grants = [], owned = new Map();
@@ -32,7 +33,8 @@ const record = (result, commands) => {
   for (const { index, result: value } of result.completed) {
     const command = commands[index];
     if (command.action === 'create') {
-      assert.ok(command.fields.Name.startsWith(prefix));
+      assert.ok(command.fields.Name.startsWith(prefix) ||
+        (extended && /^copy-[0-9a-f-]{36}(-\d+)?$/.test(command.fields.Name)));
       owned.set(value.id, { type: command.type, name: command.fields.Name });
     }
   }
@@ -40,7 +42,7 @@ const record = (result, commands) => {
 let owner, browser, original;
 async function session() {
   const grant = await client.request('/grants', { method: 'POST', token: owner.token,
-    body: { scopes: ['content:read', 'timelines:write', 'entries:write', 'media:write', 'covers:write'], expiresInSeconds: 3600 } });
+    body: { scopes: ['content:read', 'timelines:write', 'entries:write', 'media:write', 'covers:write', ...(extended ? ['progress:read', 'progress:write'] : [])], expiresInSeconds: 3600 } });
   grants.push(grant.id);
   return connect(config, grant.token, save, { onComplete: record });
 }
@@ -57,7 +59,9 @@ async function verifyBrowser(url, title, rows) {
   const context = await browser.newContext({ viewport: { width: 1380, height: 900 } });
   await context.route('**/*', route => [origin, config.repository, config.authority].includes(new URL(route.request().url()).origin)
     ? route.continue() : route.abort());
+  context.setDefaultTimeout(75000);
   const page = await context.newPage();
+  page.on('pageerror', error => console.error('Browser error:', error.name, error.message.slice(0, 130)));
   const editor = local.readAccounts().editor;
   await page.goto(origin + '/timelines?filter=c');
   await page.getByText('Timeline Library', { exact: true }).waitFor();
@@ -72,6 +76,18 @@ async function verifyBrowser(url, title, rows) {
   await page.waitForURL(link => link.origin === origin);
   await page.getByRole('button', { name: /Logout/ }).waitFor();
   await page.goto(url);
+  if (extended) {
+    await page.getByRole('button', { name: 'My progress' }).click();
+    await page.getByText('0 of 6 completed').waitFor();
+    await page.locator('select[name=status]').selectOption('watched');
+    await page.getByRole('button', { name: 'Save progress' }).click();
+    await page.getByText('1 of 6 completed').waitFor();
+    log('browser progress confirmed');
+    await page.goto(origin + '/timelines/' + prefix + '?with=' + prefix + '-empty&order=manual');
+    await page.getByText('6 of 6 entries').waitFor();
+    await page.goto(url);
+    log('combined reader confirmed');
+  }
   await page.getByRole('button', { name: 'Edit mode' }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTitle('Edit Entry', { exact: true }).nth(5).waitFor();
@@ -107,6 +123,7 @@ async function verifyPublication(site, club) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   await page.route('**/*', route => [origin, config.repository, config.authority].includes(new URL(route.request().url()).origin)
     ? route.continue() : route.abort());
+  page.setDefaultTimeout(60000);
   await page.goto(origin + '/timelines?q=' + encodeURIComponent(edited.DisplayName));
   const card = page.getByText(edited.DisplayName, { exact: true });
   await card.first().waitFor();
@@ -180,8 +197,59 @@ async function main() {
   assert.equal((await site.read(empty)).Description, 'Second series');
   assert.equal((await site.read(current.Id)).revision, current.revision);
   log('catalog audit', { inspected: report.inspected });
-  await verifyBrowser(origin + new URL(club.link).pathname, title, after);
-  await verifyPublication(site, club);
+  const errors = [];
+  async function check(name, run) {
+    try { await run(); log(name); }
+    catch (error) {
+      console.error(name, error.code, error.message.slice(0, 420), error.stack?.split('\n').slice(1,4));
+      errors.push(name);
+    }
+  }
+  await check('browser handoff and publication', async () => {
+    await verifyBrowser(origin + new URL(club.link).pathname, title, after);
+    await verifyPublication(site, club);
+  });
+  if (extended) {
+    assert.ok(handlers, 'Extended testing requires isolated application storage.');
+    const { link } = club;
+    await check('private progress', async () => {
+      const first = await execute(site, { action: 'progress', link, changes: after.slice(0,2).map(row => ({
+        entryId: row.Id, status: 'watched', rating: 4,
+      })) });
+      assert.equal(first.nextEntryId, after[2].Id);
+      assert.equal(first.completed, 2);
+      assert.deepEqual(await execute(await session(), { action: 'progress', link }), first);
+      assert.ok([401,403].includes((await client.rawRequest('/progress/' + current.Id)).status));
+    });
+    await check('group, catalog and clone', async () => {
+      const group = await execute(site, { action: 'group', link, entryIds: [after[1].Id, after[2].Id], fields: { ArcGroup: 'Origins', IsOptional: true } });
+      assert.equal(group.updated.length, 2);
+      const companion = site.link(await site.read(empty));
+      await execute(site, { action: 'organize', link: companion, tags: ['Discussion'], related: [link] });
+      const catalog = await execute(site, { action: 'catalog' });
+      assert.deepEqual(catalog.items.find(item => item.link === companion).tags, ['Discussion']);
+      const copy = await execute(site, { action: 'clone', link, title: title + ' short', skipOptional: true });
+      assert.equal(copy.entryIds.length, 4);
+      const copyRows = await site.entries(copy.timelineId);
+      assert.deepEqual(copyRows.map(row => row.MediaItem), [0,3,4,5].map(i => after[i].MediaItem));
+      const combined = await execute(site, { action: 'combine', link, with: copy.link, arc: 'Origins' });
+      assert.equal(combined.total, 10);
+      assert.equal(combined.items.length, 2);
+    });
+    await check('quality and portable round trip', async () => {
+      const quality = await execute(site, { action: 'quality', link });
+      assert.equal(quality.mediaCount, 5);
+      const archive = await execute(site, { action: 'export', link });
+      const result = await execute(site, { action: 'restore', archive: JSON.parse(JSON.stringify(archive)) });
+      assert.equal(result.covers, 1);
+      const restored = await site.entries(result.timelineId);
+      assert.deepEqual(restored.map(row => row.Notes), after.map(row => row.Notes));
+      assert.equal(restored[0].MediaItem, restored[5].MediaItem);
+      assert.ok(restored.every(row => !after.some(source => source.MediaItem === row.MediaItem)));
+      assert.equal((await site.cover(result.timelineId)).bytesBase64, bytesBase64);
+    });
+  }
+  assert.deepEqual(errors, []);
 }
 
 async function cleanup() {

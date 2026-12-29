@@ -1,8 +1,8 @@
 # Timeline Theories — implementation status and next work
 
-## Next milestone
+## Personal lists and assistant workflow
 
-The [December 29 roadmap](fejlesztesi-terv-2026-12-29.md) prioritizes user-created lists and autonomous content management together. Start with M2A, an independent assistant creating a list and a fresh session editing it from its link. Verify the result in the SNAuth editor and as a visitor. M2B covers manual editing, search, mobile reading and shareable order views. These are planned acceptance scenarios.
+The [December 29 roadmap](fejlesztesi-terv-2026-12-29.md) prioritizes user-created lists and autonomous content management together. The [assistant workflow](assistant-workflow.md) covers M2A through M6. M2A provides an independent assistant creating a list and a fresh session editing it from its link. M2B covers manual editing, search, mobile reading and shareable order views. Local acceptance uses stock SenseNet and SNAuth.
 
 The [October 14 feature audit](feature-status-audit-2026-10-14.md) records the historical baseline for Stories 01–32. Use the roadmap for priorities and current tests for acceptance.
 
@@ -36,12 +36,14 @@ The UI and API share validation and permission rules. Supply capability/OpenAPI 
 
 The complete implementation commission is [M1 agent API session prompt](m1-agent-api-session-prompt-2026-10-14.md). [API documentation](api-documentation.md) describes the shared native gateway and browser services. The [2026-10-13 Trakt-first prompt](m1-session-prompt-2026-10-13.md) is superseded.
 
-## Later milestones
+## Integrated features and follow-up
 
 - M3 covers cloning, bulk changes, tags, cross-references and catalog maintenance.
 - M4 covers mixed timelines and story arcs.
 - M5 covers data quality and portable round-trip export/import.
 - M6 covers personal progress and ratings.
-- Trakt is last and optional. Reassess retention before investing in additional integration work. Framework and SDK major migrations remain separate.
+- Automatic metadata lookup uses OMDb and TMDB. Evaluate additional public data sources for coverage, attribution, availability without credentials and request limits. Explicit Trakt import remains optional and last in priority.
+- Profile the assistant gateway separately from the optimized browser paths. The multi-step verification spends most of its upstream requests on reads. Keep performance measurements scoped to the operation under test.
+- Framework and SDK major migrations remain separate.
 
 Supabase/Clerk proposals, admin-email heuristics and browser/static API-key authentication are not current requirements. SenseNet ACLs remain authoritative. Ordinary .env/hosting configuration chooses the target; only explicit M0 commands choose the isolated local profile. Implementation-agent tests/writes remain local; Joe retains merge/deploy control.

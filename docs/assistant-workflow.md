@@ -54,3 +54,15 @@ Use `combine` with two single-timeline URLs in link and with. Choose order (manu
 Use `quality` with a link for missing fields and possible duplicates. Review candidates before editing shared media. The `export` task with a link outputs self-contained JSON. Pass the parsed object as archive in a `restore` task using the target configuration and grant. This always creates new items and remaps local IDs. A restore can span several plans. On interruption inspect partial results before resuming.
 
 The archive contains readable occurrences and application fields, including supported binary covers. It excludes CMS permissions, history, account progress and unrelated content. Verify complete access before using it as a migration source. Unmapped cross-list links, unavailable artwork and managed image sets require separate handling. Preserve the originals. The 64 MiB archive limit and 10 MiB per-image limit apply to the CLI and editor.
+
+## Personal progress
+
+Use My progress on a single timeline while signed in. Status and ratings belong to the current account and each individual occurrence. They are stored in the application's private Blobs store, separately from the public list and portable export. The panel suggests the next entry in the displayed order.
+
+A delegated assistant needs content:read and progress:read. To save, also grant progress:write. Use `progress` with a link to read the account's summary. Include changes to update up to 100 occurrences, for example `[{"entryId":123,"status":"watched","rating":4}]`. Status can be watched, read or null. Ratings use 1–5. Null clears a value. The assistant's nextEntryId follows the saved editorial order. Lists support up to 10,000 occurrences.
+
+## Integrated acceptance
+
+Run `node scripts/m2-assistant-smoke.mjs --local-handlers --extended` after rebuilding the local Docker app. The extended smoke adds grouping, a shortened copy, cross-list links, a combined reader, a portable restore to new IDs and personal progress. The browser and the isolated handler harness intentionally use separate local blob stores. Each checks account continuity within its own store.
+
+The local HTTP counter includes plan previews, applies, job reads and verification. The repository counter aggregates StockRepository requests by method. Read each line as cumulative. The fixture creation and cleanup phases are not normal editing work. Use the same input and isolate the stage when comparing runs. Mobile browser requests and fixture-only permission setup bypass these counters.
