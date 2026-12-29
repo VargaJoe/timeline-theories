@@ -56,7 +56,7 @@ function summary(archive: PortableArchive) {
   return counts(archive.media.length, archive.entries.length, [archive.timeline, ...archive.media].filter(row => row.cover).length);
 }
 
-export function PortableTools({ timelineId }: { timelineId: number }) {
+export function PortableTools({ timelineId }: { timelineId?: number }) {
   const [busy, setBusy] = useState('');
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
@@ -80,12 +80,14 @@ export function PortableTools({ timelineId }: { timelineId: number }) {
 
   async function scan() {
     setReport(undefined);
+    if (!timelineId) return;
     const result = await scanPortableQuality(listAdapter(), timelineId);
     setReport(result);
     setStatus(result.missing.length + ' records with gaps · ' + result.duplicates.length + ' possible duplicate groups');
   }
 
   async function download() {
+    if (!timelineId) return;
     const archive = await exportPortable(listAdapter(), timelineId);
     const url = URL.createObjectURL(new Blob([JSON.stringify(archive)], { type: 'application/json' }));
     const anchor = document.createElement('a');
@@ -131,7 +133,8 @@ export function PortableTools({ timelineId }: { timelineId: number }) {
   return (
     <details style={{ width: '100%', boxSizing: 'border-box', margin: '12px 0', padding: '12px 16px',
       background: '#f1f5fb', color: '#243c56', borderRadius: 10, overflowWrap: 'anywhere' }}>
-      <summary style={{ cursor: 'pointer', fontWeight: 600, lineHeight: 2 }}>Data quality and portable copies</summary>
+      <summary style={{ cursor: 'pointer', fontWeight: 600, lineHeight: 2 }}>{timelineId ? 'Data quality and portable copies' : 'Restore a portable timeline'}</summary>
+      {timelineId && <>
       <p>Check the saved list or download a JSON copy with its readable entries, media and covers.
         Links to other lists and custom image layouts cannot be transferred.</p>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
@@ -139,6 +142,7 @@ export function PortableTools({ timelineId }: { timelineId: number }) {
         <button type="button" style={button} disabled={!!busy} onClick={() => void run('Preparing portable copy…', download)}>Download portable JSON</button>
       </div>
       {report && <QualityReport report={report} />}
+      </>}
       {environment.writable && (
         <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid #c3d1e2' }}>
           <label style={{ fontWeight: 600 }}>Restore a portable JSON file
