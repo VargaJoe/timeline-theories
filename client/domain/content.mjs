@@ -8,7 +8,7 @@ export const TYPES = ['Timeline', 'MediaItem', 'BookMediaItem', 'TimelineEntry']
 const common = ['Name', 'DisplayName', 'Description'];
 const media = [...common, 'Title', 'Subtitle', 'MediaType', 'ReleaseDate', 'Year', 'ChronologicalDate', 'CoverImageUrl', 'Duration', 'Genre', 'Rating', 'ExternalLinks', 'Tags', 'SeriesName'];
 export const FIELDS = Object.freeze({
-  Timeline: [...common, 'SortOrder', 'TimelineType', 'IsVisible', 'CoverImageUrl'],
+  Timeline: [...common, 'SortOrder', 'TimelineType', 'IsVisible', 'CoverImageUrl', 'Tags'],
   MediaItem: media,
   BookMediaItem: [...media, 'Author', 'Publisher', 'ISBN', 'PublicationYear', 'BookSeriesNumber'],
   TimelineEntry: [...common, 'MediaItem', 'Position', 'ChronologicalDate', 'ChronologicalDescription', 'ReleaseOrderPosition', 'Notes', 'EntryLabel', 'IsOptional', 'ArcGroup', 'Importance'],
