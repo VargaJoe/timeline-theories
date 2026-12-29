@@ -61,6 +61,11 @@ async function verifyBrowser(url, title, rows) {
     ? route.continue() : route.abort());
   context.setDefaultTimeout(75000);
   const page = await context.newPage();
+  page.on('requestfailed', request => {
+    const url = new URL(request.url());
+    if (url.origin === origin && /\.(?:jsx?|tsx?)$/.test(url.pathname))
+      console.error('Module request failed:', url.pathname, request.failure()?.errorText);
+  });
   page.on('pageerror', error => console.error('Browser error:', error.name, error.message.slice(0, 130)));
   const editor = local.readAccounts().editor;
   await page.goto(origin + '/timelines?filter=c');
@@ -191,6 +196,7 @@ async function main() {
   const current = await site.read(club.timeline.Id);
   assert.ok(current.CoverImageBin?.Size > 0);
   log('fresh grant, order, cover and repeated film');
+  if (process.argv.includes('--measure-only')) return;
   const report = await execute(site, { action: 'audit' });
   assert.ok(report.findings.some(row => row.id === empty && row.empty && row.missingDescription));
   await execute(site, { action: 'describe', lists: [{ link: site.link(await site.read(empty)), description: 'Second series' }] });

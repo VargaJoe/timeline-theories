@@ -1,5 +1,7 @@
 # Native Timeline content API (M1)
 
+For single-editor assistant tasks, see [direct SN Client edits and receipt lookup](assistant-snclient.md). The coordination and revision guarantees for saved plans below apply to the plan protocol.
+
 The React UI and an independent HTTPS client use the same `/api/v1` routes, application plans, validation and target permissions in one Netlify app. Netlify Functions execute the application operations, and private Netlify Blobs hold its grants, plans, jobs, transfers, coordination and receipts. SenseNet remains the content repository and is accessed through its standard HTTP API. M1 does not install custom SenseNet .NET operations or change content types.
 
 ## Local startup

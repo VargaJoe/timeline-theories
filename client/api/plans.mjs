@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { DomainError, assertObject, assertId, TYPES, validateFields, fieldDiff, metadataDiff } from '../domain/content.mjs';
 import { hash } from './store.mjs';
 
-const scopes = { Timeline: 'timelines:write', MediaItem: 'media:write', BookMediaItem: 'media:write', TimelineEntry: 'entries:write' };
+export const scopes = { Timeline: 'timelines:write', MediaItem: 'media:write', BookMediaItem: 'media:write', TimelineEntry: 'entries:write' };
 export function requireScope(context, scope) {
   if (!context.scopes.includes(scope)) throw new DomainError('scope_denied', `This credential does not have ${scope}.`, 403);
 }

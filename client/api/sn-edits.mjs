@@ -1,0 +1,151 @@
+import { snClient, sdkPath, target, projection, filters } from './sn-client.mjs';
+import { randomUUID } from 'node:crypto';
+import { DomainError, TYPES, assertId, assertObject, validateFields } from '../domain/content.mjs';
+import { decodeCover, requireScope, scopes } from './plans.mjs';
+import { assertUuid, hash } from './store.mjs';
+
+async function cover(repo, owner, command, bytes) {
+  const client = snClient(repo);
+  // client-core 4.2 ignores UploadOptions.body. Pin the owner as in snCover.ts.
+  const send = client.fetch.bind(client);
+  client.fetch = (input, init) => {
+    init.body.set('ContentId', String(owner.Id));
+    return send(input, init);
+  };
+  const file = new File([bytes], owner.Name, { type: command.mimeType });
+  const result = await client.upload.uploadNonChunked({
+    parentPath: String(assertId(owner.ParentId)), file, fileName: owner.Name,
+    contentTypeName: owner.Type, binaryPropertyName: 'CoverImageBin', overwrite: true,
+  });
+  if (result.Id !== owner.Id || result.Type !== owner.Type || result.Url !== owner.Path || result.Length !== bytes.length)
+    throw new DomainError('unconfirmed_cover', 'Check the uploaded cover.', 409);
+  return owner.Id;
+}
+
+function checkKeys(object, allowed) {
+  assertObject(object);
+  if (Object.keys(object).some(key => !allowed.includes(key))) throw new DomainError('invalid_input', 'Unexpected edit property.');
+}
+
+async function prepare(context, commands) {
+  const { repo } = context, client = snClient(repo);
+  const timelines = new Map(), references = new Set(), writes = [];
+  const destinations = new Set();
+  function reserve(destination) {
+    if (destinations.has(destination)) throw new DomainError('duplicate_edit', 'Supply each target once.', 409);
+    destinations.add(destination);
+  }
+  async function timeline(id) {
+    if (!timelines.has(id)) timelines.set(id, await target(client, repo, id, 'Timeline'));
+    return timelines.get(id);
+  }
+  const patch = async (id, fields) => {
+    const { d } = await client.patch({ idOrPath: id, content: fields, oDataOptions: projection });
+    if (d?.Id !== id) throw new DomainError('unconfirmed_edit', 'Check the saved content.', 409);
+    return id;
+  };
+  for (const command of commands) {
+    assertObject(command);
+    if (command.action === 'order') {
+      checkKeys(command, ['action', 'timelineId', 'ids']);
+      requireScope(context, 'entries:write');
+      const { ids } = command;
+      if (commands.length !== 1 || !Array.isArray(ids) || !ids.length || ids.length > 5000 || new Set(ids.map(assertId)).size !== ids.length)
+        throw new DomainError('invalid_order', 'Supply one complete order of unique occurrence IDs.');
+      const owner = await timeline(command.timelineId);
+      const { d } = await client.loadCollection({ path: sdkPath(owner.Path), oDataOptions: {
+        ...projection, select: [...projection.select, 'Position'], query: '+TypeIs:TimelineEntry' + filters, top: ids.length + 1,
+      } });
+      const positions = new Map(d.results.map(row => [row.Id, row.Position]));
+      if (d.results.length !== ids.length || Number(d.__count ?? ids.length) !== ids.length ||
+          d.results.some(row => row.ParentId !== owner.Id || row.Type !== 'TimelineEntry') || ids.some(id => !positions.has(id)))
+        throw new DomainError('invalid_order', 'Reload the list and supply every occurrence exactly once.', 409);
+      const changes = ids.map((id, i) => ({ id, Position: i + 1 })).filter(row => positions.get(row.id) !== row.Position);
+      if (changes.length > 50) throw new DomainError('edit_limit', 'Use a saved plan for more than 50 writes.');
+      writes.push(async () => {
+        for (const { id, Position } of changes) await patch(id, { Position });
+        return owner.Id;
+      });
+    } else if (command.action === 'create') {
+      const { type, parentId } = command;
+      if (!TYPES.includes(type)) throw new DomainError('invalid_type', 'Invalid application type.');
+      checkKeys(command, ['action', 'type', 'fields', ...(type === 'TimelineEntry' ? ['parentId'] : [])]);
+      requireScope(context, scopes[type]);
+      assertObject(command.fields);
+      const fields = validateFields(type, { ...command.fields, Name: command.fields.Name || 'item-' + randomUUID() }, { create: true });
+      const parentPath = type === 'TimelineEntry' ? (await timeline(parentId)).Path :
+        type === 'Timeline' ? repo.paths.timelines : repo.paths.media;
+      const destination = parentPath + '/' + fields.Name;
+      reserve(destination.toLowerCase());
+      if (fields.MediaItem) references.add(fields.MediaItem);
+      writes.push(async () => {
+        const { d } = await client.post({ parentPath: sdkPath(parentPath), contentType: type, content: fields, oDataOptions: projection });
+        repo.scope(d, { expectedType: type });
+        if (d.Type !== type || d.Path !== destination || d.Name !== fields.Name || (parentId && d.ParentId !== parentId))
+          throw new DomainError('unconfirmed_edit', 'Check the created content.', 409);
+        return assertId(d.Id);
+      });
+    } else if (command.action === 'cover' || command.action === 'update') {
+      reserve(assertId(command.targetId));
+      const owner = await target(client, repo, command.targetId);
+      requireScope(context, scopes[owner.Type]);
+      if (command.action === 'cover') {
+        checkKeys(command, ['action', 'targetId', 'mimeType', 'bytesBase64', 'fileName']);
+        requireScope(context, 'covers:write');
+        if (owner.Type === 'TimelineEntry') throw new DomainError('invalid_cover_target', 'Unsupported cover target.');
+        const bytes = decodeCover(command);
+        writes.push(() => cover(repo, owner, command, bytes));
+      } else {
+        checkKeys(command, ['action', 'targetId', 'fields']);
+        if (owner.Type === 'TimelineEntry') await timeline(owner.ParentId);
+        const fields = validateFields(owner.Type, command.fields);
+        if (fields.Name !== undefined) throw new DomainError('invalid_field', 'Use a saved plan to rename a path.');
+        if (fields.MediaItem) references.add(fields.MediaItem);
+        writes.push(() => patch(owner.Id, fields));
+      }
+    } else throw new DomainError('invalid_operation', 'Use a saved plan for this operation.');
+  }
+  if (references.size) {
+    const query = '+TypeIs:MediaItem +(' + [...references].map(id => 'Id:' + id).join(' ') + ')' + filters;
+    const { d } = await client.loadCollection({ path: sdkPath(repo.paths.media), oDataOptions: { ...projection, query, top: references.size } });
+    for (const row of d.results) references.delete(repo.scope(row, { expectedType: 'MediaItem' }).Id);
+    if (references.size) throw new DomainError('invalid_target', 'Referenced media unavailable.', 403);
+  }
+  return writes;
+}
+
+export async function edit(context, store, input, key) {
+  const { repo, grant, principal } = context;
+  if (!grant) throw new DomainError('scoped_credential_required', 'Use a scoped grant.', 403);
+  requireScope(context, 'content:read');
+  checkKeys(input, ['commands']);
+  const path = 'edits/' + hash({ principal, key: assertUuid(key).toLowerCase() });
+  const { commands } = input;
+  if (commands !== undefined) {
+    if (repo.config.readOnly) throw new DomainError('read_only', 'Writes are disabled.', 403);
+    if (!Array.isArray(commands) || !commands.length || commands.length > 50) throw new DomainError('edit_limit', 'Supply 1 to 50 commands.');
+    const digest = hash(commands);
+    const claim = await store.blobs.setJSON(store.prefix + path + '/claim', { digest }, { onlyIfNew: true });
+    if (claim.modified) {
+      // Authentication already verified the bound identity. Check grant revocation
+      // before each write and let SenseNet authorize the request itself.
+      repo.beforeWrite = async () => {
+        if (!await store.active(grant.id)) throw new DomainError('credential_revoked', 'Grant unavailable.', 401);
+      };
+      const result = { ok: true, planId: key, completed: [] };
+      try {
+        const writes = await prepare(context, commands);
+        for (const [index, run] of writes.entries()) result.completed.push({ index, result: { id: await run() } });
+      } catch (error) {
+        result.ok = false;
+        result.error = { code: error instanceof DomainError ? error.code : 'edit_failed', message: 'Inspect the list before continuing.' };
+        result.status = repo.mutationDispatched ? 207 : error instanceof DomainError ? error.status : 502;
+      }
+      return store.immutable(path + '/result', result);
+    }
+    if ((await store.read(path + '/claim'))?.data.digest !== digest) throw new DomainError('idempotency_conflict', 'Key already used.', 409);
+  }
+  const prior = await store.read(path + '/result');
+  if (!prior) throw new DomainError('edit_unconfirmed', 'No confirmed result. Inspect the list before continuing.', 409);
+  return prior.data;
+}

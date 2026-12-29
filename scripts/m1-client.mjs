@@ -253,7 +253,7 @@ function savePrivateCredential(file, contents) {
 async function main() {
   const [command,...args]=process.argv.slice(2),flags={};
   for(let i=0;i<args.length;i+=2){if(!args[i].startsWith('--')||!args[i+1])throw new Error('Use --name value arguments.');flags[args[i].slice(2)]=args[i+1];}
-  if(!flags.config)throw new Error('Use --config <public-client-config.json>. Commands: discover, grant, read, list, preview, apply, job, revoke, recovery, export, import-preview.');
+  if(!flags.config)throw new Error('Use --config <public-client-config.json>. Commands: discover, grant, read, list, preview, apply, edit-receipt, job, revoke, recovery, export, import-preview.');
   const config=JSON.parse(fs.readFileSync(flags.config,'utf8')),client=createClient(config);await client.verify();
   const secret = file=> {if(!file)throw new Error('A token file is required.');const text=fs.readFileSync(file,'utf8').trim();if(text.startsWith('{'))return JSON.parse(text).token;return text;};
   const token=command==='discover'?undefined:secret(flags['token-file']);let result;
@@ -264,6 +264,15 @@ async function main() {
     savePrivateCredential(flags.out,JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify({id:result.id,scopes:result.scopes,expiresAt:result.expiresAt,credentialFile:path.resolve(flags.out)}));return;
   } else if(command==='read')result=await client.request('/content/'+positive(flags.id),{token});
   else if(command==='list') {if(!['timelines','media','books','entries'].includes(flags.kind))throw new Error('Choose list kind timelines, media, books or entries.');result=await client.request('/'+flags.kind+'?'+new URLSearchParams({top:flags.top||'50',skip:flags.skip||'0',...(flags.search?{search:flags.search}:{}),...(flags.timeline?{timelineId:flags.timeline}:{})}),{token});}
+  else if(command==='edit-receipt') {
+    const key = generatedId(flags.key, '--key');
+    try { result = await client.request('/edits', { method: 'POST', token, body: {}, idempotencyKey: key }); }
+    catch (error) {
+      if (error.result?.planId !== key || !Array.isArray(error.result.completed)) throw error;
+      result = error.result;
+      process.exitCode = 1;
+    }
+  }
   else if(command==='preview')result=await client.request('/plans',{method:'POST',token,body:JSON.parse(fs.readFileSync(flags.input,'utf8'))});
   else if(command==='apply') {
     if(!flags.plan || !/^[A-Za-z0-9_.:-]{8,128}$/.test(flags.key||''))throw new Error('Apply requires the saved --plan and an explicit stable --key (8-128 letters, digits, _, ., :, -). Reuse both after a lost response.');

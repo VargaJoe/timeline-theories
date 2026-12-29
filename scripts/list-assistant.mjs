@@ -45,15 +45,33 @@ export async function connect(config, token, saveReceipt, options = {}) {
     }
   }
   const entries = async timelineId => (await list('entries', { timelineId })).sort((a,b) => a.Position - b.Position || a.Id - b.Id);
-  const resume = ({ planId, key }) => call('/plans/' + planId + '/apply', { method: 'POST', body: {}, idempotencyKey: key });
-  async function commit(commands) {
+  const direct = commands => capabilities.operations?.includes('edits') && commands.length <= 50 &&
+    commands.every(c => c.action === 'order' ? commands.length === 1 && c.entries.length <= 50 :
+      ['create', 'update', 'cover'].includes(c.action) && !(c.action === 'update' && c.fields?.Name !== undefined) &&
+      (!c.parentId || c.type === 'TimelineEntry')) &&
+    Buffer.byteLength(JSON.stringify({ commands })) <= 4 * 1024 * 1024;
+  const resume = ({ planId, key, edits }) => call(edits ? '/edits' : '/plans/' + planId + '/apply',
+    { method: 'POST', body: {}, idempotencyKey: key });
+  async function commit(commands, { preview = false } = {}) {
     if (!commands.length) return [];
-    const plan = await call('/plans', { method: 'POST', body: { commands } });
-    if (plan.repositoryWrites !== 0 || !plan.id || plan.counts.commands !== commands.length) throw new Error('Invalid preview.');
-    const receipt = { planId: plan.id, key: randomUUID() };
+    const key = randomUUID();
+    let receipt, body;
+    if (!preview && direct(commands)) {
+      receipt = { planId: key, key, edits: true };
+      body = { commands: commands.map(command => {
+        if (command.action === 'order') return { action: 'order', timelineId: command.timelineId, ids: command.entries.map(row => row.id) };
+        const fields = { ...command };
+        delete fields.expectedRevision;
+        return fields;
+      }) };
+    } else {
+      const plan = await call('/plans', { method: 'POST', body: { commands } });
+      if (plan.repositoryWrites !== 0 || !plan.id || plan.counts.commands !== commands.length) throw new Error('Invalid preview.');
+      receipt = { planId: plan.id, key };
+    }
     await saveReceipt(receipt);
     let result;
-    try { result = await resume(receipt); }
+    try { result = body ? await call('/edits', { method: 'POST', body, idempotencyKey: key }) : await resume(receipt); }
     catch (error) {
       if (error.result?.planId === receipt.planId && Array.isArray(error.result.completed)) {
         await options.onComplete?.(error.result, commands);
@@ -108,7 +126,7 @@ export async function connect(config, token, saveReceipt, options = {}) {
     const result = await call(route, { method: 'POST', body: { expectedVersion: data.version, changes } });
     return result.data;
   }
-  return { read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover, progress };
+  return { direct, read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover, progress };
 }
 
 function filmYear(film) {
@@ -163,8 +181,9 @@ export async function createFilmClub(site, brief) {
   } }]);
   if (brief.cover) {
     const { mimeType, bytesBase64 } = brief.cover;
-    await site.commit([{ action: 'cover', targetId: timelineId, expectedRevision: (await site.read(timelineId)).revision,
-      mimeType, bytesBase64, fileName: 'club-cover' }]);
+    const command = { action: 'cover', targetId: timelineId, mimeType, bytesBase64, fileName: 'club-cover' };
+    if (!site.direct?.([command])) command.expectedRevision = (await site.read(timelineId)).revision;
+    await site.commit([command]);
   }
   await site.commit(brief.sessions.map(({ film, notes }, index) => ({
     action: 'create', type: 'TimelineEntry', parentId: timelineId, fields: {
