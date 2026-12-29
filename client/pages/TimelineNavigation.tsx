@@ -14,8 +14,11 @@ export function BackToTimelines() {
   );
 }
 
-export function TimelineOrderControls({ order, publisherSeries }: { order: TimelineOrder; publisherSeries: boolean }) {
+export function TimelineOrderControls({ order, publisherSeries, shareUrl }: {
+  order: TimelineOrder; publisherSeries: boolean; shareUrl?: string;
+}) {
   const [params, setParams] = useSearchParams();
+  const url = shareUrl ?? readerLink(window.location.href, order);
   const { state } = useLocation();
   const style = { borderRadius: 8, minHeight: 44, padding: '8px 14px', font: 'inherit', cursor: 'pointer' };
   return (
@@ -30,14 +33,13 @@ export function TimelineOrderControls({ order, publisherSeries }: { order: Timel
           <option value="release">{orderLabels.release}</option>
         </select>
       </label>
-      <CopyReaderLink key={order} order={order} />
+      <CopyReaderLink key={url} url={url} />
     </div>
   );
 }
 
-function CopyReaderLink({ order }: { order: TimelineOrder }) {
+function CopyReaderLink({ url }: { url: string }) {
   const [status, setStatus] = useState<'idle' | 'copied' | 'manual'>('idle');
-  const url = readerLink(window.location.href, order);
   async function copy() {
     try {
       await navigator.clipboard.writeText(url);

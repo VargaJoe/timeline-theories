@@ -12,11 +12,14 @@ import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata }
 import { useTimelineBackground } from './timelineDetailDisplay';
 import { BackToTimelines, TimelineOrderControls } from './TimelineNavigation';
 import { resolveOrder, visibleEntries } from './timelineOrder';
+import { CombinedTimelines } from './CombinedTimelines';
+import { CombineTimelinePicker } from './CombineTimelinePicker';
 
 const TimelineEditorPage = lazy(() => import('./TimelineEditorPage'));
 
 export function TimelineViewPage() {
   const { id } = useParams();
+  const [params] = useSearchParams();
   const editing = useEditorMode();
   const { isLoading } = useSharedAuth();
   const [generation, setGeneration] = useState(0);
@@ -24,7 +27,7 @@ export function TimelineViewPage() {
 
   if (isLoading) return <p role="status">Loading timeline…</p>;
   if (!id || /[/\\?#]/.test(id) || id === '.' || id === '..') return <TimelineUnavailable />;
-  if (editing) {
+  if (editing && !params.has('with')) {
     return (
       <Suspense fallback={<p role="status">Loading timeline editor…</p>}>
         <TimelineEditorPage key={id} />
@@ -53,8 +56,9 @@ function TimelineReader({ name }: { name: string }) {
   const [params] = useSearchParams();
   const publisherSeries = timeline?.timelineType === 'publisher-series';
   const order = resolveOrder(params.get('order'), publisherSeries);
-  const ordered = useMemo(() => visibleEntries(entries, order, publisherSeries, status === 'done'),
-    [entries, order, publisherSeries, status]);
+  const combined = params.has('with');
+  const ordered = useMemo(() => combined ? [] : visibleEntries(entries, order, publisherSeries, status === 'done'),
+    [combined, entries, order, publisherSeries, status]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -76,6 +80,9 @@ function TimelineReader({ name }: { name: string }) {
   if (!timeline) {
     return status === 'error' ? <TimelineUnavailable /> : <p role="status">Loading timeline…</p>;
   }
+  if (combined) {
+    return <CombinedTimelines timeline={timeline} entries={entries} status={status} background={background} />;
+  }
   return (
     <>
       <PageHeader title={timeline.displayName} subtitle="Timeline Entries" backgroundImage={background}
@@ -85,6 +92,7 @@ function TimelineReader({ name }: { name: string }) {
       <div className="main-content" style={{ maxWidth: 1200, margin: '0 auto', padding: '0 20px 24px' }}>
         <TimelineIntro description={timeline.description} />
         <TimelineOrderControls order={order} publisherSeries={publisherSeries} />
+        <CombineTimelinePicker timeline={timeline} />
         {ordered.length > 0 && (
           <TimelineEntryGrid>
             {ordered.map((entry, index) => <TimelineEntryCard key={entry.id} entry={entry} rank={index + 1} />)}

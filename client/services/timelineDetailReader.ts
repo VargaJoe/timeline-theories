@@ -9,12 +9,14 @@ import type { Timeline } from './timelineService';
 
 const pageSize = 100;
 type CmsContent = { Id: number; Name: string; Path: string; Type: string; DisplayName: string } & Record<string, unknown>;
-type Media = CmsContent & Pick<MediaItemRef, 'CoverImageBin' | 'ReleaseDate' | 'PublicationYear'> & { Year?: number };
+type Media = CmsContent & Pick<MediaItemRef, 'CoverImageBin' | 'ReleaseDate' | 'PublicationYear'> & { Year?: number; MediaType?: string | string[] };
 type Entry = CmsContent & {
   MediaItem?: Media | Media[] | null;
   Position: number;
   ChronologicalDate?: string;
   ReleaseOrderPosition?: number;
+  ArcGroup?: string;
+  IsOptional?: boolean;
   Notes?: string;
 };
 export type TimelineHeader = CmsContent & { Description?: string; CreationDate?: string; SortOrder?: string | string[]; TimelineType?: string | string[] };
@@ -71,9 +73,9 @@ export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortS
         metadata: 'no',
         query: `+TypeIs:${TIMELINE_ENTRY_CONTENT_TYPE} +Hidden:0`,
         select: [
-          'Id', 'Path', 'Type', 'Name', 'Position', 'DisplayName', 'Notes', 'ChronologicalDate', 'ReleaseOrderPosition',
+          'Id', 'Path', 'Type', 'Name', 'Position', 'DisplayName', 'Notes', 'ArcGroup', 'IsOptional', 'ChronologicalDate', 'ReleaseOrderPosition',
           'MediaItem/Id', 'MediaItem/Name', 'MediaItem/DisplayName', 'MediaItem/Path', 'MediaItem/Type', 'MediaItem/CoverImageBin',
-          'MediaItem/ReleaseDate', 'MediaItem/PublicationYear', 'MediaItem/Year',
+          'MediaItem/ReleaseDate', 'MediaItem/PublicationYear', 'MediaItem/Year', 'MediaItem/MediaType',
         ],
         expand: ['MediaItem'],
         orderby, top: pageSize, skip,
@@ -98,6 +100,8 @@ export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortS
         position: Number(row.Position),
         chronologicalDate: row.ChronologicalDate,
         releaseOrderPosition: row.ReleaseOrderPosition,
+        arcGroup: row.ArcGroup,
+        isOptional: row.IsOptional,
         notes: row.Notes,
       };
     });
@@ -112,6 +116,8 @@ export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortS
         Name: media.Name,
         DisplayName: media.DisplayName || media.Name,
         CoverImageBin: media.CoverImageBin,
+        MediaType: media.Type === BOOK_CONTENT_TYPE ? 'book' :
+          Array.isArray(media.MediaType) ? media.MediaType[0] : media.MediaType,
         ReleaseDate: media.ReleaseDate,
         PublicationYear: media.PublicationYear || media.Year,
         // Keep the text readable on an image query failure without guessing a fallback.

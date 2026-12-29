@@ -44,3 +44,7 @@ Use `clone` with link, title and optional skipOptional. New entries share the or
 Use `group` with link, entryIds and fields, for example `{"ArcGroup":"Origins","IsOptional":true}`. Use `organize` with link, tags (an array of strings) and related (an array of timeline links). Omit a collection to preserve it. Send an empty array to clear it. Existing unstructured tags are retained. The editor exposes these actions under **Copy, group and link timelines**.
 
 The `catalog` action reports tags, inaccessible timeline references and missing custom covers across the caller's readable catalog. Inaccessible links can represent restricted content. Never remove them automatically. For an explicit `fill-covers` task provide only the selected lists with link, bytesBase64 and mimeType. Existing custom covers are skipped.
+
+## Combined reader
+
+Use `combine` with two single-timeline URLs in link and with. Choose order (manual, story or release) and optionally arc and hideOptional. The result includes a shareable reader URL and ordered source links for the matching occurrences. The viewer needs access to both timelines. Filtering leaves both source lists unchanged.

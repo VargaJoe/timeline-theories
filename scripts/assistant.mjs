@@ -1,4 +1,5 @@
 import { bulkUpdateEntries, cloneTimeline, readCatalogTags, updateCatalogTags } from '../client/domain/catalog.mjs';
+import { combinedLink, combineTimelines } from '../client/domain/combined-timelines.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { connect, createFilmClub, order, update } from './list-assistant.mjs';
@@ -9,6 +10,28 @@ function needsCover(row) {
 
 export async function execute(site, task) {
   switch (task.action) {
+    case 'combine': {
+      const mediaById = new Map();
+      const sources = [];
+      for (const url of [task.link, task.with]) {
+        const timeline = await site.lookup(url);
+        const entries = await site.entries(timeline.Id);
+        if (task.order === 'release') {
+          for (const { MediaItem: id } of entries) {
+            if (id && !mediaById.has(id)) mediaById.set(id, await site.read(id));
+          }
+        }
+        sources.push({ timeline, entries, mediaById });
+      }
+      const result = combineTimelines(sources, task);
+      return {
+        link: combinedLink(site.link(sources[0].timeline), sources[1].timeline.Name, task),
+        total: result.total, arcs: result.arcs,
+        items: result.items.map(({ source, entry, arc, optional }) => ({
+          source: site.link(source), id: entry.Id, title: entry.DisplayName, mediaId: entry.MediaItem, arc, optional,
+        })),
+      };
+    }
     case 'catalog': {
       const rows = await site.list('timelines');
       const available = new Set(rows.map(row => row.Id));
