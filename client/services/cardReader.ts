@@ -7,6 +7,7 @@ type Row = Record<string, unknown> & { Id: number; Name: string; Path: string; T
 type CardPage = {
   path: string; query: string; select: string[]; orderby: string[]; top: number;
   skip?: number; signal?: AbortSignal; kind: 'timeline' | 'media'; filtered?: boolean;
+  literalTitle?: string;
 };
 
 const imageFields = ['Id', 'Path', 'Name', 'Type', 'ParentId', 'Description', 'Binary'];
@@ -71,7 +72,9 @@ export async function readCardPage(options: CardPage): Promise<Record<string, un
   const requestInit = { signal };
   assertCurrent();
 
-  // Mixed rows and owner pages have different cardinalities. For a letter
+  const matchesTitle = (row: Row) => !options.literalTitle ||
+    String(row.DisplayName || row.Name).toLowerCase().includes(options.literalTitle);
+  // Mixed rows and owner pages have different cardinalities. For a narrow
   // filter, one bounded response usually contains the entire result.
   if (options.filtered && !skip) {
     const ids = '{{' + owners + '}}';
@@ -81,15 +84,41 @@ export async function readCardPage(options: CardPage): Promise<Record<string, un
     } });
     assertCurrent();
     if (Number(d.__count) === d.results.length || (d.__count == null && d.results.length < 100)) {
-      return d.results.filter(isOwner).slice(0, top).map(row => ({ ...row, image: presentation(row, d.results, kind) }));
+      return d.results.filter(row => isOwner(row) && matchesTitle(row)).slice(0, top)
+        .map(row => ({ ...row, image: presentation(row, d.results, kind) }));
     }
   }
 
+  // Apply literal phrase matching before paging results. Read only titles
+  // while scanning candidates, then load full cards for the requested page.
+  let pageQuery = owners;
+  if (options.literalTitle) {
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    let matched = 0;
+    while (ids.length < top) {
+      const { d } = await reader.loadCollection<Row>({ path, requestInit, oDataOptions: {
+        query: owners, metadata: 'no', orderby, select: ['Id', 'Name', 'Path', 'Type', 'DisplayName'],
+        top: 100, skip: seen.size,
+      } });
+      assertCurrent();
+      for (const row of d.results) {
+        if (!isOwner(row) || seen.has(row.Id)) throw new Error('Invalid title search page');
+        seen.add(row.Id);
+        if (matchesTitle(row) && matched++ >= skip) ids.push(row.Id);
+        if (ids.length === top) break;
+      }
+      if (d.__count == null ? d.results.length < 100 : seen.size >= Number(d.__count)) break;
+      if (!d.results.length) throw new Error('Incomplete title search page');
+    }
+    if (!ids.length) return [];
+    pageQuery += ' +Id:(' + ids.join(' ') + ')';
+  }
   const { d } = await reader.loadCollection<Row>({ path, requestInit, oDataOptions: {
-    query: owners, metadata: 'no', orderby, select, top, skip,
+    query: pageQuery, metadata: 'no', orderby, select, top, skip: options.literalTitle ? 0 : skip,
   } });
   assertCurrent();
-  if (!d.results.every(isOwner)) throw new Error('Unexpected card outside the requested collection');
+  if (!d.results.every(row => isOwner(row) && matchesTitle(row))) throw new Error('Unexpected card outside the requested collection');
   const images = await readPresentations(d.results, kind, signal);
   assertCurrent();
   return d.results.map(row => ({ ...row, image: images.get(row.Id) }));

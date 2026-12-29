@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { PageHeader } from '../components/PageHeader';
 import { siteConfig } from '../configuration';
 import { useEditorMode } from '../context/EditorMode';
@@ -10,6 +10,8 @@ import type { TimelineEntry } from '../services/timelineEntryService';
 import type { Timeline } from '../services/timelineService';
 import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata } from './TimelineDetail';
 import { useTimelineBackground } from './timelineDetailDisplay';
+import { BackToTimelines, TimelineOrderControls } from './TimelineNavigation';
+import { resolveOrder, visibleEntries } from './timelineOrder';
 
 const TimelineEditorPage = lazy(() => import('./TimelineEditorPage'));
 
@@ -38,7 +40,7 @@ function TimelineUnavailable() {
   return (
     <div style={{ padding: 24, textAlign: 'center' }}>
       <p role="alert">This timeline is unavailable.</p>
-      <Link to="/timelines">← Back to Timelines</Link>
+      <BackToTimelines />
     </div>
   );
 }
@@ -48,6 +50,11 @@ function TimelineReader({ name }: { name: string }) {
   const [timeline, setTimeline] = useState<Timeline>();
   const [entries, setEntries] = useState<TimelineEntry[]>([]);
   const [status, setStatus] = useState<'loading' | 'done' | 'error'>('loading');
+  const [params] = useSearchParams();
+  const publisherSeries = timeline?.timelineType === 'publisher-series';
+  const order = resolveOrder(params.get('order'), publisherSeries);
+  const ordered = useMemo(() => visibleEntries(entries, order, publisherSeries, status === 'done'),
+    [entries, order, publisherSeries, status]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -73,13 +80,14 @@ function TimelineReader({ name }: { name: string }) {
     <>
       <PageHeader title={timeline.displayName} subtitle="Timeline Entries" backgroundImage={background}
         overlayOpacity={siteConfig.headerOverlayOpacity}>
-        <TimelineMetadata timeline={timeline} />
+        <TimelineMetadata timeline={timeline} order={order} />
       </PageHeader>
       <div className="main-content" style={{ maxWidth: 1200, margin: '0 auto', padding: '0 20px 24px' }}>
         <TimelineIntro description={timeline.description} />
-        {entries.length > 0 && (
+        <TimelineOrderControls order={order} publisherSeries={publisherSeries} />
+        {ordered.length > 0 && (
           <TimelineEntryGrid>
-            {entries.map(entry => <TimelineEntryCard key={entry.id} entry={entry} />)}
+            {ordered.map((entry, index) => <TimelineEntryCard key={entry.id} entry={entry} rank={index + 1} />)}
           </TimelineEntryGrid>
         )}
         {status === 'loading' && <p role="status">Loading timeline entries…</p>}

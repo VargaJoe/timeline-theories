@@ -6,12 +6,14 @@ import { routeSegment } from '../routeSegment.mjs';
 import type { Timeline } from '../services/timelineService';
 import type { TimelineEntry } from '../services/timelineEntryService';
 import { getCoverImageUrl } from './timelineDetailDisplay';
+import { BackToTimelines } from './TimelineNavigation';
+import { orderLabels, type TimelineOrder } from './timelineOrder';
 
-export function TimelineMetadata({ timeline }: { timeline: Timeline }) {
+export function TimelineMetadata({ timeline, order }: { timeline: Timeline; order?: TimelineOrder }) {
   return (
-    <div style={{ marginTop: 24, display: 'flex', gap: 24, fontSize: 14, color: 'rgba(255,255,255,0.9)' }}>
+    <div style={{ marginTop: 24, display: 'flex', flexWrap: 'wrap', gap: '8px 24px', fontSize: 14, color: 'rgba(255,255,255,0.9)' }}>
       <div>
-        <strong>Sort Order:</strong> {timeline.sort_order === 'chronological' ? 'Chronological' : 'Release Order'}
+        <strong>Sort Order:</strong> {order ? orderLabels[order] : timeline.sort_order === 'chronological' ? 'Chronological' : 'Release Order'}
       </div>
       {timeline.created_at && (
         <div>
@@ -25,24 +27,7 @@ export function TimelineMetadata({ timeline }: { timeline: Timeline }) {
 export function TimelineIntro({ description }: { description?: string }) {
   return (
     <>
-      <div>
-        <Link
-          to="/timelines"
-          style={{
-            color: '#007bff',
-            textDecoration: 'none',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 8,
-            fontSize: 14
-          }}
-        >
-          <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
-          </svg>
-          Back to Timelines
-        </Link>
-      </div>
+      <BackToTimelines />
       {description && <Description text={description} />}
     </>
   );
@@ -143,7 +128,9 @@ export function TimelineEntryGrid({ children }: { children: ReactNode }) {
   );
 }
 
-export const TimelineEntryCard = memo(function TimelineEntryCard({ entry, children }: { entry: TimelineEntry; children?: ReactNode }) {
+export const TimelineEntryCard = memo(function TimelineEntryCard({ entry, rank, children }: {
+  entry: TimelineEntry; rank?: number; children?: ReactNode;
+}) {
   const cover = entry.mediaItem && getCoverImageUrl(entry.mediaItem);
   return (
     <div className="entry-card" style={{ position: 'relative', background: 'transparent', border: 'none', boxShadow: 'none', padding: 0, borderRadius: 16, overflow: 'visible', cursor: 'pointer' }}>
@@ -165,7 +152,7 @@ export const TimelineEntryCard = memo(function TimelineEntryCard({ entry, childr
           zIndex: 1,
           boxShadow: '0 2px 4px rgba(59, 130, 246, 0.3)'
         }}>
-          {entry.position}
+          {rank ?? entry.position}
         </div>
         {/* Cover image top, portrait aspect ratio */}
         <div className="entry-card-image" style={{ width: 120, height: 180, position: 'relative', overflow: 'hidden', margin: '24px auto 0 auto', borderRadius: 12, boxShadow: '0 2px 8px rgba(42,77,143,0.10)', background: '#f8f9fa' }}>
@@ -212,7 +199,7 @@ export const TimelineEntryCard = memo(function TimelineEntryCard({ entry, childr
           )}
         </div>
         {/* Content below image */}
-        <div className="entry-card-info" style={{ padding: '16px 12px 12px 12px', width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1 }}>
+        <div className="entry-card-info" style={{ padding: '16px 12px 12px 12px', width: '100%', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1 }}>
           <h3 style={{
             marginBottom: 6,
             color: '#2a4d8f',
@@ -234,7 +221,7 @@ export const TimelineEntryCard = memo(function TimelineEntryCard({ entry, childr
             ) : entry.displayName || 'Unknown Media'}
           </h3>
           {entry.notes && (
-            <div style={{ fontSize: 13, color: '#444', marginBottom: 8, textAlign: 'center', maxHeight: 48, overflow: 'hidden', textOverflow: 'ellipsis', lineHeight: 1.3 }}>
+            <div style={{ fontSize: 14, color: '#444', marginBottom: 8, textAlign: 'center', maxWidth: '100%', overflowWrap: 'anywhere', whiteSpace: 'pre-wrap', lineHeight: 1.45 }}>
               {entry.notes}
             </div>
           )}

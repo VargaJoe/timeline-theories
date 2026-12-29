@@ -6,13 +6,20 @@ import { TIMELINE_CONTENT_TYPE } from '../contentTypes';
 import type { Timeline } from './timelineService';
 
 export async function getTimelines(includePrivate: boolean, filter: string, skip: number, top: number,
-  sort: 'alphabetical' | 'created_desc', signal: AbortSignal): Promise<Timeline[]> {
+  sort: 'alphabetical' | 'created_desc', signal: AbortSignal, search = ''): Promise<Timeline[]> {
   let query = '+TypeIs:' + TIMELINE_CONTENT_TYPE + ' +Hidden:0';
   if (!includePrivate) query += ' +IsVisible:true';
-  if (filter === '#') query += " +DisplayName:<'a'";
+  const title = search.trim().toLowerCase();
+  // Only literal words enter CQL. For titles containing punctuation or query
+  // operators, narrow candidates with the longest word and match the rest literally.
+  const word = title.match(/[\p{L}\p{M}\p{N}]+/gu)?.reduce((a, b) => a.length >= b.length ? a : b);
+  if (title) {
+    if (word) query += ' +DisplayName:' + JSON.stringify('*' + word.slice(0, 200) + '*');
+  } else if (filter === '#') query += " +DisplayName:<'a'";
   else if (filter) query += ' +DisplayName:' + JSON.stringify(filter.toLowerCase() + '*');
   const rows = await readCardPage({
-    kind: 'timeline', path: timelinesPath, query, skip, top, signal, filtered: !!filter,
+    kind: 'timeline', path: timelinesPath, query, skip, top, signal, filtered: !!filter || !!word,
+    literalTitle: word === title && title.length <= 200 ? undefined : title,
     select: ['Id', 'Name', 'Path', 'Type', 'DisplayName', 'Description', 'SortOrder',
       'CreationDate', 'CoverImageUrl', 'IsVisible', 'TimelineType'],
     orderby: [sort === 'created_desc' ? 'CreationDate desc' : 'DisplayName', 'Id'],

@@ -84,7 +84,42 @@ async function verifyBrowser(url, title, rows) {
     index = next;
   }
   log('SNAuth mobile editor verified');
+  await page.getByTitle('Edit Timeline', { exact: true }).click();
+  await page.locator('input[type="text"]').first().fill(title + ' edited');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByTitle('Edit Timeline', { exact: true }).waitFor();
+  await page.getByText(title + ' edited', { exact: true }).first().waitFor();
   await context.close();
+}
+async function verifyPublication(site, club) {
+  const { permissions, READ_PERMISSIONS } = require('./m0-acl.cjs');
+  const id = club.timeline.Id;
+  const edited = await site.lookup(club.link);
+  assert.equal(edited.DisplayName, club.timeline.DisplayName + ' edited');
+  assert.equal(owned.get(id).name, edited.Name);
+  const task = { action: 'publish', link: club.link };
+  await assert.rejects(execute(site, task), /visitor access/);
+  assert.equal((await site.read(id)).IsVisible, false);
+  // Only test setup can grant Visitor access on this newly created fixture.
+  await permissions(id, [{ identity: '/Root/IMS/BuiltIn/Portal/Visitor', ...READ_PERMISSIONS }]);
+  const published = await execute(site, task);
+  assert.equal(published.entries, 6);
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.route('**/*', route => [origin, config.repository, config.authority].includes(new URL(route.request().url()).origin)
+    ? route.continue() : route.abort());
+  await page.goto(origin + '/timelines?q=' + encodeURIComponent(edited.DisplayName));
+  const card = page.getByText(edited.DisplayName, { exact: true });
+  await card.first().waitFor();
+  await card.first().click();
+  await page.getByLabel('View by').selectOption('release');
+  await page.getByText('Discussion topic 5', { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('order'), 'release');
+  await page.reload();
+  await page.getByText('Discussion topic 1', { exact: true }).waitFor();
+  const body = await page.locator('body').innerText();
+  assert.ok(body.indexOf('Discussion topic 5') >= 0 && body.indexOf('Discussion topic 5') < body.indexOf('Discussion topic 1'));
+  await page.close();
+  log('public mobile search, direct link and release order');
 }
 async function main() {
   fs.mkdirSync(dir);
@@ -146,6 +181,7 @@ async function main() {
   assert.equal((await site.read(current.Id)).revision, current.revision);
   log('catalog audit', { inspected: report.inspected });
   await verifyBrowser(origin + new URL(club.link).pathname, title, after);
+  await verifyPublication(site, club);
 }
 
 async function cleanup() {

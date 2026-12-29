@@ -22,7 +22,7 @@ export class UnconfirmedWrite extends Error {
 }
 
 type Row = { Id: number; Name: string; Path: string; Type: string; DisplayName: string };
-type TimelineRow = Row & { Description?: string; SortOrder?: string | string[] };
+type TimelineRow = Row & { IsVisible?: boolean; Description?: string; SortOrder?: string | string[] };
 type EntryRow = Row & {
   Position: number; ChronologicalDate?: string | null; ChronologicalDescription?: string;
   Notes?: string; EntryLabel?: string | string[]; Importance?: string | string[];
@@ -77,7 +77,7 @@ export function verifyChanges(row: Row, content: Record<string, unknown>) {
   }
 }
 
-export async function saveTimeline(timeline: Timeline, title: string, description: string, sort: string): Promise<Timeline> {
+export async function saveTimeline(timeline: Timeline, title: string, description: string, sort: string, visible = timeline.isVisible): Promise<Timeline> {
   const id = assertId(Number(timeline.id));
   const name = safeName(timeline.name);
   if (!title.trim()) throw new Error('A title is required.');
@@ -85,16 +85,17 @@ export async function saveTimeline(timeline: Timeline, title: string, descriptio
     DisplayName: title !== timeline.displayName ? title : undefined,
     Description: description !== (timeline.description || '') ? description : undefined,
     SortOrder: sort !== timeline.sort_order ? sort : undefined,
+    IsVisible: visible !== timeline.isVisible ? visible : undefined,
   };
   if (Object.values(changes).every(value => value === undefined)) return timeline;
   const content = validateFields('Timeline', changes);
   return withEditorClient(async client => {
     const { d } = await client.patch<TimelineRow>({ idOrPath: id, content, requestInit,
-      oDataOptions: { metadata: 'no', select: [...identity, 'Description', 'SortOrder'] } });
+      oDataOptions: { metadata: 'no', select: [...identity, 'Description', 'SortOrder', 'IsVisible'] } });
     verify(d, 'Timeline', timelinesPath, name, id);
     verifyChanges(d, content);
     return { ...timeline, revision: undefined, displayName: d.DisplayName, description: d.Description || '',
-      sort_order: singleChoice(d.SortOrder) || 'chronological' };
+      sort_order: singleChoice(d.SortOrder) || 'chronological', isVisible: d.IsVisible ?? visible };
   }, id);
 }
 
