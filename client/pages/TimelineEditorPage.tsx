@@ -20,6 +20,7 @@ import { TimelineEntryService } from '../services/timelineEntryService';
 import { deleteEditorContent, saveEditorOrder, directEditor, saveTimeline, UnconfirmedWrite } from '../services/snEditor';
 import { singleChoice } from '../services/contentValues';
 import { siteConfig } from '../configuration';
+import { PortableTools } from '../components/PortableTools';
 import { CatalogTools } from '../components/CatalogTools';
 import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata } from './TimelineDetail';
 import { getCoverImageUrl, useTimelineBackground } from './timelineDetailDisplay';
@@ -808,6 +809,7 @@ export default function TimelineEditorPage() {
         padding: '0 20px 24px 20px'
       }}>
         <TimelineIntro description={editMode ? undefined : timeline.description} />
+        {!editMode && !reorderMode && <PortableTools timelineId={Number(timeline.id)} />}
         {!editMode && !reorderMode && !entriesLoading && (
           <CatalogTools timelineId={Number(timeline.id)} title={timeline.displayName} entries={entries}
             refresh={() => refreshCatalog(previous => previous + 1)} />

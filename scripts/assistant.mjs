@@ -1,15 +1,24 @@
 import { bulkUpdateEntries, cloneTimeline, readCatalogTags, updateCatalogTags } from '../client/domain/catalog.mjs';
 import { combinedLink, combineTimelines } from '../client/domain/combined-timelines.mjs';
+import { exportPortable, importPortable, scanPortableQuality } from '../client/domain/portable.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { connect, createFilmClub, order, update } from './list-assistant.mjs';
 
 function needsCover(row) {
-  return row.image?.state === 'legacy' && !row.CoverImageUrl && !(row.CoverImageBin?.Size > 0);
+  return row.image?.state === 'legacy' && !row.CoverImageUrl && (row.CoverImageBin === null || row.CoverImageBin?.Size === 0);
 }
 
 export async function execute(site, task) {
   switch (task.action) {
+    case 'quality':
+      return scanPortableQuality(site, (await site.lookup(task.link)).Id);
+    case 'export':
+      return exportPortable(site, (await site.lookup(task.link)).Id);
+    case 'restore': {
+      const result = await importPortable(site, task.archive);
+      return { ...result, link: site.link(await site.read(result.timelineId)) };
+    }
     case 'combine': {
       const mediaById = new Map();
       const sources = [];

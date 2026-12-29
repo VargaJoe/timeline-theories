@@ -37,3 +37,13 @@ test('a reorder targets distinct occurrences of one film', () => {
   const rows = [6, 5].map(Id => ({ Id, MediaItem: 4, revision: 'v' + Id }));
   assert.deepEqual(order(3, rows).entries, [{ id: 6, revision: 'v6' }, { id: 5, revision: 'v5' }]);
 });
+
+test('catalog maintenance leaves unknown binary lengths untouched', async () => {
+  const commands = [];
+  const site = {
+    lookup: async () => ({ Id: 2, CoverImageBin: { Size: null }, image: { state: 'legacy' } }),
+    commit: async batch => commands.push(...batch),
+  };
+  await execute(site, { action: 'fill-covers', lists: [{ link: 'existing' }] });
+  assert.equal(commands.length, 0);
+});

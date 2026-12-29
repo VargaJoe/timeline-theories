@@ -1,5 +1,5 @@
 import { captureOperationContext } from './displayRepository';
-import { applyNativeCommands, nativeResponse, nativeCoverPayload, nativeRequest, nativeSnapshot, type NativeSnapshot, type NativeCommand } from './nativeApi';
+import { acknowledgeNativeCommands, applyNativeCommands, nativeResponse, nativeCoverPayload, nativeRequest, nativeSnapshot, type NativeSnapshot, type NativeCommand } from './nativeApi';
 
 type Page = { items: NativeSnapshot[]; page: { nextSkip: number | null } };
 export function listAdapter() {
@@ -29,11 +29,13 @@ export function listAdapter() {
     const result = await applyNativeCommands(commands, check);
     check();
     if (!result.ok || result.completed.length !== commands.length) throw new Error('Incomplete change. Check saved items before retrying.');
-    return result.completed.map(item => {
+    const ids = result.completed.map(item => {
       const id = item.result.id;
       if (!id || !Number.isSafeInteger(id)) throw new Error('Missing receipt. Check saved items before retrying.');
       return id;
     });
+    acknowledgeNativeCommands(commands);
+    return ids;
   }
   async function schema(type: string) {
     check();
