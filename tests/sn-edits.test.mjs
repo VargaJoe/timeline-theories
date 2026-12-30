@@ -37,8 +37,17 @@ function fixture() {
     const fields = body && JSON.parse(body);
     requests.push({ method, pathname, searchParams, fields });
     let d = [timeline, ...rows].find(row => pathname.endsWith('(' + row.Id + ')'));
+    if (method === 'PATCH') d = { ...d, ...fields };
     if (method === 'POST') d = { ...timeline, Id: 100 + requests.length };
-    if (searchParams.has('query')) d = { results: pathname.endsWith('/MediaLibrary') ? [] : rows, __count: rows.length };
+    if (pathname.endsWith('/DeleteBatch')) d = { __count: fields.paths.length, results: fields.paths.map(Id => ({ Id })), errors: [] };
+    const query = searchParams.get('query');
+    if (query) {
+      let results = rows;
+      if (pathname.endsWith('/MediaLibrary') || query.includes('ParentId:')) results = [];
+      else if (query.startsWith('+(Id:')) results = [timeline, ...rows].filter(row => query.includes('Id:' + row.Id));
+      else if (query.includes('TypeIs:GenericContent')) results = [timeline, ...rows];
+      d = { results, __count: results.length };
+    }
     return { status: 200, bytes: Buffer.from(JSON.stringify({ d })) };
   };
   const run = (commands, key = randomUUID()) => edit(context, store, { commands }, key);
@@ -117,6 +126,94 @@ test('read-only, missing grant, missing scope and revoked grants cannot write', 
   context.grant = null;
   await assert.rejects(run([create]), { code: 'scoped_credential_required' });
   assert.equal(requests.length, 0);
+});
+
+test('a long order sends only changed positions and checkpoints a full reversal', async () => {
+  const { rows, run, requests } = fixture();
+  for (let i = 7; i <= 52; i++) rows.push({ ...rows[0], Id: 10 + i, Position: i });
+  const ids = rows.map(row => row.Id);
+  [ids[0], ids[51]] = [ids[51], ids[0]];
+  assert.equal((await run([{ ...order, ids }])).ok, true);
+  assert.equal(requests.filter(r => r.method === 'PATCH').length, 2);
+  const reverse = { ...order, ids: rows.map(row => row.Id).reverse() };
+  const key = randomUUID(), checkpoint = await run([reverse], key);
+  assert.equal(checkpoint.remaining, 2);
+  assert.deepEqual(checkpoint.completed, []);
+  assert.deepEqual(await run(undefined, key), checkpoint);
+  const changes = requests.filter(r => r.method === 'PATCH').slice(2);
+  assert.equal(changes.length, 50);
+  for (const { pathname, fields } of changes) rows.find(row => pathname.endsWith('(' + row.Id + ')')).Position = fields.Position;
+  const final = await run([reverse]);
+  assert.equal(final.remaining, undefined);
+  assert.deepEqual(final.completed, [{ index: 0, result: { id: 10 } }]);
+  assert.equal(requests.filter(r => r.method === 'PATCH').length, 54);
+});
+
+test('description and cover fills check current fields, stored selection and scopes', async () => {
+  const { run, context, timeline, requests } = fixture();
+  const description = { action: 'fill-description', targetId: 10, description: 'First' };
+  const cover = { action: 'fill-cover', targetId: 10, mimeType: 'image/png', bytesBase64: 'iVBORw0KGgo=' };
+  timeline.Description = 'Existing';
+  assert.equal((await run([description])).error.code, 'already_filled');
+  assert.equal((await run([cover])).error.code, 'scope_denied');
+  context.scopes.push('covers:write');
+  timeline.CoverImageUrl = '';
+  for (const binary of [undefined, {}, { __mediaresource: {} }, { __mediaresource: { content_type: 'image/png' } }]) {
+    timeline.CoverImageBin = binary;
+    assert.equal((await run([cover])).error.code, 'already_filled');
+  }
+  timeline.CoverImageBin = null;
+  timeline.CoverImageUrl = 'https://example.test/cover.png';
+  assert.equal((await run([cover])).error.code, 'already_filled');
+  timeline.CoverImageUrl = null;
+  for (const selection of [{ blocked: true }, { root: { value: { activeSetId: 27 } } }]) {
+    context.repo.images.selection = async () => selection;
+    assert.equal((await run([cover])).error.code, 'already_filled');
+  }
+  assert.ok(requests.every(r => r.method === 'GET'));
+  timeline.Description = ' ';
+  assert.equal((await run([description])).ok, true);
+  assert.deepEqual(requests.at(-1).fields, { Description: 'First' });
+});
+
+const remove = row => ({ action: 'delete', targetId: row.Id, path: row.Path, type: row.Type });
+
+test('recycle validates paths, scope, overlapping targets and grouped IDs before DeleteBatch', async () => {
+  const { context, run, timeline, rows, requests } = fixture();
+  const command = remove(timeline);
+  assert.equal((await run([{ ...command, path: command.path + '-other' }])).error.code, 'invalid_target');
+  assert.equal((await run([command, remove(rows[0])])).error.code, 'invalid_target');
+  assert.equal((await run([command, command])).error.code, 'duplicate_edit');
+  context.scopes = ['content:read', 'timelines:write'];
+  assert.equal((await run([command])).error.code, 'scope_denied');
+  assert.ok(requests.every(r => r.method === 'GET'));
+  context.scopes.push('entries:write');
+  const batch = rows.map(remove), key = randomUUID();
+  const receipt = await run(batch, key);
+  assert.deepEqual(receipt.completed.map(item => item.result.id), rows.map(row => row.Id));
+  assert.deepEqual(await run(batch, key), receipt);
+  assert.equal(requests.filter(r => r.method === 'POST').length, 1);
+  assert.match(requests.at(-1).pathname, /DeleteBatch$/);
+  assert.deepEqual(requests.at(-1).fields, { paths: rows.map(row => row.Id), permanent: false });
+});
+
+test('incomplete child counts and conflicting delete receipts fail closed', async () => {
+  const { context, rows, requests, run } = fixture();
+  const request = context.repo.request;
+  let incomplete = true;
+  context.repo.request = async (...args) => {
+    const response = await request(...args);
+    const { d } = JSON.parse(response.bytes);
+    if (incomplete && requests.at(-1).searchParams.get('query')?.includes('ParentId:')) d.__count = 1;
+    if (requests.at(-1).pathname.endsWith('/DeleteBatch')) d.errors.push({ content: d.results[0] });
+    return { ...response, bytes: Buffer.from(JSON.stringify({ d })) };
+  };
+  assert.equal((await run([remove(rows[0])])).error.code, 'incomplete_inventory');
+  assert.ok(requests.every(r => r.method === 'GET'));
+  incomplete = false;
+  const result = await run([remove(rows[0])]);
+  assert.equal(result.status, 207);
+  assert.deepEqual(result.completed, []);
 });
 
 test('interrupted batches preserve completed IDs and never repeat uncertain writes', async () => {

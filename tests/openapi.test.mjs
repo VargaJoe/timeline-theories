@@ -21,6 +21,9 @@ test('direct edits use plain IDs and restrict operations to direct writes', () =
   assert.equal(valid({ action: 'order', timelineId: 10, ids: [11, 12] }), true);
   assert.equal(valid({ action: 'order', timelineId: 10, ids: [11, 11] }), false);
   assert.equal(valid({ action: 'delete', targetId: 10 }), false);
+  assert.equal(valid({ action: 'delete', targetId: 10, type: 'Timeline', path: '/Root/Content/lists/Timelines/test' }), true);
+  assert.equal(valid({ action: 'fill-description', targetId: 10, description: 'First' }), true);
+  assert.equal(valid({ action: 'fill-cover', targetId: 10, mimeType: 'image/png', bytesBase64: 'aGVsbG8=' }), true);
   assert.equal(valid({ action: 'update', targetId: 10, fields: { DisplayName: 'Test' }, expectedRevision: revision }), false);
 });
 

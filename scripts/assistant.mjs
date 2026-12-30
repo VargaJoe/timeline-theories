@@ -58,7 +58,7 @@ export async function execute(site, task) {
         if (!needsCover(row)) continue;
         commands.push({ action: 'cover', targetId: row.Id, expectedRevision: row.revision, bytesBase64, mimeType, fileName: 'timeline-cover' });
       }
-      return { updated: await site.commit(commands, { preview: true }) };
+      return { updated: await site.commit(commands, { fillMissing: true }) };
     }
     case 'clone': {
       const row = await site.lookup(task.link);
@@ -100,7 +100,8 @@ export async function execute(site, task) {
       if (ids.some((id, i) => rows[i].Id !== id)) {
         const commands = [order(timeline.Id, ids.map(id => byId.get(id)))];
         await site.commit(commands);
-        if (!site.direct?.(commands)) {
+        // A long reorder can span several independent requests before a note edit.
+        if ((notes.length && ids.length > 50) || !site.direct?.(commands)) {
           rows = await site.entries(timeline.Id);
           if (rows.length !== ids.length || rows.some((row, i) => row.Id !== ids[i])) throw new Error('Unexpected order.');
         }
@@ -118,6 +119,12 @@ export async function execute(site, task) {
           (Object.hasOwn(task.notes ?? {}, row.Id) && row.Notes !== task.notes[row.Id]))) throw new Error('Unexpected readback.');
       return { link: site.link(timeline), entries: result };
     }
+    case 'delete': {
+      const { targetId, type, path } = task;
+      if (!Number.isSafeInteger(targetId) || targetId < 1 || typeof type !== 'string' || !type ||
+          typeof path !== 'string' || !path) throw new Error('Supply the selected ID, type and path.');
+      return { deleted: await site.commit([{ action: 'delete', targetId, type, path }]) };
+    }
     case 'describe': {
       const rows = await Promise.all(task.lists.map(item => site.lookup(item.link)));
       const commands = rows.map((row, i) => {
@@ -125,7 +132,7 @@ export async function execute(site, task) {
         if (row.Description?.trim() || typeof text !== 'string' || !text.trim()) throw new Error('Only missing descriptions can be filled.');
         return update(row, { Description: text });
       });
-      await site.commit(commands, { preview: true });
+      await site.commit(commands, { fillMissing: true });
       return Promise.all(rows.map(async (row, i) => {
         const saved = await site.read(row.Id);
         if (saved.Description !== task.lists[i].description) throw new Error('Unexpected description.');
