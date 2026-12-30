@@ -65,7 +65,7 @@ export function openApi(capabilities) {
     '/images/drafts/{setId}/delete':{post:post('Delete an inactive draft or sealed generation after owner Save and stock generation/child Delete checks. Clear the active presentation in a separate reviewed plan first. Originals are preserved.',{type:'object',additionalProperties:false,required:['ownerId'],properties:{ownerId:{type:'integer',minimum:1}}})},
     '/images/{ownerId}/{generationId}/{name}':{get:{...get('Read exactly one current active variant with the original caller. Current owner/file access is checked; app validates the selected file hash and rechecks the pointer. Published copies follow owner ACL independently of later source changes. No admin credential or image transfer storage.'),responses:{...responses,200:{description:'Bounded image bytes; no-store.',content:{'image/png':{schema:{type:'string',format:'binary'}},'image/jpeg':{schema:{type:'string',format:'binary'}},'image/webp':{schema:{type:'string',format:'binary'}}}}}}},
     '/edits':{post:{
-      ...post('Scoped grant only. Direct last-write-wins edits, up to 50 writes. Send an order alone with all IDs. Send {} with the same key to read the receipt without dispatching writes.',
+      ...post('Scoped grant only. Direct edits, up to 50 writes per call. Send an order alone with all IDs. If remaining is positive, send the same order with a new UUID after the confirmed response. Group deletes separately. Send {} with the original key to read its receipt without dispatching writes.',
         {type:'object',additionalProperties:false,properties:{commands:{type:'array',minItems:1,maxItems:50,items:{$ref:'#/components/schemas/Edit'}}}}),
       parameters:[...binding,{name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',format:'uuid'}}],
       responses:{...responses,207:{description:'Partial or uncertain write. Inspect completed commands and reload before continuing.'}},
@@ -164,6 +164,9 @@ export function openApi(capabilities) {
   TransferDescriptor:{type:'object',additionalProperties:false,required:transferRequired,properties:{...transferProperties,complete:{const:true}}},
   DownloadManifest:{type:'object',additionalProperties:false,required:['download'],properties:{download:{type:'object',additionalProperties:false,required:[...transferRequired,'contentType','status','headers'],properties:{...transferProperties,contentType:{type:'string',minLength:1},status:{type:'integer',minimum:200,maximum:599},headers:{type:'object',additionalProperties:{type:'string'}}}}}},
   Edit:{oneOf:[
+    variant('delete',{targetId:target.targetId,type:{enum:Object.keys(FIELDS)},path:{type:'string',minLength:1}},['targetId','type','path']),
+    variant('fill-description',{targetId:target.targetId,description:{type:'string',minLength:1,maxLength:100000}},['targetId','description']),
+    variant('fill-cover',{targetId:target.targetId,bytesBase64:coverProperties.bytesBase64,mimeType:coverProperties.mimeType,fileName:coverProperties.fileName},['targetId','mimeType','bytesBase64']),
     variant('create',{type:{enum:['Timeline','MediaItem','BookMediaItem']},fields:fieldChoice},['type','fields']),
     variant('create',{type:{const:'TimelineEntry'},parentId:target.targetId,fields:fieldChoice},['type','parentId','fields']),
     variant('update',{targetId:target.targetId,fields:fieldChoice},['targetId','fields']),

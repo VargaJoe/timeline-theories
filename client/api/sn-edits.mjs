@@ -1,4 +1,5 @@
 import { snClient, sdkPath, target, projection, filters } from './sn-client.mjs';
+import { recycle } from './sn-delete.mjs';
 import { randomUUID } from 'node:crypto';
 import { DomainError, TYPES, assertId, assertObject, validateFields } from '../domain/content.mjs';
 import { decodeCover, requireScope, scopes } from './plans.mjs';
@@ -27,7 +28,7 @@ function checkKeys(object, allowed) {
   if (Object.keys(object).some(key => !allowed.includes(key))) throw new DomainError('invalid_input', 'Unexpected edit property.');
 }
 
-async function prepare(context, commands) {
+async function prepare(context, commands, result) {
   const { repo } = context, client = snClient(repo);
   const timelines = new Map(), references = new Set(), writes = [];
   const destinations = new Set();
@@ -40,8 +41,9 @@ async function prepare(context, commands) {
     return timelines.get(id);
   }
   const patch = async (id, fields) => {
-    const { d } = await client.patch({ idOrPath: id, content: fields, oDataOptions: projection });
-    if (d?.Id !== id) throw new DomainError('unconfirmed_edit', 'Check the saved content.', 409);
+    const options = fields.Position === undefined ? projection : { ...projection, select: [...projection.select, 'Position'] };
+    const { d } = await client.patch({ idOrPath: id, content: fields, oDataOptions: options });
+    if (d?.Id !== id || (fields.Position !== undefined && d.Position !== fields.Position)) throw new DomainError('unconfirmed_edit', 'Check the saved content.', 409);
     return id;
   };
   for (const command of commands) {
@@ -61,9 +63,16 @@ async function prepare(context, commands) {
           d.results.some(row => row.ParentId !== owner.Id || row.Type !== 'TimelineEntry') || ids.some(id => !positions.has(id)))
         throw new DomainError('invalid_order', 'Reload the list and supply every occurrence exactly once.', 409);
       const changes = ids.map((id, i) => ({ id, Position: i + 1 })).filter(row => positions.get(row.id) !== row.Position);
-      if (changes.length > 50) throw new DomainError('edit_limit', 'Use a saved plan for more than 50 writes.');
       writes.push(async () => {
-        for (const { id, Position } of changes) await patch(id, { Position });
+        // Keep each invocation bounded. A fresh request rechecks the full order
+        // before continuing, so a sparse swap always takes one batch.
+        const batch = changes.slice(0, 50);
+        for (let i = 0; i < batch.length; i += 4) {
+          const group = await Promise.allSettled(batch.slice(i, i + 4).map(({ id, Position }) => patch(id, { Position })));
+          const failure = group.find(item => item.status === 'rejected');
+          if (failure) throw failure.reason;
+        }
+        if (changes.length > batch.length) result.remaining = changes.length - batch.length;
         return owner.Id;
       });
     } else if (command.action === 'create') {
@@ -85,6 +94,36 @@ async function prepare(context, commands) {
           throw new DomainError('unconfirmed_edit', 'Check the created content.', 409);
         return assertId(d.Id);
       });
+    } else if (command.action === 'fill-description' || command.action === 'fill-cover') {
+      reserve(assertId(command.targetId));
+      requireScope(context, 'timelines:write');
+      if (command.action === 'fill-description') {
+        checkKeys(command, ['action', 'targetId', 'description']);
+        const fields = validateFields('Timeline', { Description: command.description });
+        if (!fields.Description?.trim()) throw new DomainError('invalid_field', 'Supply a nonempty description.');
+        writes.push(async () => {
+          const owner = await target(client, repo, command.targetId, 'Timeline', ['Description']);
+          if (!Object.hasOwn(owner, 'Description') || owner.Description?.trim())
+            throw new DomainError('already_filled', 'Only missing descriptions can be filled.', 409);
+          return patch(owner.Id, fields);
+        });
+      } else {
+        requireScope(context, 'covers:write');
+        checkKeys(command, ['action', 'targetId', 'mimeType', 'bytesBase64', 'fileName']);
+        const bytes = decodeCover(command);
+        writes.push(async () => {
+          const owner = await target(client, repo, command.targetId, 'Timeline', ['CoverImageUrl', 'CoverImageBin']);
+          const binary = owner.CoverImageBin, resource = binary?.__mediaresource;
+          // Stock encodes an empty binary with an empty MIME type and no ETag.
+          const empty = binary === null || (resource?.content_type === '' && resource.media_etag === null);
+          if (!Object.hasOwn(owner, 'CoverImageUrl') || owner.CoverImageUrl || !empty)
+            throw new DomainError('already_filled', 'Cover is present or unavailable.', 409);
+          const selection = await repo.images.selection(owner);
+          if (selection.blocked || (selection.root && selection.root.value?.activeSetId !== null))
+            throw new DomainError('already_filled', 'Cover selection is active or unavailable.', 409);
+          return cover(repo, owner, command, bytes);
+        });
+      }
     } else if (command.action === 'cover' || command.action === 'update') {
       reserve(assertId(command.targetId));
       const owner = await target(client, repo, command.targetId);
@@ -134,8 +173,14 @@ export async function edit(context, store, input, key) {
       };
       const result = { ok: true, planId: key, completed: [] };
       try {
-        const writes = await prepare(context, commands);
-        for (const [index, run] of writes.entries()) result.completed.push({ index, result: { id: await run() } });
+        if (commands.some(command => command?.action === 'delete')) await recycle(context, commands, result);
+        else {
+          const writes = await prepare(context, commands, result);
+          for (const [index, run] of writes.entries()) {
+            const id = await run();
+            if (!result.remaining) result.completed.push({ index, result: { id } });
+          }
+        }
       } catch (error) {
         result.ok = false;
         result.error = { code: error instanceof DomainError ? error.code : 'edit_failed', message: 'Inspect the list before continuing.' };

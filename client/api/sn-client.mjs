@@ -17,8 +17,8 @@ export function snClient(repo) {
   });
 }
 
-export async function target(client, repo, id, expectedType) {
-  const { d } = await client.load({ idOrPath: assertId(id), oDataOptions: projection });
+export async function target(client, repo, id, expectedType, extra = []) {
+  const { d } = await client.load({ idOrPath: assertId(id), oDataOptions: { ...projection, select: [...projection.select, ...extra] } });
   if (d?.Id !== id) throw new DomainError('invalid_target', 'Target unavailable.', 403);
   return repo.scope(d, { expectedType });
 }

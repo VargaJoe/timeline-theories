@@ -1,7 +1,78 @@
 import { execute } from '../scripts/assistant.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { matchFilm, timelineName, order } from '../scripts/list-assistant.mjs';
+import { EventEmitter } from 'node:events';
+import https from 'node:https';
+import { connect, matchFilm, timelineName, order } from '../scripts/list-assistant.mjs';
+
+async function assistant(t, edits, reply) {
+  const config = { baseUrl: 'https://app.test/api/v1', repository: 'https://cms.test', authority: 'https://auth.test', project: '/Root/Content/lists' };
+  const writes = [], receipts = [];
+  t.mock.method(https, 'request', (url, init, respond) => {
+    const req = new EventEmitter();
+    req.setTimeout = () => req;
+    req.end = body => {
+      const res = new EventEmitter();
+      res.statusCode = 200;
+      res.headers = { 'content-type': 'application/json' };
+      const key = init.headers['Idempotency-Key'];
+      const value = body ? reply(key, writes.push({ path: url.pathname, body: JSON.parse(body), key })) :
+        { ...config, authentication: { scopedCredentials: true }, operations: ['edits'], edits };
+      respond(res);
+      res.emit('data', Buffer.from(JSON.stringify(value)));
+      res.emit('end');
+      req.emit('close');
+    };
+    return req;
+  });
+  const site = await connect(config, 'tta_' + 'a'.repeat(43), receipt => receipts.push(receipt));
+  return { site, writes, receipts };
+}
+
+test('recycling never falls back to saved plan deletion on an older server', async t => {
+  const { site, writes, receipts } = await assistant(t, {}, () => ({}));
+  await assert.rejects(site.commit([{ action: 'delete', type: 'Timeline', targetId: 7, path: '/test' }]), /Recycling/);
+  assert.equal(writes.length, 0);
+  assert.equal(receipts.length, 0);
+});
+
+test('recycling requires explicit confirmation for every selected ID', async t => {
+  const { site, writes } = await assistant(t, { deleteBatch: true }, key => ({
+    ok: true, planId: key, completed: [{ index: 0, result: { id: 7 } }],
+  }));
+  await assert.rejects(site.commit([{ action: 'delete', type: 'Timeline', targetId: 7, path: '/test' }]), /saved receipt/);
+  assert.equal(writes.length, 1);
+});
+
+test('direct continuation needs a matching receipt, makes progress and saves distinct keys', async t => {
+  const { site, writes, receipts } = await assistant(t, { orderBatches: true }, (key, n) => {
+    if (n === 1) return { ok: true, planId: key, remaining: 2, completed: [] };
+    if (n === 2) return { ok: true, planId: key, completed: [{ index: 0, result: { id: 7 } }] };
+    return { ok: true, planId: n === 3 ? 'other' : key, remaining: n === 3 ? 2 : 51, completed: [] };
+  });
+  const commands = [order(7, Array.from({ length: 52 }, (_, i) => ({ Id: i + 10 })))];
+  assert.deepEqual(await site.commit(commands), [7]);
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[0].body, writes[1].body);
+  assert.notEqual(writes[0].key, writes[1].key);
+  await assert.rejects(site.commit(commands), /saved receipt/);
+  await assert.rejects(site.commit(commands), /saved order/);
+  assert.equal(writes.length, 4);
+  assert.ok(writes.every((request, i) => request.path === '/api/v1/edits' && request.key === receipts[i].key));
+});
+
+test('large conditional fills stay conditional across independently receipted batches', async t => {
+  const commands = Array.from({ length: 51 }, (_, i) => ({
+    action: 'update', targetId: i + 1, expectedRevision: 'unused', fields: { Description: 'Intro' },
+  }));
+  const { site, writes } = await assistant(t, { fillMissing: true }, (key, n) => ({
+    ok: true, planId: key, completed: commands.slice(n === 1 ? 0 : 26, n === 1 ? 26 : 51)
+      .map((command, index) => ({ index, result: { id: command.targetId } })),
+  }));
+  assert.deepEqual(await site.commit(commands, { fillMissing: true }), commands.map(c => c.targetId));
+  assert.equal(writes.length, 2);
+  assert.ok(writes.every(row => row.body.commands.every(c => c.action === 'fill-description' && c.description === 'Intro')));
+});
 
 test('a continuation link stays on the configured timeline route', () => {
   const base = 'https://example.test/api/v1';
@@ -33,6 +104,30 @@ test('stale notes after reorder require a fresh read before another edit', async
   await assert.rejects(execute(site, { action: 'edit', order: [3,2], notes: { 2: 'Afterword' } }), /changed note/);
   assert.deepEqual(calls.map(item => item.action), ['order']);
 });
+test('a long direct reorder checks the current note before writing another change', async () => {
+  const calls = [];
+  const rows = Array.from({ length: 52 }, (_, i) => ({ Id: i + 2, Notes: 'Intro' }));
+  const site = {
+    lookup: async () => ({ Id: 1 }), direct: () => true,
+    entries: async () => calls.length ? [{ ...rows.at(-1), Notes: 'Revised' }, ...rows.slice(0, -1).reverse()] : rows,
+    commit: async commands => calls.push(...commands),
+  };
+  await assert.rejects(execute(site, { action: 'edit', order: rows.map(row => row.Id).reverse(),
+    notes: { 53: 'Replacement' } }), /changed note/);
+  assert.deepEqual(calls.map(command => command.action), ['order']);
+});
+
+test('the delete task sends the exact target without requesting another snapshot', async () => {
+  const row = { Id: 9, Type: 'Timeline', Path: '/Root/Content/lists/Timelines/test' };
+  const writes = [];
+  const site = { commit: async commands => { writes.push(...commands); return [9]; } };
+  const task = { action: 'delete', targetId: 9, path: row.Path, type: row.Type };
+  await assert.rejects(execute(site, { ...task, path: undefined }), /selected ID/);
+  await assert.rejects(execute(site, { ...task, type: undefined }), /selected ID/);
+  assert.deepEqual(await execute(site, task), { deleted: [9] });
+  assert.deepEqual(writes, [task]);
+});
+
 test('a reorder targets distinct occurrences of one film', () => {
   const rows = [6, 5].map(Id => ({ Id, MediaItem: 4, revision: 'v' + Id }));
   assert.deepEqual(order(3, rows).entries, [{ id: 6, revision: 'v6' }, { id: 5, revision: 'v5' }]);

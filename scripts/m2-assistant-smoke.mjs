@@ -18,6 +18,8 @@ assert.equal(config.repository, 'https://localhost:41016');
 assert.equal(config.authority, 'https://localhost:41017');
 let client, handlers;
 const extended = process.argv.includes('--extended');
+const bulk = process.argv.includes('--bulk');
+if (bulk) assert.ok(process.argv.includes('--local-handlers'), '--bulk requires --local-handlers.');
 const prefix = 'club-' + randomUUID();
 const dir = path.join(local.ROOT, prefix);
 const receipts = [], grants = [], owned = new Map();
@@ -54,6 +56,80 @@ async function continueFromLink(url, note) {
   assert.equal(rows.length, 6);
   [rows[1], rows[2]] = [rows[2], rows[1]];
   return (await execute(site, { action: 'edit', link: url, order: rows.map(row => row.Id), notes: { [rows.at(-1).Id]: note } })).entries;
+}
+function fixtureDelete(id, row) {
+  const fixture = owned.get(id);
+  assert.equal(row.Id, id);
+  assert.equal(row.Name, fixture.name);
+  assert.equal(row.Type, fixture.type);
+  assert.ok(row.Path.startsWith(config.project + '/'));
+  return { action: 'delete', targetId: row.Id, type: row.Type, path: row.Path, expectedRevision: row.revision };
+}
+async function verifyBulk(site, media, bytesBase64) {
+  const name = prefix + '-long';
+  const [timelineId] = await site.commit([{ action: 'create', type: 'Timeline', fields: {
+    Name: name, DisplayName: name, IsVisible: false, TimelineType: 'chronological', SortOrder: 'chronological',
+  } }]);
+  const timeline = await site.read(timelineId);
+  assert.equal(timeline.Name, name);
+  assert.equal(timeline.IsVisible, false);
+  const link = site.link(timeline);
+  const commands = Array.from({ length: 52 }, (_, i) => ({
+    action: 'create', type: 'TimelineEntry', parentId: timelineId, fields: {
+      Name: name + '-' + i, DisplayName: 'Session ' + (i + 1), MediaItem: media[i % media.length], Position: i + 1,
+    },
+  }));
+  const ids = await site.commit(commands.slice(0, 50));
+  log('bulk first batch', { count: ids.length });
+  ids.push(...await site.commit(commands.slice(50)));
+  assert.equal(new Set(ids).size, commands.length);
+  const byId = new Map(ids.map((id, i) => [id, commands[i].fields.MediaItem]));
+  function verifyRows(rows, order) {
+    assert.deepEqual(rows.map(row => [row.Id, row.Position, row.MediaItem]),
+      order.map((id, i) => [id, i + 1, byId.get(id)]));
+  }
+  verifyRows(await site.entries(timelineId), ids);
+  log('bulk created', { entries: ids.length, media: media.length });
+  const order = [...ids].reverse();
+  verifyRows((await execute(site, { action: 'edit', link, order })).entries, order);
+  log('bulk reversed');
+  [order[0], order[51]] = [order[51], order[0]];
+  verifyRows((await execute(site, { action: 'edit', link, order })).entries, order);
+  log('bulk sparse swap');
+
+  const description = 'A longer film series.';
+  await execute(site, { action: 'describe', lists: [{ link, description }] });
+  const covers = { action: 'fill-covers', lists: [{ link, mimeType: 'image/png', bytesBase64 }] };
+  assert.deepEqual((await execute(site, covers)).updated, [timelineId]);
+  const filled = await site.read(timelineId);
+  assert.equal(filled.Description, description);
+  assert.ok(filled.CoverImageBin?.Size > 0);
+  log('bulk description and cover filled');
+  await assert.rejects(execute(site, { action: 'describe', lists: [{ link, description: 'Replacement' }] }),
+    /Only missing descriptions/);
+  assert.deepEqual((await execute(site, covers)).updated, []);
+  const row = await site.read(timelineId);
+  assert.equal(row.revision, filled.revision);
+  assert.equal(row.Description, description);
+  assert.equal((await site.cover(timelineId)).bytesBase64, bytesBase64);
+  log('bulk description and cover preserved');
+
+  verifyRows(await site.entries(timelineId), order);
+  const referenced = await site.read(media[0]);
+  assert.equal(owned.get(referenced.Id)?.name, referenced.Name);
+  await assert.rejects(site.commit([fixtureDelete(referenced.Id, referenced)]), { code: 'shared_reference_conflict' });
+  assert.equal((await site.read(referenced.Id)).Id, referenced.Id);
+  log('bulk timeline delete starting');
+  assert.deepEqual((await execute(site, fixtureDelete(timelineId, row))).deleted, [timelineId]);
+  log('bulk timeline deleted');
+  for (const id of [timelineId, ...ids]) {
+    // Stock trash preserves IDs outside the project. Some callers lose Open entirely.
+    await assert.rejects(site.read(id), error => error.status === 404 ||
+      (error.status === 403 && error.code === 'project_boundary'));
+    owned.delete(id);
+  }
+  for (const id of media) assert.equal((await site.read(id)).Id, id);
+  log('bulk deletion and media survival verified');
 }
 async function verifyBrowser(url, title, rows) {
   const context = await browser.newContext({ viewport: { width: 1380, height: 900 } });
@@ -196,6 +272,7 @@ async function main() {
   const current = await site.read(club.timeline.Id);
   assert.ok(current.CoverImageBin?.Size > 0);
   log('fresh grant, order, cover and repeated film');
+  if (bulk) await verifyBulk(site, [...new Set(club.rows.map(row => row.MediaItem))], bytesBase64);
   if (process.argv.includes('--measure-only')) return;
   const report = await execute(site, { action: 'audit' });
   assert.ok(report.findings.some(row => row.id === empty && row.empty && row.missingDescription));
@@ -267,15 +344,13 @@ async function cleanup() {
     for (const [id, fixture] of owned) {
       if (!types.includes(fixture.type)) continue;
       try {
-        const row = await original.read(id);
-        assert.equal(row.Name, fixture.name);
-        assert.equal(row.Type, fixture.type);
-        assert.ok(row.Path.startsWith(config.project + '/'));
-        deletes.push({ action: 'delete', targetId: id, expectedRevision: row.revision });
+        deletes.push(fixtureDelete(id, await original.read(id)));
       } catch (error) { errors.push([id, error.code || error.message]); }
     }
-    try { await original.commit(deletes); }
-    catch (error) { errors.push([types, error.code || error.message]); }
+    for (let i = 0; i < deletes.length; i += 50) {
+      try { await original.commit(deletes.slice(i, i + 50)); }
+      catch (error) { errors.push([types, error.code || error.message]); }
+    }
   }
   for (const id of grants) await client.request('/grants/' + id + '/revoke', { method: 'POST', token: owner.token, body: {} });
   log('cleanup', { fixtures: owned.size, errors });
