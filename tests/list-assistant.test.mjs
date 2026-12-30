@@ -36,6 +36,21 @@ test('recycling never falls back to saved plan deletion on an older server', asy
   assert.equal(receipts.length, 0);
 });
 
+test('a bulk entry recycle uses independent groups and stops on an uncertain reply', async t => {
+  const commands = Array.from({ length: 16 }, (_, i) => ({
+    action: 'delete', targetId: i + 1, type: 'TimelineEntry', path: '/list/' + (i + 1),
+  }));
+  const { site, writes, receipts } = await assistant(t, { deleteBatch: true }, (key, n) => ({
+    ok: true, planId: key, completed: commands.slice((n - 1) * 5, n * 5)
+      .map((command, index) => ({ index, result: { id: command.targetId, deleted: n !== 2 } })),
+  }));
+  await assert.rejects(site.commit([...commands, commands[0]]), /once/);
+  assert.equal(writes.length, 0);
+  await assert.rejects(site.commit(commands), /saved receipt/);
+  assert.deepEqual(writes.map(r => r.body.commands.length), [5, 5]);
+  assert.equal(new Set(receipts.map(r => r.key)).size, 2);
+});
+
 test('recycling requires explicit confirmation for every selected ID', async t => {
   const { site, writes } = await assistant(t, { deleteBatch: true }, key => ({
     ok: true, planId: key, completed: [{ index: 0, result: { id: 7 } }],

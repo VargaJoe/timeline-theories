@@ -70,6 +70,17 @@ export async function connect(config, token, saveReceipt, options = {}) {
     const immediate = !preview && (!fillMissing || capabilities.edits?.fillMissing) && direct(commands);
     if (!immediate && commands.some(c => c.action === 'delete'))
       throw new Error('Recycling requires a supported site and a separate batch of up to 50 typed paths.');
+    // A large DeleteBatch can outlive the repository transport timeout.
+    // Keep parent and child selections together for overlap validation.
+    if (immediate && commands[0].action === 'delete' && commands.length > 5 &&
+        commands.every(c => c.type === commands[0].type)) {
+      if (new Set(commands.map(c => c.targetId)).size !== commands.length)
+        throw new Error('Supply each delete target once.');
+      const deleted = [];
+      for (let i = 0; i < commands.length; i += 5)
+        deleted.push(...await commit(commands.slice(i, i + 5)));
+      return deleted;
+    }
     if (immediate) {
       const body = { commands: commands.map(command => {
         if (fillMissing && command.action === 'update')
