@@ -95,6 +95,7 @@ export function CatalogTools({ timelineId, title, entries, refresh }: Props) {
             expectedRevision: revision, tags: tags.split(',').map(value => value.trim()).filter(Boolean), links: related.map(item => item.id),
           });
           await load();
+          refresh();
           return 'Tags and links saved.';
         })}>Save tags and links</button>
       </>}

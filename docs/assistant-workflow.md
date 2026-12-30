@@ -48,3 +48,9 @@ The `catalog` action reports tags, inaccessible timeline references and missing 
 ## Combined reader
 
 Use `combine` with two single-timeline URLs in link and with. Choose order (manual, story or release) and optionally arc and hideOptional. The result includes a shareable reader URL and ordered source links for the matching occurrences. The viewer needs access to both timelines. Filtering leaves both source lists unchanged.
+
+## Data quality and portable copies
+
+Use `quality` with a link for missing fields and possible duplicates. Review candidates before editing shared media. The `export` task with a link outputs self-contained JSON. Pass the parsed object as archive in a `restore` task using the target configuration and grant. This always creates new items and remaps local IDs. A restore can span several plans. On interruption inspect partial results before resuming.
+
+The archive contains readable occurrences and application fields, including supported binary covers. It excludes CMS permissions, history, account progress and unrelated content. Verify complete access before using it as a migration source. Unmapped cross-list links, unavailable artwork and managed image sets require separate handling. Preserve the originals. The 64 MiB archive limit and 10 MiB per-image limit apply to the CLI and editor.

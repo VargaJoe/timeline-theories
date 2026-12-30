@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { storedCoverMime } from '../client/api/covers.mjs';
 import { createClient } from './m1-client.mjs';
 
 export const update = (row, fields) => ({ action: 'update', targetId: row.Id, expectedRevision: row.revision, fields });
@@ -83,7 +84,7 @@ export async function connect(config, token, saveReceipt, options = {}) {
       const publicIds = new Set((await list('entries', { timelineId: timeline.Id }, true)).map(row => row.Id));
       if (rows.some(row => !publicIds.has(row.Id))) throw new Error('Some entries are private.');
       for (const id of new Set(rows.map(row => row.MediaItem))) await visitor(id);
-      if (timeline.CoverImageBin?.Size > 0) {
+      if (timeline.CoverImageBin && timeline.CoverImageBin.Size !== 0) {
         const bytes = await client.request('/content/' + timeline.Id + '/cover', { binary: true });
         if (!bytes.length) throw new Error('Missing cover.');
       }
@@ -94,7 +95,13 @@ export async function connect(config, token, saveReceipt, options = {}) {
     if ((await visitor(timeline.Id)).IsVisible !== true) throw new Error('Catalog visibility could not be verified.');
     return { link: link(timeline), entries: rows.length, public: true };
   }
-  return { read, lookup, link, list, entries, commit, resume, audit, schema, publish };
+  const cover = async id => {
+    const bytes = await call('/content/' + id + '/cover', { binary: true });
+    const mimeType = storedCoverMime(bytes, 'application/octet-stream');
+    if (!mimeType) throw new Error('Unsupported cover.');
+    return { mimeType, bytesBase64: bytes.toString('base64') };
+  };
+  return { read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover };
 }
 
 function filmYear(film) {
