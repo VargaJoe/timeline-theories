@@ -1,3 +1,4 @@
+import { snClient, target, sdkPath, filters } from './sn-client.mjs';
 import https from 'node:https';
 import { createHash, randomBytes } from 'node:crypto';
 import { Repository } from './repository.mjs';
@@ -241,8 +242,22 @@ export class StockRepository extends Repository {
     return coverBytes({ bytesBase64: response.bytes.toString('base64'), mimeType });
   }
 
-  async list(type, { parentId, skip = 0, top = 50, search = '', includeHidden = false } = {}) {
+  async list(type, { parentId, skip = 0, top = 50, search = '', includeHidden = false, agent = false } = {}) {
     if (!TYPES.includes(type) || !Number.isInteger(skip) || skip < 0 || !Number.isInteger(top) || top < 1 || top > 100 || typeof search !== 'string' || search.length > 200) fail('invalid_query', 'Invalid list/search/page parameters.', 400);
+    if (agent && type === 'TimelineEntry' && parentId && includeHidden && !search) {
+      const client = snClient(this);
+      const owner = await target(client, this, parentId, 'Timeline');
+      const { d } = await client.loadCollection({ path: sdkPath(owner.Path), oDataOptions: {
+        query: '+TypeIs:TimelineEntry' + filters, metadata: 'no', skip, top, orderby: ['Id'],
+        select: [...HEADERS, ...STAMPS, ...FIELDS.TimelineEntry.filter(key => key !== 'MediaItem'), 'MediaItem/Id'],
+        expand: ['MediaItem'],
+      } });
+      const items = await Promise.all(d.results.map(row => {
+        if (row.ParentId !== owner.Id) fail('invalid_parent', 'Unexpected occurrence parent.', 403);
+        return this.snapshot(row.Id, row, { expectedType: 'TimelineEntry' });
+      }));
+      return { items, page: { skip, top, nextSkip: items.length === top ? skip + top : null } };
+    }
     let parent = type === 'Timeline' ? this.paths.timelines : ['MediaItem', 'BookMediaItem'].includes(type) ? this.paths.media : this.paths.root;
     if (parentId) {
       const content = await this.read(assertId(parentId));
