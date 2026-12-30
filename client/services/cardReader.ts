@@ -126,12 +126,13 @@ export async function readCardPage(options: CardPage): Promise<Record<string, un
 
 // Reuse the expanded owners on timeline entries. Only the image rows need
 // another collection read, even when several entries reference the same item.
-export async function readPresentations(owners: Row[], kind: CardPage['kind'], signal?: AbortSignal) {
+export async function readPresentations(owners: Row[], kind: CardPage['kind'], signal?: AbortSignal, timeline?: Row) {
   const unique = new Map(owners.map(owner => [owner.Id, owner]));
+  if (timeline) unique.set(timeline.Id, timeline);
   const images = new Map<number, ImageDescriptor | undefined>();
   if (!unique.size) return images;
   const check = captureOperationContext();
-  const path = kind === 'timeline' ? timelinesPath : mediaLibraryPath;
+  const path = timeline ? projectRoot : kind === 'timeline' ? timelinesPath : mediaLibraryPath;
   const files: Row[] = [];
   const imageQuery = related('(' + [...unique.keys()].join(' ') + ')');
   for (;;) {
@@ -148,6 +149,6 @@ export async function readPresentations(owners: Row[], kind: CardPage['kind'], s
     if (page.d.__count == null ? rows.length < 100 : files.length >= Number(page.d.__count)) break;
     if (!rows.length) throw new Error('Incomplete image page');
   }
-  for (const owner of unique.values()) images.set(owner.Id, presentation(owner, files, kind));
+  for (const owner of unique.values()) images.set(owner.Id, presentation(owner, files, owner === timeline ? 'timeline' : kind));
   return images;
 }

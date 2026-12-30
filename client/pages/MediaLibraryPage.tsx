@@ -131,7 +131,7 @@ export default function MediaLibraryPage() {
           </div>
           <div className="tt-caption">
             <div className="tt-meta">{type}{year && ' · ' + year}</div>
-            <h2><Link onClick={listReturn.remember} to={`/media-library/${routeSegment(item.Name)}`}>{title}</Link></h2>
+            <h2><Link state={{ readerOrigin: 'library' }} onClick={listReturn.remember} to={`/media-library/${routeSegment(item.Name)}`}>{title}</Link></h2>
             {editor && <Suspense fallback={null}>
               <MediaCardActions item={item}
                 onSaved={saved => setLoadedMediaItems(previous => previous.map(media => media.Id === saved.Id ? saved : media))}

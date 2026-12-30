@@ -1,0 +1,59 @@
+.tt-catalog.tt-media-detail { padding-top: clamp(10px, 2vw, 28px); }
+.tt-detail-inner { max-width: 1080px; margin-inline: auto; }
+.tt-detail-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  min-height: 44px;
+  margin-bottom: clamp(14px, 3vw, 38px);
+  color: var(--tt-accent);
+  font: 600 .93rem/1.35 system-ui, sans-serif;
+  text-decoration: none;
+  cursor: pointer;
+}
+.tt-detail-back:hover { text-decoration: underline; text-underline-offset: .22em; }
+.tt-detail-article {
+  display: grid;
+  grid-template-columns: minmax(0, 29%) minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  align-items: start;
+  gap: 22px clamp(24px, 4vw, 60px);
+}
+.tt-detail-article .tt-art {
+  grid-row: span 2;
+  aspect-ratio: 2 / 3;
+  box-shadow: 0 10px 24px #102b271f;
+}
+.tt-detail-article .tt-meta { flex-wrap: wrap; font-size: .79rem; }
+.tt-media-detail h1 {
+  font: bold clamp(2.15rem, 4.5vw, 3.65rem)/1.07 Georgia, serif;
+  letter-spacing: -.05em;
+  margin: .2em 0 0;
+}
+.tt-detail-subtitle { margin: .5em 0 0; font: italic 1.3rem/1.35 Georgia, serif; }
+.tt-detail-release { margin: 12px 0 0; font-size: .93rem; color: var(--tt-muted); }
+.tt-detail-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+.tt-detail-description { margin: 0; max-width: 68ch; line-height: 1.7; white-space: pre-line; }
+.tt-detail-tags, .tt-detail-links, .tt-detail-body footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  color: var(--tt-muted);
+  font-size: .92rem;
+}
+.tt-detail-body h2 { font-size: 1rem; margin: 0 0 10px; }
+.tt-detail-links { gap: 8px; }
+.tt-detail-links a { color: var(--tt-accent); max-width: 100%; }
+.tt-detail-body footer { border-top: 1px solid var(--tt-line); padding-top: 14px; font-size: .84rem; }
+@media (max-width: 680px) {
+  .tt-detail-article { grid-template-columns: 31% minmax(0, 1fr); gap: 20px 16px; }
+  .tt-detail-article .tt-art { grid-row: auto; border-radius: 9px; }
+  .tt-detail-article .tt-meta { font-size: .68rem; }
+  .tt-media-detail h1 { font-size: clamp(1.65rem, 6.7vw, 2.4rem); }
+  .tt-detail-subtitle { font-size: 1.08rem; }
+  .tt-detail-release { font-size: .85rem; margin-top: 8px; }
+  .tt-detail-body { grid-column: 1 / -1; gap: 18px; }
+}

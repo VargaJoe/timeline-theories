@@ -35,7 +35,7 @@ export function TimelineIntro({ description }: { description?: string }) {
 
 const DESCRIPTION_ROW_LIMIT = 3;
 
-function Description({ text }: { text: string }) {
+export function Description({ text, compact }: { text: string; compact?: boolean }) {
   const html = useMemo(() => DOMPurify.sanitize(text, { USE_PROFILES: { html: true } }), [text]);
   const content = useRef<HTMLDivElement>(null);
   const [showFullDescription, setShowFullDescription] = useState(false);
@@ -49,6 +49,13 @@ function Description({ text }: { text: string }) {
     observer?.observe(element);
     return () => observer?.disconnect();
   }, [html, showFullDescription]);
+
+  if (compact) return <div className="tt-description">
+    <div className={showFullDescription ? '' : 'tt-excerpt'} dangerouslySetInnerHTML={{ __html: html }} ref={content} />
+    {isDescriptionLong && <button className="tt-text" aria-expanded={showFullDescription} onClick={() => setShowFullDescription(v => !v)}>
+      {showFullDescription ? 'Show less' : 'Show more'}
+    </button>}
+  </div>;
 
   return (
     <div style={{ margin: '0 auto 32px auto', padding: '0' }}>

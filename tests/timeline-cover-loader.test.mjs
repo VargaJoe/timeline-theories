@@ -13,7 +13,7 @@ const detail = fs.readFileSync(new URL('../client/services/timelineDetailReader.
 const compiled = ts.transpileModule(source + '\n' + detail, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const moduleSource = `const reader = { loadCollection: options => globalThis.__cardRead(options) },
   captureOperationContext = () => () => {}, timelinesPath = '${timelinesPath}',
-  mediaLibraryPath = '${projectRoot}/MediaLibrary', safeName = name => name, TIMELINE_ENTRY_CONTENT_TYPE = 'TimelineEntry',
+  mediaLibraryPath = '${projectRoot}/MediaLibrary', safeName = name => name, TIMELINE_ENTRY_CONTENT_TYPE = 'TimelineEntry', TIMELINE_CONTENT_TYPE = 'Timeline',
   MEDIA_ITEM_CONTENT_TYPE = 'MediaItem', BOOK_CONTENT_TYPE = 'BookMediaItem',
   projectRoot = '${projectRoot}', repositoryUrl = '${repositoryUrl}';\n` + compiled;
 const { readCardPage, readTimelineEntryPages } = await import('data:text/javascript;base64,' + Buffer.from(moduleSource).toString('base64'));
@@ -108,5 +108,26 @@ test('entry pages share image reads across duplicate references and retain activ
     assert.deepEqual(entries.map(row => row.mediaItem?.image?.state), [expected, expected, undefined]);
     assert.equal(entries[2].mediaItem, null);
     if (expected === 'active') assert.equal(entries[0].mediaItem.image.variants[0].width, 800);
+  }
+});
+
+test('the first entry batch includes the timeline artwork without a separate lookup', async () => {
+  const media = { Id: 42, Path: projectRoot + '/MediaLibrary/movie', Type: 'MediaItem', Name: 'movie' };
+  const entry = { Name: 'one', Type: 'TimelineEntry', Path: owner.Path + '/one', Id: 70, MediaItem: media };
+  for (const rows of [[entry, { ...entry, Id: 71 }], []]) {
+    const calls = [];
+    globalThis.__cardRead = options => {
+      calls.push(options);
+      return response(options.path === owner.Path ? rows : [root, file]);
+    };
+    let cover;
+    const pages = readTimelineEntryPages({ name: 'west', id: '41' }, new AbortController().signal, image => { cover = image; });
+    const result = await pages.next();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].path, projectRoot);
+    assert.match(calls[1].oDataOptions.query, rows.length ? /ParentId:\(42 41\)/ : /ParentId:\(41\)/);
+    assert.equal(cover.state, 'active');
+    assert.equal(result.done, !rows.length);
+    if (rows.length) assert.equal(result.value[0].mediaItem.image, undefined);
   }
 });

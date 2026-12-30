@@ -3,6 +3,8 @@ import { LoginButton } from './LoginButton';
 import { siteConfig } from '../configuration';
 import { EditorModeButton } from '../context/EditorModeControls';
 import './catalog.css';
+import '../pages/reader.css';
+import '../pages/mediaDetail.css';
 
 export function TopNavigationBar() {
   return <header className="tt-header">

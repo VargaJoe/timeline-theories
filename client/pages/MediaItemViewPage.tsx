@@ -1,38 +1,157 @@
-import React, { lazy, Suspense, useState, useEffect } from 'react';
-import { PageHeader } from '../components/PageHeader';
-import { siteConfig } from '../configuration';
-import { captureOperationContext, loadBackgroundImage, subscribePermissions } from '../services/displayRepository';
-import { useParams, Link, useNavigate } from 'react-router-dom';
-import { getMediaCoverUrl, readMediaItemByName, type MediaDetail } from '../services/mediaReader';
+import { lazy, Suspense, useState, useEffect } from 'react';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { captureOperationContext, subscribePermissions } from '../services/displayRepository';
+import { routeSegment } from '../routeSegment.mjs';
+import { readRelatedTimelines, getMediaCoverUrl, readMediaItemByName, type MediaDetail } from '../services/mediaReader';
 import { useEditorMode } from '../context/EditorMode';
 import { LazyImage } from '../components/LazyImage';
 
 const MediaImageTools = lazy(() => import('../components/MediaEditorActions').then(module => ({ default: module.MediaImageTools })));
 
-export const MediaItemViewPage: React.FC = () => {
-  const [backgroundImageUrl, setBackgroundImageUrl] = useState<string | null>(null);
-  const editor = useEditorMode();
+function formatDate(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(undefined, {
+    month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC',
+  });
+}
+
+function externalLinks(item: MediaDetail) {
+  const links = new Map<string, string>();
+  if (!item.ExternalLinks) return links;
+
+  // Older records contain a single URL. Imports can supply a mix of URLs and provider IDs.
+  let data: unknown;
+  try { data = JSON.parse(item.ExternalLinks); } catch { data = item.ExternalLinks; }
+  if (typeof data === 'string') data = { url: data };
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return links;
+
+  const series = item.MediaType.toLowerCase().startsWith('tv');
+  for (const [key, value] of Object.entries(data)) {
+    if (typeof value !== 'string' && typeof value !== 'number') continue;
+    const target = String(value).trim();
+    const provider = key.toLowerCase();
+    if (/^https?:\/\//i.test(target)) {
+      try {
+        const url = new URL(target);
+        if (!url.username && !url.password) {
+          const label = provider === 'url' || !key.trim() ? 'External Link' : key[0].toUpperCase() + key.slice(1);
+          links.set(label, url.href);
+        }
+      } catch { /* Skip malformed links without hiding the other sources. */ }
+    } else if (provider === 'imdb' && /^tt\d+$/.test(target)) {
+      links.set('IMDb', `https://www.imdb.com/title/${target}/`);
+    } else if (provider === 'tmdb' && /^\d+$/.test(target)) {
+      links.set('TMDb', `https://www.themoviedb.org/${series ? 'tv' : 'movie'}/${target}`);
+    } else if (provider === 'trakt' && /^[a-z0-9_-]+$/i.test(target)) {
+      links.set('Trakt', `https://trakt.tv/${series ? 'shows' : 'movies'}/${target}`);
+    } else if (provider === 'tvdb' && /^\d+$/.test(target)) {
+      links.set('TVDB', `https://www.thetvdb.com/?tab=series&id=${target}`);
+    }
+  }
+  return links;
+}
+
+function MediaBack() {
   const navigate = useNavigate();
+  const origin = useLocation().state?.readerOrigin;
+  const source = origin === 'timeline' ? 'Timeline' : origin === 'combined' ? 'Combined Timelines'
+    : origin === 'library' ? 'Media Library' : null;
+  const arrow = <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <path d="M20 12H4m7-7-7 7 7 7" />
+  </svg>;
+  return source && window.history?.state?.idx > 0
+    ? <button className="tt-detail-back" type="button" onClick={() => navigate(-1)}>{arrow}Back to {source}</button>
+    : <Link className="tt-detail-back" to="/media-library">{arrow}Back to Media Library</Link>;
+}
+
+function RelatedTimelines({ mediaId }: { mediaId: number }) {
+  const [open, setOpen] = useState(false);
+  const [rows, setRows] = useState<Awaited<ReturnType<typeof readRelatedTimelines>> | null>();
+  useEffect(() => {
+    if (!open || rows !== undefined) return;
+    const controller = new AbortController();
+    void readRelatedTimelines(mediaId, controller.signal).then(result => {
+      if (!controller.signal.aborted) setRows(result);
+    }).catch(() => { if (!controller.signal.aborted) setRows(null); });
+    return () => controller.abort();
+  }, [open, rows, mediaId]);
+
+  return <section>
+    <button className="tt-button" type="button" aria-expanded={open} onClick={() => {
+      if (rows === null) setRows(undefined);
+      setOpen(!open);
+    }}>{open ? 'Hide timelines' : 'Find timelines with this title'}</button>
+    {open && (rows === undefined ? <p role="status">Finding timelines…</p>
+      : rows === null ? <p role="alert">Could not load timelines. Close and reopen to try again.</p>
+      : rows.length ? rows.map(timeline => <Link key={timeline.Id} className="tt-choice"
+          to={`/timelines/${routeSegment(timeline.Name)}`}>{timeline.DisplayName || timeline.Name}</Link>)
+      : <p role="status">No listed timelines found.</p>)}
+  </section>;
+}
+
+function MediaArticle({ item }: { item: MediaDetail }) {
+  const editor = useEditorMode();
+  const cover = getMediaCoverUrl(item);
+  const title = item.Title || item.DisplayName;
+  const type = item.MediaType.replace(/^tv(?=episode|season|series)/i, 'TV ').replace(/^videogame$/i, 'Video Game');
+  const tags = item.Tags?.split(',').map(tag => tag.trim()).filter(Boolean);
+  const links = externalLinks(item);
+  const initial = Array.from(title.trim())[0];
+
+  return <article className="tt-detail-article">
+    <div className="tt-art">
+      {(item.image && item.image.state !== 'legacy') || cover
+        ? <LazyImage src={cover} image={item.image} alt={title + ' cover'} placeholder={initial}
+            style={{ position: 'absolute', objectFit: 'contain', background: 'transparent' }} />
+        : <span className="tt-monogram" aria-hidden="true">{initial}</span>}
+    </div>
+    <header>
+      <div className="tt-meta">
+        {type}
+        {!!item.Year && !title.includes(String(item.Year)) && <span className="tt-label">{item.Year}</span>}
+        {item.Genre && <span className="tt-label">{item.Genre}</span>}
+      </div>
+      <h1>{title}</h1>
+      {item.Subtitle && item.Subtitle !== title && <p className="tt-detail-subtitle">{item.Subtitle}</p>}
+      {item.ReleaseDate && <p className="tt-detail-release">Released {formatDate(item.ReleaseDate)}</p>}
+    </header>
+    <div className="tt-detail-body">
+      {item.Description && <p className="tt-detail-description">{item.Description}</p>}
+      {!!tags?.length && <div className="tt-detail-tags">{tags.map((tag, index) => <span key={index}>#{tag}</span>)}</div>}
+      {links.size > 0 && <section>
+        <h2>External Links</h2>
+        <div className="tt-detail-links">
+          {Array.from(links, ([label, url]) => <a key={label} className="tt-button" href={url} target="_blank" rel="noopener noreferrer">
+            {label}
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M6 18 18 6M6 6h12v12" />
+            </svg>
+          </a>)}
+        </div>
+      </section>}
+      {editor && <Suspense fallback={<p role="status">Loading image tools…</p>}>
+        <MediaImageTools item={item} />
+      </Suspense>}
+      <RelatedTimelines key={item.Id} mediaId={item.Id} />
+      <footer>
+        {item.CreationDate && <span>Created {formatDate(item.CreationDate)}</span>}
+        <span>ID {item.Id}</span>
+      </footer>
+    </div>
+  </article>;
+}
+
+export function MediaItemViewPage() {
   const { id: mediaName } = useParams();
   const [mediaItem, setMediaItem] = useState<MediaDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
   const [permissionRevision, setPermissionRevision] = useState(0);
 
   useEffect(() => subscribePermissions(() => {
     setMediaItem(null);
-    setBackgroundImageUrl(null);
     setLoading(true);
     setPermissionRevision(value => value + 1);
   }), []);
-
-  useEffect(() => {
-    let active = true;
-    void loadBackgroundImage(siteConfig.headerBackgroundImagePath).then(url => {
-      if (active) setBackgroundImageUrl(url);
-    }).catch(() => { if (active) setBackgroundImageUrl(null); });
-    return () => { active = false; };
-  }, [permissionRevision]);
 
   useEffect(() => {
     if (!mediaName) { setLoading(false); return; }
@@ -42,350 +161,25 @@ export const MediaItemViewPage: React.FC = () => {
       if (controller.signal.aborted) return false;
       try { checkContext(); return true; } catch { return false; }
     };
-    setError('');
     void readMediaItemByName(mediaName, controller.signal).then(item => {
       if (active()) setMediaItem(item);
     }).catch(() => {
-      if (active()) setError('This media item is unavailable.');
+      if (active()) setMediaItem(null);
     }).finally(() => {
       if (active()) setLoading(false);
     });
     return () => controller.abort();
   }, [mediaName, permissionRevision]);
 
-  const formatDate = (dateString: string) => {
-    try {
-      return new Date(dateString).toLocaleDateString();
-    } catch {
-      return dateString;
-    }
-  };
-
-  const getExternalLinks = (externalLinksJson?: string) => {
-    if (!externalLinksJson) return {};
-    try {
-      const links = JSON.parse(externalLinksJson);
-      const processedLinks: Record<string, string> = {};
-      
-      for (const [key, value] of Object.entries(links)) {
-        if (typeof value === 'string' || typeof value === 'number') {
-          // Convert IDs to proper URLs
-          switch (key.toLowerCase()) {
-            case 'imdb':
-              processedLinks['IMDb'] = `https://www.imdb.com/title/${value}/`;
-              break;
-            case 'tmdb':
-              processedLinks['TMDb'] = `https://www.themoviedb.org/movie/${value}`;
-              break;
-            case 'trakt':
-              processedLinks['Trakt'] = `https://trakt.tv/movies/${value}`;
-              break;
-            case 'tvdb':
-              processedLinks['TVDB'] = `https://www.thetvdb.com/?tab=series&id=${value}`;
-              break;
-            default:
-              // If it's already a URL, use it as is
-              if (typeof value === 'string' && (value.startsWith('http://') || value.startsWith('https://'))) {
-                processedLinks[key] = value;
-              } else {
-                // Otherwise, treat as an ID and create a generic link
-                processedLinks[key] = `https://example.com/${key}/${value}`;
-              }
-              break;
-          }
-        }
-      }
-      
-      return processedLinks;
-    } catch {
-      // If it's a single URL string, return it
-      if (typeof externalLinksJson === 'string' && (externalLinksJson.startsWith('http://') || externalLinksJson.startsWith('https://'))) {
-        return { 'External Link': externalLinksJson };
-      }
-      return {};
-    }
-  };
-
-  if (loading) {
-    return (
-      <div style={{ minHeight: '100vh', background: '#f8f9fa', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-        <div style={{ textAlign: 'center' }}>
-          <svg style={{ animation: 'spin 1s linear infinite', height: 48, width: 48, color: '#2a4d8f', margin: '0 auto 16px' }} fill="none" viewBox="0 0 24 24">
-            <circle style={{ opacity: 0.25 }} cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-            <path style={{ opacity: 0.75 }} fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-          </svg>
-          <p style={{ color: '#666' }}>Loading media item...</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (error || !mediaItem) {
-    return (
-      <div style={{ minHeight: '100vh', background: '#f8f9fa', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-        <div style={{ textAlign: 'center' }}>
-          <svg style={{ width: 64, height: 64, color: '#dc3545', margin: '0 auto 16px' }} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-          </svg>
-          <h1 style={{ fontSize: 24, fontWeight: 'bold', color: '#333', marginBottom: 8 }}>{error ? 'Media Item Unavailable' : 'Media Item Not Found'}</h1>
-          <p role="status" style={{ color: '#666', marginBottom: 16 }}>{error || 'The media item you are looking for does not exist.'}</p>
-          <Link 
-            to="/media-library" 
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              padding: '8px 16px',
-              background: '#2a4d8f',
-              color: '#fff',
-              textDecoration: 'none',
-              borderRadius: 6,
-              fontWeight: 500,
-              fontSize: 14,
-              gap: 8
-            }}
-          >
-            <svg style={{ width: 16, height: 16 }} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
-            </svg>
-            Back to Media Library
-          </Link>
-        </div>
-      </div>
-    );
-  }
-
-  const externalLinks = getExternalLinks(mediaItem.ExternalLinks);
-  const coverUrl = getMediaCoverUrl(mediaItem);
-
-  const headerTitle = (mediaItem.Title || mediaItem.DisplayName) + (mediaItem.Year ? ` (${mediaItem.Year})` : '');
-  const headerSubtitle = ['tvepisode', 'tvseason'].includes(mediaItem.MediaType.toLowerCase()) ? mediaItem.Subtitle || '' : '';
-
-  return (
-    <>
-      <PageHeader
-        title={headerTitle}
-        subtitle={headerSubtitle}
-        backgroundImage={backgroundImageUrl || undefined}
-        overlayOpacity={siteConfig.headerOverlayOpacity}
-      />
-      <div style={{
-        maxWidth: 1200,
-        margin: '0 auto',
-        padding: '0 20px 24px 20px'
-      }}>
-        {/* Back Button */}
-        <button
-          type="button"
-          onClick={() => {
-            if (window.history.length > 2) {
-              window.history.back();
-            } else {
-              navigate('/media-library');
-            }
-          }}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            color: '#2563eb',
-            background: 'none',
-            border: 'none',
-            textDecoration: 'none',
-            marginBottom: 20,
-            fontSize: 15,
-            gap: 8,
-            cursor: 'pointer',
-            fontWeight: 500,
-            padding: 0
-          }}
-        >
-          <svg style={{ width: 20, height: 20 }} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
-          </svg>
-          Back
-        </button>
-        <div style={{
-          background: '#fff',
-          borderRadius: 16,
-          boxShadow: '0 2px 12px #0001',
-          padding: 0,
-          display: 'flex',
-          flexDirection: 'row',
-          gap: 0,
-          overflow: 'hidden',
-          minHeight: 320
-        }}>
-          {/* Cover Image or Fallback */}
-          <div style={{
-            width: 260,
-            minWidth: 200,
-            background: 'linear-gradient(135deg, #f3f4f6, #e5e7eb)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            position: 'relative',
-            overflow: 'hidden',
-          }}>
-            {(mediaItem.image && mediaItem.image.state !== 'legacy') || coverUrl ? (
-              <LazyImage
-                src={coverUrl}
-                image={mediaItem.image}
-                alt={mediaItem.DisplayName || 'Media cover'}
-                style={{
-                  width: '100%',
-                  height: '100%',
-                  objectFit: 'cover',
-                  transition: 'transform 0.3s ease',
-                  borderRadius: 0
-                }}
-                onError={e => {
-                  (e.target as HTMLImageElement).style.display = 'none';
-                }}
-                onMouseEnter={e => {
-                  e.currentTarget.style.transform = 'scale(1.05)';
-                }}
-                onMouseLeave={e => {
-                  e.currentTarget.style.transform = 'scale(1)';
-                }}
-              />
-            ) : (
-              <div style={{
-                width: '100%',
-                height: 260,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: '#9ca3af',
-              }}>
-                <svg width="64" height="64" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                </svg>
-              </div>
-            )}
-          </div>
-          {/* Main Content */}
-          <div style={{ flex: 1, padding: 32, display: 'flex', flexDirection: 'column', gap: 12 }}>
-            {/* Badges */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 8 }}>
-              <span style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                padding: '6px 14px',
-                borderRadius: 20,
-                fontSize: 15,
-                fontWeight: 500,
-                background: '#e3f2fd',
-                color: '#2563eb',
-                marginLeft: 0
-              }}>
-                {mediaItem.MediaType}
-              </span>
-              {mediaItem.Genre && (
-                <span style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  padding: '6px 14px',
-                  borderRadius: 20,
-                  fontSize: 15,
-                  fontWeight: 500,
-                  background: '#f5f5f5',
-                  color: '#666',
-                  marginLeft: 0
-                }}>
-                  {mediaItem.Genre}
-                </span>
-              )}
-            </div>
-            {/* Release Date and Tags */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 24, marginBottom: 8 }}>
-              {mediaItem.Year && (
-                <div style={{ color: '#374151', fontSize: 16 }}>
-                  <strong>Year:</strong> {mediaItem.Year}
-                </div>
-              )}
-              {mediaItem.ReleaseDate && (
-                <div style={{ color: '#374151', fontSize: 16 }}>
-                  <strong>Release:</strong> {formatDate(mediaItem.ReleaseDate)}
-                </div>
-              )}
-              {mediaItem.Tags && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  {mediaItem.Tags.split(',').map((tag: string, index: number) => (
-                    <span
-                      key={index}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        padding: '4px 10px',
-                        borderRadius: 6,
-                        fontSize: 14,
-                        background: '#e9ecef',
-                        color: '#495057',
-                        fontWeight: 500
-                      }}
-                    >
-                      #{tag.trim()}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-            {/* Description */}
-            {mediaItem.Description && (
-              <div style={{ margin: '12px 0 0 0' }}>
-                <div style={{ fontSize: 16, color: '#374151', lineHeight: 1.6 }}>{mediaItem.Description}</div>
-              </div>
-            )}
-            {/* External Links */}
-            {Object.keys(externalLinks).length > 0 && (
-              <div style={{ margin: '16px 0 0 0' }}>
-                <div style={{ fontSize: 15, fontWeight: 600, color: '#333', marginBottom: 8 }}>External Links</div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
-                  {Object.entries(externalLinks).map(([key, url]) => (
-                    <a
-                      key={key}
-                      href={url as string}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        color: '#2563eb',
-                        textDecoration: 'none',
-                        fontSize: 15,
-                        gap: 8,
-                        background: '#f3f4f6',
-                        borderRadius: 6,
-                        padding: '6px 12px',
-                        fontWeight: 500,
-                        transition: 'background 0.2s',
-                      }}
-                      onMouseEnter={e => {
-                        e.currentTarget.style.background = '#e0e7ef';
-                      }}
-                      onMouseLeave={e => {
-                        e.currentTarget.style.background = '#f3f4f6';
-                      }}
-                    >
-                      <svg style={{ width: 16, height: 16 }} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                      </svg>
-                      {key === 'url' ? 'External Link' : key.charAt(0).toUpperCase() + key.slice(1)}
-                    </a>
-                  ))}
-                </div>
-              </div>
-            )}
-            {editor && <Suspense fallback={<p role="status">Loading image tools…</p>}>
-              <MediaImageTools item={mediaItem} />
-            </Suspense>}
-            {/* Metadata */}
-            <div style={{ borderTop: '1px solid #e9ecef', marginTop: 24, paddingTop: 16, fontSize: 14, color: '#6c757d', display: 'flex', gap: 24 }}>
-              <div>Created: {formatDate(mediaItem.CreationDate)}</div>
-              <div>ID: {mediaItem.Id}</div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </>
-  );
-};
+  return <div className="tt-catalog tt-reader tt-media-detail">
+    <div className="tt-detail-inner">
+      <MediaBack />
+      {loading ? <p role="status" className="tt-status">Loading media item…</p>
+        : mediaItem ? <MediaArticle item={mediaItem} />
+        : <div className="tt-empty">
+          <h1>Media Item Unavailable</h1>
+          <p role="status">This media item is unavailable.</p>
+        </div>}
+    </div>
+  </div>;
+}
