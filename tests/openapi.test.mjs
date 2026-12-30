@@ -13,6 +13,20 @@ const validate = name => ajv.compile({ $ref: 'api#/components/schemas/' + name }
 const commandValid = validate('Command'), uploadValid = validate('UploadRequest'), downloadValid = validate('DownloadManifest');
 const revision = 'sha256:' + 'a'.repeat(64);
 
+test('direct edits use plain IDs and restrict operations to direct writes', () => {
+  const valid = validate('Edit');
+  const route = spec.paths['/edits'].post;
+  assert.equal(route.parameters.find(row => row.name === 'Idempotency-Key').required, true);
+  assert.ok(route.responses[207]);
+  assert.equal(valid({ action: 'order', timelineId: 10, ids: [11, 12] }), true);
+  assert.equal(valid({ action: 'order', timelineId: 10, ids: [11, 11] }), false);
+  assert.equal(valid({ action: 'delete', targetId: 10 }), false);
+  assert.equal(valid({ action: 'delete', targetId: 10, type: 'Timeline', path: '/Root/Content/lists/Timelines/test' }), true);
+  assert.equal(valid({ action: 'fill-description', targetId: 10, description: 'First' }), true);
+  assert.equal(valid({ action: 'fill-cover', targetId: 10, mimeType: 'image/png', bytesBase64: 'aGVsbG8=' }), true);
+  assert.equal(valid({ action: 'update', targetId: 10, fields: { DisplayName: 'Test' }, expectedRevision: revision }), false);
+});
+
 test('cover and metadata commands accept exactly one inline or owned staged byte source', () => {
   const target = { targetId: 10, expectedRevision: revision, mimeType: 'image/png', fileName: 'cover' };
   assert.equal(commandValid({ action: 'cover', ...target, bytesBase64: 'aGVsbG8=' }), true);

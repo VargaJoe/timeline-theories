@@ -3,7 +3,7 @@ import { StockRepository } from './stock-repository.mjs';
 import { MutationJournal } from './journal.mjs';
 import { DomainError, assertObject } from '../domain/content.mjs';
 import { hash } from './store.mjs';
-export const SCOPES = ['content:read','timelines:write','media:write','entries:write','covers:write','metadata:write','providers:read','exchange:read','exchange:write'];
+export const SCOPES = ['content:read','progress:read','progress:write','timelines:write','media:write','entries:write','covers:write','metadata:write','providers:read','exchange:read','exchange:write'];
 export const binding = config => hash({ repository: config.repositoryUrl, authority: config.authority, project: config.projectRoot });
 export function assertBinding(req, config) {
   if (req.headers['x-timeline-repository'] !== config.repositoryUrl || req.headers['x-timeline-project'] !== config.projectRoot || req.headers['x-timeline-authority'] !== config.authority) throw new DomainError('target_binding_mismatch','Repository, authority and project binding headers must match this gateway.',403);

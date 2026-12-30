@@ -15,6 +15,7 @@ import { resolveOrder, visibleEntries } from './timelineOrder';
 import { CombinedTimelines } from './CombinedTimelines';
 import { CombineTimelinePicker } from './CombineTimelinePicker';
 
+const PersonalProgress = lazy(() => import('../components/PersonalProgress'));
 const TimelineEditorPage = lazy(() => import('./TimelineEditorPage'));
 
 export function TimelineViewPage() {
@@ -50,6 +51,8 @@ function TimelineUnavailable() {
 
 function TimelineReader({ name }: { name: string }) {
   const background = useTimelineBackground();
+  const { isAuthenticated, accessToken } = useSharedAuth();
+  const [showProgress, setShowProgress] = useState(false);
   const [timeline, setTimeline] = useState<Timeline>();
   const [entries, setEntries] = useState<TimelineEntry[]>([]);
   const [status, setStatus] = useState<'loading' | 'done' | 'error'>('loading');
@@ -93,6 +96,19 @@ function TimelineReader({ name }: { name: string }) {
         <TimelineIntro description={timeline.description} />
         <TimelineOrderControls order={order} publisherSeries={publisherSeries} />
         <CombineTimelinePicker timeline={timeline} />
+        {isAuthenticated && accessToken && status === 'done' && ordered.length > 0 && (
+          <div style={{ marginBottom: 16 }}>
+            <button type="button" aria-expanded={showProgress} onClick={() => setShowProgress(value => !value)}
+              style={{ minHeight: 44, padding: '8px 16px', background: '#2a4d8f', color: '#fff', fontSize: 16, border: 0, borderRadius: 6 }}>
+              {showProgress ? 'Hide my progress' : 'My progress'}
+            </button>
+            {showProgress && (
+              <Suspense fallback={<p role="status">Loading your progress…</p>}>
+                <PersonalProgress timelineId={Number(timeline.id)} entries={ordered} />
+              </Suspense>
+            )}
+          </div>
+        )}
         {ordered.length > 0 && (
           <TimelineEntryGrid>
             {ordered.map((entry, index) => <TimelineEntryCard key={entry.id} entry={entry} rank={index + 1} />)}

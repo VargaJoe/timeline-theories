@@ -10,7 +10,37 @@ export function openApi(capabilities) {
   const responses = {'200':{description:'Success',...json({type:'object'})},'400':{description:'Invalid input'},'401':{description:'Invalid, expired or revoked credential'},'403':{description:'Scope, backend ACL, project or read-only denial'},'409':{description:'Revision, membership, reference or idempotency conflict'},'410':{description:'Private transfer expired; prepare a fresh transfer.'},'413':{description:'Input or response exceeds its wire or transfer limit.'},'415':{description:'Unsupported request content type.'},'502':{description:'Repository/provider transport failure'},'503':{description:'Required backend/provider capability unavailable'}};
   const post = (description,schema)=>({description,parameters:binding,requestBody:{required:true,...json(schema)},responses});
   const get = description=>({description,parameters:binding,responses});
+  const progressId = { type: 'integer', minimum: 1 };
+  const progressFields = { entryId: progressId, status: { enum: ['read', 'watched', null] }, rating: { enum: [1, 2, 3, 4, 5, null] } };
+  const progressCount = { type: 'integer', minimum: 0 };
+  const progressResponses = { ...responses, 200: {
+    description: 'Private completion and ratings for accessible occurrences. nextEntryId follows Position then Id, or null when finished.',
+    ...json({ type: 'object', additionalProperties: false, required: ['data'], properties: { data: {
+      type: 'object', additionalProperties: false, required: ['timelineId', 'version', 'items', 'completed', 'total', 'nextEntryId'],
+      properties: {
+        timelineId: progressId, version: progressCount, completed: progressCount, total: progressCount,
+        nextEntryId: { anyOf: [progressId, { type: 'null' }] },
+        items: { type: 'array', maxItems: 10000, items: {
+          type: 'object', additionalProperties: false, required: ['entryId', 'status', 'rating', 'completedAt'],
+          properties: { ...progressFields, completedAt: { anyOf: [{ type: 'string', format: 'date-time' }, { type: 'null' }] } },
+        } },
+      },
+    } } }),
+  } };
   const paths = {
+    '/progress/{timelineId}': {
+      get: { ...get('Read your own progress with content:read and progress:read. Supports up to 10,000 occurrences.'), responses: progressResponses },
+      post: {
+        ...post('Requires content:read, progress:read and progress:write. Update each occurrence at most once. Omit a field to retain it or send null to clear it. Reload before retrying an uncertain save or a 409 conflict.', {
+          type: 'object', additionalProperties: false, required: ['expectedVersion', 'changes'],
+          properties: { expectedVersion: progressCount, changes: { type: 'array', minItems: 1, maxItems: 100, items: {
+            type: 'object', additionalProperties: false, required: ['entryId'], properties: progressFields,
+            anyOf: [{ required: ['status'] }, { required: ['rating'] }],
+          } } },
+        }),
+        responses: progressResponses,
+      },
+    },
     '/capabilities':{get:{description:'Discover implemented operations, target binding, auth and limits.',security:[],responses:{200:{description:'Capabilities',...json({type:'object'})}}}},
     '/openapi.json':{get:{description:'This implementation-generated OpenAPI document.',security:[],responses:{200:{description:'OpenAPI 3.1 document'}}}},
     '/schemas/{type}':{get:get('Read actual support/writability/required flags for each application field. Older repositories may omit optional Year/SeriesName; reads work, but unsupported writes fail the complete plan preflight.')},
@@ -34,8 +64,14 @@ export function openApi(capabilities) {
     '/images/drafts/{setId}/seal':{post:post('Seal a complete 1..3-file manifest. App checks bounded file signatures, MIME, dimensions, size, SHA and current original hashes before marking Folder.Description complete. This is a logical seal; native authors can still edit standard Files.',{type:'object',additionalProperties:false,required:['ownerId','variants'],properties:{ownerId:{type:'integer',minimum:1},variants:{type:'array',minItems:1,maxItems:3,items:{$ref:'#/components/schemas/ImageVariant'}}}})},
     '/images/drafts/{setId}/delete':{post:post('Delete an inactive draft or sealed generation after owner Save and stock generation/child Delete checks. Clear the active presentation in a separate reviewed plan first. Originals are preserved.',{type:'object',additionalProperties:false,required:['ownerId'],properties:{ownerId:{type:'integer',minimum:1}}})},
     '/images/{ownerId}/{generationId}/{name}':{get:{...get('Read exactly one current active variant with the original caller. Current owner/file access is checked; app validates the selected file hash and rechecks the pointer. Published copies follow owner ACL independently of later source changes. No admin credential or image transfer storage.'),responses:{...responses,200:{description:'Bounded image bytes; no-store.',content:{'image/png':{schema:{type:'string',format:'binary'}},'image/jpeg':{schema:{type:'string',format:'binary'}},'image/webp':{schema:{type:'string',format:'binary'}}}}}}},
+    '/edits':{post:{
+      ...post('Scoped grant only. Direct edits, up to 50 writes per call. Send an order alone with all IDs. If remaining is positive, send the same order with a new UUID after the confirmed response. Group deletes separately. Send {} with the original key to read its receipt without dispatching writes.',
+        {type:'object',additionalProperties:false,properties:{commands:{type:'array',minItems:1,maxItems:50,items:{$ref:'#/components/schemas/Edit'}}}}),
+      parameters:[...binding,{name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',format:'uuid'}}],
+      responses:{...responses,207:{description:'Partial or uncertain write. Inspect completed commands and reload before continuing.'}},
+    }},
     '/plans':{post:post('Read-only preview. Validates the complete target/permission set and stores a private durable plan; zero repository writes.',{type:'object',additionalProperties:false,required:['commands'],properties:{commands:{type:'array',minItems:1,maxItems:5000,items:{$ref:'#/components/schemas/Command'}}}})},
-    '/plans/{id}/apply':{post:{...post('Explicitly apply a saved plan. All Timeline writers share a durable application coordinator and gateway intents/results across restart. Raw repository admin writes are outside this boundary. Batches, full order and fields+cover are not atomic. HTTP 207 reports completed/notApplied/conflicted targets; retrySamePlan signals an uncertain outcome which must be checked with the original saved plan/key without redispatch.',{type:'object',additionalProperties:false}),parameters:[...binding,{name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',pattern:'^[A-Za-z0-9_.:-]{8,128}$'}}],responses:{...responses,207:{description:'Partial result; inspect completed, notApplied and conflicted.'}}}},
+    '/plans/{id}/apply':{post:{...post('Explicitly apply a saved plan. Saved plans use a durable application coordinator and gateway intents/results across restart. Raw repository admin writes are outside this boundary. Batches, full order and fields+cover are not atomic. HTTP 207 reports completed/notApplied/conflicted targets; retrySamePlan signals an uncertain outcome which must be checked with the original saved plan/key without redispatch.',{type:'object',additionalProperties:false}),parameters:[...binding,{name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',pattern:'^[A-Za-z0-9_.:-]{8,128}$'}}],responses:{...responses,207:{description:'Partial result; inspect completed, notApplied and conflicted.'}}}},
     '/providers/books/search':{post:post('Search configured OpenLibrary/GoogleBooks after library read authorization.',{type:'object',required:['query'],properties:{query:{type:'string',maxLength:500},sources:{type:'array',items:{enum:['openlibrary','googlebooks']}},limit:{type:'integer'}}})},
     '/providers/books/details':{post:post('Read a selected book provider record.',{type:'object',required:['source','externalId'],properties:{source:{enum:['openlibrary','googlebooks']},externalId:{type:'string'}}})},
     '/providers/media/lookup':{post:post('Preview existing-provider metadata. Exact media Save permission is checked before each provider fetch; repository snapshot supplies lookup identity. Provider keys stay server-side.',{type:'object',required:['mediaItem'],properties:{mediaItem:{type:'object',required:['Id'],properties:{Id:{type:'integer',minimum:1}}},preferredSources:{type:'array',default:DEFAULT_MEDIA_SOURCES,items:{enum:MEDIA_SOURCES},description:'Trakt is used only when explicitly selected.'}}})},
@@ -92,6 +128,10 @@ export function openApi(capabilities) {
   for (const [route,item] of Object.entries(paths)) for(const method of ['get','post']) {
     const operation=item[method];if(!operation)continue;
     if(operation.requestBody)operation.requestBody['x-max-bytes']=['/images/recovery','/images/preview-sources'].includes(route)?16384:route.startsWith('/images/drafts')?route.includes('/variants/')?1500000:32768:route==='/uploads/{id}/chunks/{index}'?limits.chunkBytes:route==='/uploads'||route==='/uploads/{id}/complete'?16384:limits.jsonBytes;
+    if (route === '/progress/{timelineId}') {
+      if (operation.requestBody) operation.requestBody['x-max-bytes'] = 16384;
+      continue;
+    }
     if (route === '/images/resume') operation.requestBody['x-max-bytes'] = 1024;
     if(['/capabilities','/openapi.json','/images/resume','/images/recovery/pending','/uploads','/uploads/{id}/chunks/{index}','/uploads/{id}/complete','/downloads/{id}/chunks/{index}'].includes(route))continue;
     const success=operation.responses[200];
@@ -123,6 +163,16 @@ export function openApi(capabilities) {
   UploadRequest:{oneOf:[uploadVariant('cover',limits.coverBytes,coverProperties.mimeType,['expectedRevision','mimeType']),uploadVariant('zip',limits.zipBytes,{const:'application/zip'},[])]},
   TransferDescriptor:{type:'object',additionalProperties:false,required:transferRequired,properties:{...transferProperties,complete:{const:true}}},
   DownloadManifest:{type:'object',additionalProperties:false,required:['download'],properties:{download:{type:'object',additionalProperties:false,required:[...transferRequired,'contentType','status','headers'],properties:{...transferProperties,contentType:{type:'string',minLength:1},status:{type:'integer',minimum:200,maximum:599},headers:{type:'object',additionalProperties:{type:'string'}}}}}},
+  Edit:{oneOf:[
+    variant('delete',{targetId:target.targetId,type:{enum:Object.keys(FIELDS)},path:{type:'string',minLength:1}},['targetId','type','path']),
+    variant('fill-description',{targetId:target.targetId,description:{type:'string',minLength:1,maxLength:100000}},['targetId','description']),
+    variant('fill-cover',{targetId:target.targetId,bytesBase64:coverProperties.bytesBase64,mimeType:coverProperties.mimeType,fileName:coverProperties.fileName},['targetId','mimeType','bytesBase64']),
+    variant('create',{type:{enum:['Timeline','MediaItem','BookMediaItem']},fields:fieldChoice},['type','fields']),
+    variant('create',{type:{const:'TimelineEntry'},parentId:target.targetId,fields:fieldChoice},['type','parentId','fields']),
+    variant('update',{targetId:target.targetId,fields:fieldChoice},['targetId','fields']),
+    variant('cover',{targetId:target.targetId,bytesBase64:coverProperties.bytesBase64,mimeType:coverProperties.mimeType,fileName:coverProperties.fileName},['targetId','mimeType','bytesBase64']),
+    variant('order',{timelineId:target.targetId,ids:{type:'array',minItems:1,maxItems:5000,uniqueItems:true,items:target.targetId}},['timelineId','ids']),
+  ]},
   Command:{oneOf:[
     variant('create',{type:{enum:Object.keys(FIELDS)},parentId:{type:'integer',minimum:1},fields:fieldChoice},['type','fields']),
     variant('update',{...target,fields:fieldChoice},['targetId','expectedRevision','fields']),

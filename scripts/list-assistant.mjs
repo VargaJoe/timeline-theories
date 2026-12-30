@@ -45,22 +45,88 @@ export async function connect(config, token, saveReceipt, options = {}) {
     }
   }
   const entries = async timelineId => (await list('entries', { timelineId })).sort((a,b) => a.Position - b.Position || a.Id - b.Id);
-  const resume = ({ planId, key }) => call('/plans/' + planId + '/apply', { method: 'POST', body: {}, idempotencyKey: key });
-  async function commit(commands) {
+  const direct = commands => {
+    if (!capabilities.operations?.includes('edits') || commands.length > 50 ||
+        Buffer.byteLength(JSON.stringify({ commands })) > 4 * 1024 * 1024) return false;
+    if (commands[0]?.action === 'order')
+      return commands.length === 1 && (commands[0].entries.length <= 50 || capabilities.edits?.orderBatches);
+    if (commands[0]?.action === 'delete')
+      return capabilities.edits?.deleteBatch && commands.every(c => c.action === 'delete' && c.type && c.path);
+    return commands.every(c => ['create', 'update', 'cover'].includes(c.action) &&
+      !(c.action === 'update' && c.fields?.Name !== undefined) && (!c.parentId || c.type === 'TimelineEntry'));
+  };
+  const resume = ({ planId, key, edits }) => call(edits ? '/edits' : '/plans/' + planId + '/apply',
+    { method: 'POST', body: {}, idempotencyKey: key });
+  async function commit(commands, { preview = false, fillMissing = false } = {}) {
     if (!commands.length) return [];
+    if (fillMissing && !preview && capabilities.edits?.fillMissing && commands.length > 1 && !direct(commands)) {
+      if (new Set(commands.map(c => c.targetId)).size !== commands.length)
+        throw new Error('Supply each fill target once.');
+      // Split on the command or JSON size limit. Each piece has its own receipt.
+      const middle = Math.ceil(commands.length / 2);
+      const first = await commit(commands.slice(0, middle), { fillMissing });
+      return first.concat(await commit(commands.slice(middle), { fillMissing }));
+    }
+    const immediate = !preview && (!fillMissing || capabilities.edits?.fillMissing) && direct(commands);
+    if (!immediate && commands.some(c => c.action === 'delete'))
+      throw new Error('Recycling requires a supported site and a separate batch of up to 50 typed paths.');
+    // A large DeleteBatch can outlive the repository transport timeout.
+    // Keep parent and child selections together for overlap validation.
+    if (immediate && commands[0].action === 'delete' && commands.length > 5 &&
+        commands.every(c => c.type === commands[0].type)) {
+      if (new Set(commands.map(c => c.targetId)).size !== commands.length)
+        throw new Error('Supply each delete target once.');
+      const deleted = [];
+      for (let i = 0; i < commands.length; i += 5)
+        deleted.push(...await commit(commands.slice(i, i + 5)));
+      return deleted;
+    }
+    if (immediate) {
+      const body = { commands: commands.map(command => {
+        if (fillMissing && command.action === 'update')
+          return { action: 'fill-description', targetId: command.targetId, description: command.fields.Description };
+        if (command.action === 'order') return { action: 'order', timelineId: command.timelineId, ids: command.entries.map(row => row.id) };
+        const fields = { ...command };
+        if (fillMissing && fields.action === 'cover') fields.action = 'fill-cover';
+        delete fields.expectedRevision;
+        return fields;
+      }) };
+      let pending = body.commands[0].ids?.length ?? 0;
+      for (;;) {
+        const key = randomUUID();
+        const result = await dispatch(commands, { planId: key, key, edits: true }, body);
+        if (result.remaining === undefined) return completedIds(result, commands);
+        if (body.commands[0].action !== 'order' || !Number.isSafeInteger(result.remaining) ||
+            result.remaining < 1 || result.remaining > pending - 50 || result.completed.length)
+          throw new Error('Inspect the saved order before continuing.');
+        pending = result.remaining;
+      }
+    }
     const plan = await call('/plans', { method: 'POST', body: { commands } });
     if (plan.repositoryWrites !== 0 || !plan.id || plan.counts.commands !== commands.length) throw new Error('Invalid preview.');
-    const receipt = { planId: plan.id, key: randomUUID() };
+    return completedIds(await dispatch(commands, { planId: plan.id, key: randomUUID() }), commands);
+  }
+  async function dispatch(commands, receipt, body) {
     await saveReceipt(receipt);
     let result;
-    try { result = await resume(receipt); }
+    try { result = body ? await call('/edits', { method: 'POST', body, idempotencyKey: receipt.key }) : await resume(receipt); }
     catch (error) {
       if (error.result?.planId === receipt.planId && Array.isArray(error.result.completed)) {
         await options.onComplete?.(error.result, commands);
       }
       throw error;
     }
-    if (!result.ok || result.completed.length !== commands.length) throw new Error('Inspect the saved plan before continuing.');
+    if (!result.ok || result.planId !== receipt.planId || !Array.isArray(result.completed) ||
+        (body && result.completed.some((item, index) => {
+          const command = commands[index], id = item?.result?.id;
+          return !command || item.index !== index || !Number.isSafeInteger(id) || id < 1 ||
+            (command.action === 'delete' && item.result.deleted !== true) ||
+            (command.action !== 'create' && id !== (command.timelineId ?? command.targetId));
+        }))) throw new Error('Inspect the saved receipt before continuing.');
+    return result;
+  }
+  async function completedIds(result, commands) {
+    if (result.completed.length !== commands.length) throw new Error('Inspect the saved receipt before continuing.');
     await options.onComplete?.(result, commands);
     return result.completed.map(item => item.result.id);
   }
@@ -101,7 +167,14 @@ export async function connect(config, token, saveReceipt, options = {}) {
     if (!mimeType) throw new Error('Unsupported cover.');
     return { mimeType, bytesBase64: bytes.toString('base64') };
   };
-  return { read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover };
+  async function progress(timelineId, changes) {
+    const route = '/progress/' + timelineId;
+    const { data } = await call(route);
+    if (changes === undefined) return data;
+    const result = await call(route, { method: 'POST', body: { expectedVersion: data.version, changes } });
+    return result.data;
+  }
+  return { direct, read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover, progress };
 }
 
 function filmYear(film) {
@@ -156,8 +229,9 @@ export async function createFilmClub(site, brief) {
   } }]);
   if (brief.cover) {
     const { mimeType, bytesBase64 } = brief.cover;
-    await site.commit([{ action: 'cover', targetId: timelineId, expectedRevision: (await site.read(timelineId)).revision,
-      mimeType, bytesBase64, fileName: 'club-cover' }]);
+    const command = { action: 'cover', targetId: timelineId, mimeType, bytesBase64, fileName: 'club-cover' };
+    if (!site.direct?.([command])) command.expectedRevision = (await site.read(timelineId)).revision;
+    await site.commit([command]);
   }
   await site.commit(brief.sessions.map(({ film, notes }, index) => ({
     action: 'create', type: 'TimelineEntry', parentId: timelineId, fields: {
