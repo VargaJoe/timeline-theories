@@ -47,7 +47,7 @@ body { margin: 0; }
 }
 .tt-bar a { text-decoration: none; color: inherit; }
 .tt-brand { font-size: 1.18rem; font-weight: 750; letter-spacing: -.05em; gap: 9px; min-height: 68px; }
-.tt-brand svg { flex: none; color: var(--tt-accent); }
+.tt-brand img { flex: none; height: auto; }
 .tt-bar nav { gap: clamp(20px, 3vw, 40px); }
 .tt-bar nav a {
   display: grid;
@@ -173,8 +173,6 @@ body { margin: 0; }
 }
 .tt-monogram::before { bottom: 69%; right: 12%; }
 .tt-monogram::after { top: 69%; left: 12%; }
-.tt-montage { position: absolute; inset: 11% 6%; display: flex; justify-content: center; gap: 2%; }
-.tt-montage > div { max-width: 32%; min-width: 0; border-radius: 5%; box-shadow: 0 4px 12px #0005; }
 .tt-caption { padding: 14px 0 2px; min-width: 0; }
 .tt-meta {
   display: flex;
@@ -215,7 +213,7 @@ body { margin: 0; }
   .tt-search { padding-inline: 10px; gap: 6px; }
   .tt-actions { margin-left: 0; }
   .tt-brand { font-size: 1.05rem; gap: 6px; }
-  .tt-brand svg { width: 26px; }
+  .tt-brand img { width: 32px; }
   .tt-status { margin: 10px 0 16px; }
   .tt-grid.tt-media { grid-template-columns: repeat(auto-fill, minmax(min(100%, 120px), 1fr)); gap: 18px 12px; }
   .tt-grid.tt-timeline { grid-template-columns: 1fr; gap: 0; }

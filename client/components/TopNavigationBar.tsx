@@ -8,10 +8,7 @@ export function TopNavigationBar() {
   return <header className="tt-header">
     <div className="tt-bar">
       <Link to="/timelines" className="tt-brand">
-        <svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="2.8" aria-hidden="true">
-          <path d="M2 23h6l6-14h9l-6 14h13" />
-          <circle cx="5" cy="9" r="2" /><circle cx="27" cy="9" r="2" />
-        </svg>
+        <img src="/timeline-mark.svg" width="38" height="38" alt="" />
         {siteConfig.siteTitle}
       </Link>
       <nav aria-label="Main">

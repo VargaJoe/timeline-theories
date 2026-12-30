@@ -155,10 +155,19 @@ try {
       assert.equal(await card.evaluate(node => node.matches(':hover')), true);
       assert.equal(await card.evaluate(node => getComputedStyle(node).zIndex), '20');
       const pose = await card.evaluate(node => {
-        const matrix = new DOMMatrixReadOnly(getComputedStyle(node.querySelector('.poster-fan__surface')).transform);
-        return { scale: matrix.a, skewX: matrix.b, skewY: matrix.c, lift: matrix.f };
+        const face = node.querySelector('.poster-fan__surface');
+        const matrix = new DOMMatrixReadOnly(getComputedStyle(face).transform);
+        const panel = node.querySelector('.poster-fan__panel').getBoundingClientRect();
+        const cover = node.parentElement.getBoundingClientRect();
+        return {
+          scale: matrix.a, skewX: matrix.b, skewY: matrix.c,
+          expanded: panel.width > node.getBoundingClientRect().width,
+          filled: face.clientWidth >= Math.floor(panel.width) && face.clientHeight >= Math.floor(cover.height),
+        };
       });
-      assert.ok(Math.abs(pose.scale - 1.035) < 0.001 && Math.abs(pose.skewX) < 0.001 && Math.abs(pose.skewY) < 0.001 && pose.lift < 0, 'hover raises and straightens the complete face');
+      assert.ok(pose.expanded && pose.filled, 'hover expands the artwork beyond its stable hit area and fills the panel');
+      assert.ok(Math.abs(pose.scale - 1.035) < 0.001 && Math.abs(pose.skewX) < 0.001 && Math.abs(pose.skewY) < 0.001,
+        'the artwork zooms without skewing');
     }
     hoverChecks.push({ count, reachableCards: targets.length }); await page.mouse.move(0, 0);
   }
