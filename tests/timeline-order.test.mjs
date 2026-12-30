@@ -8,6 +8,7 @@ const files = ['services/contentValues', 'services/timelineDetailReader', 'pages
 const source = files.map(file => fs.readFileSync(new URL('../client/' + file + '.ts', import.meta.url), 'utf8')
   .replace(/^import .* from .*;\r?$/gm, '')).join('\n');
 const fixture = [
+  fs.readFileSync(new URL('../client/domain/entry-order.mjs', import.meta.url), 'utf8'),
   "const timelinesPath = '/Timelines', mediaLibraryPath = '/MediaLibrary', safeName = name => name;",
   "const TIMELINE_ENTRY_CONTENT_TYPE = 'TimelineEntry', MEDIA_ITEM_CONTENT_TYPE = 'MediaItem', BOOK_CONTENT_TYPE = 'BookMediaItem';",
   'const captureOperationContext = () => () => {}, readPresentations = async () => new Map();',
