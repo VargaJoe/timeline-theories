@@ -36,3 +36,11 @@ Run `npm run local:check`, then `node scripts/m2-assistant-smoke.mjs --local-han
 ## Reader links and publication
 
 Open the timeline link and choose a view to share its order without saving changes. For an explicit publication request use `{"action":"publish","link":"https://localhost:8080/timelines/weekend-screenings"}`. The client checks anonymous access to the timeline, its visible occurrences, linked media and any stored binary timeline cover before enabling catalog inclusion. A private target requires the appropriate CMS permissions first. This operation never sets permissions. Verify the final link and artwork signed out, including any external or generated images. Removing the catalog listing leaves existing direct access unchanged. The local acceptance script grants read access only to its own disposable timeline as a separate fixture setup step.
+
+## Catalog tools
+
+Use `clone` with link, title and optional skipOptional. New entries share the original media, with independent positions and notes. The new copy starts unlisted under the target folder's permissions. It can reuse a URL cover. A binary timeline cover needs a separate artwork request. Inspect a partial copy before retrying.
+
+Use `group` with link, entryIds and fields, for example `{"ArcGroup":"Origins","IsOptional":true}`. Use `organize` with link, tags (an array of strings) and related (an array of timeline links). Omit a collection to preserve it. Send an empty array to clear it. Existing unstructured tags are retained. The editor exposes these actions under **Copy, group and link timelines**.
+
+The `catalog` action reports tags, inaccessible timeline references and missing custom covers across the caller's readable catalog. Inaccessible links can represent restricted content. Never remove them automatically. For an explicit `fill-covers` task provide only the selected lists with link, bytesBase64 and mimeType. Existing custom covers are skipped.

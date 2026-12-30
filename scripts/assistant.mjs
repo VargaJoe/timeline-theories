@@ -1,9 +1,45 @@
+import { bulkUpdateEntries, cloneTimeline, readCatalogTags, updateCatalogTags } from '../client/domain/catalog.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { connect, createFilmClub, order, update } from './list-assistant.mjs';
 
+function needsCover(row) {
+  return row.image?.state === 'legacy' && !row.CoverImageUrl && !(row.CoverImageBin?.Size > 0);
+}
+
 export async function execute(site, task) {
   switch (task.action) {
+    case 'catalog': {
+      const rows = await site.list('timelines');
+      const available = new Set(rows.map(row => row.Id));
+      return { inspected: rows.length, items: rows.map(row => {
+        const { links, tags } = readCatalogTags(row.Tags);
+        return { link: site.link(row), tags, unavailable: links.filter(id => !available.has(id)), needsCover: needsCover(row) };
+      }) };
+    }
+    case 'fill-covers': {
+      const commands = [];
+      for (const { link, bytesBase64, mimeType } of task.lists) {
+        const row = await site.lookup(link);
+        if (!needsCover(row)) continue;
+        commands.push({ action: 'cover', targetId: row.Id, expectedRevision: row.revision, bytesBase64, mimeType, fileName: 'timeline-cover' });
+      }
+      return { updated: await site.commit(commands) };
+    }
+    case 'clone': {
+      const row = await site.lookup(task.link);
+      const result = await cloneTimeline(site, row.Id, { title: task.title, skipOptional: task.skipOptional });
+      return { ...result, link: site.link(await site.read(result.timelineId)) };
+    }
+    case 'group': {
+      const row = await site.lookup(task.link);
+      return { updated: await bulkUpdateEntries(site, row.Id, task.entryIds, task.fields) };
+    }
+    case 'organize': {
+      const row = await site.lookup(task.link);
+      const links = task.related === undefined ? undefined : await Promise.all(task.related.map(async url => (await site.lookup(url)).Id));
+      return updateCatalogTags(site, row.Id, { tags: task.tags, links, expectedRevision: row.revision });
+    }
     case 'publish':
       return site.publish(task.link);
     case 'audit':

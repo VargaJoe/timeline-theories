@@ -20,6 +20,7 @@ import { TimelineEntryService } from '../services/timelineEntryService';
 import { deleteEditorContent, saveEditorOrder, directEditor, saveTimeline, UnconfirmedWrite } from '../services/snEditor';
 import { singleChoice } from '../services/contentValues';
 import { siteConfig } from '../configuration';
+import { CatalogTools } from '../components/CatalogTools';
 import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata } from './TimelineDetail';
 import { getCoverImageUrl, useTimelineBackground } from './timelineDetailDisplay';
 import type { TimelineHeader } from '../services/timelineDetailReader';
@@ -157,6 +158,7 @@ export default function TimelineEditorPage() {
   const [showBulkUpdateDialog, setShowBulkUpdateDialog] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [editTitle, setEditTitle] = useState('');
+  const [catalogRefresh, refreshCatalog] = useState(0);
   const [editVisible, setEditVisible] = useState(false);
   const [editDescription, setEditDescription] = useState('');
   const [editSortOrder, setEditSortOrder] = useState<'chronological' | 'release'>('chronological');
@@ -264,7 +266,7 @@ export default function TimelineEditorPage() {
     };
     loadTimeline();
     return () => { cancelled = true; };
-  }, [timelineName, timelinePath, canRead, readContext, editorReader]);
+  }, [timelineName, timelinePath, canRead, readContext, editorReader, catalogRefresh]);
 
   const toggleReorderMode = async () => {
     if (!timeline || savingOrder || deletingEntry || deletingTimeline) return;
@@ -806,6 +808,10 @@ export default function TimelineEditorPage() {
         padding: '0 20px 24px 20px'
       }}>
         <TimelineIntro description={editMode ? undefined : timeline.description} />
+        {!editMode && !reorderMode && !entriesLoading && (
+          <CatalogTools timelineId={Number(timeline.id)} title={timeline.displayName} entries={entries}
+            refresh={() => refreshCatalog(previous => previous + 1)} />
+        )}
 
         {reorderMode && (
           <div style={{

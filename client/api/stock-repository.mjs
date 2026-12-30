@@ -114,7 +114,7 @@ export class StockRepository extends Repository {
       for (const setting of schema.FieldSettings) if (typeof setting.Name === 'string' && !fields.has(setting.Name)) fields.set(setting.Name, setting);
       current = schema.ParentTypeName;
     }
-    const required = [...HEADERS, ...STAMPS, ...FIELDS[type].filter(name=>!OPTIONAL_FIELDS.has(name)), ...(COVER_TYPES.has(type) ? ['CoverImageBin'] : [])];
+    const required = [...HEADERS, ...STAMPS, ...FIELDS[type].filter(name=>!OPTIONAL_FIELDS.has(name) && !(type === 'Timeline' && name === 'Tags')), ...(COVER_TYPES.has(type) ? ['CoverImageBin'] : [])];
     if (required.some(name => !fields.has(name))) fail('backend_schema_mismatch', 'The repository schema does not support the complete application contract.', 503);
     return { ...root, FieldSettings: [...fields.values()] };
   }
