@@ -210,7 +210,9 @@ async function smoke() {
     await editor.page.waitForURL(url => url.origin === FRONTEND); await editor.page.getByRole('button', { name: /Logout/ }).waitFor();
   }
   async function timelinePanel() {
-    await goto(editor.page, '/timelines/' + timeline.Name); await editor.page.getByTitle('Edit Timeline', { exact: true }).click();
+    await goto(editor.page, '/timelines/' + timeline.Name); await editor.page.getByRole('button', { name: 'Edit mode', exact: true }).click();
+    await editor.page.getByTitle('Edit Timeline', { exact: true }).click();
+    await editor.page.getByRole('button', { name: 'Edit images', exact: true }).click();
     const panel = editor.page.locator('section.image-editor').filter({ has: editor.page.getByRole('heading', { name: 'List cover', exact: true }) });
     await panel.getByRole('button', { name: 'Generate preview', exact: true }).waitFor(); await panel.locator('input[type="checkbox"]').nth(9).waitFor(); return panel;
   }

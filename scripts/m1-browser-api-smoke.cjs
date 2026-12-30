@@ -91,6 +91,7 @@ async function smoke() {
   const reloadTimeline = async () => {
     await page.goto(FRONTEND + '/timelines/' + timeline.Name);
     await page.getByText(timeline.DisplayName, { exact: true }).waitFor({ timeout: 60000 });
+    await page.getByRole('button', { name: 'Edit mode', exact: true }).click();
     await page.getByTitle('Edit Entry', { exact: true }).nth(1).waitFor({ timeout: 60000 });
     assert.equal(await page.getByTitle('Edit Entry', { exact: true }).count(), 2);
   };
@@ -151,6 +152,7 @@ async function smoke() {
     await page.getByRole('button', { name: /Logout/ }).waitFor({ timeout: 60000 });
     assert.equal(rawMutations.length, 0, 'Login sent raw repository mutation requests'); assert.equal(externalOrigins.length, 0, 'Login requested a blocked external origin');
     await reloadTimeline(); await page.reload();
+    await page.getByRole('button', { name: 'Edit mode', exact: true }).click();
     await page.getByTitle('Edit Entry', { exact: true }).nth(1).waitFor({ timeout: 60000 });
     record('Actual Chromium Editor authenticates through SNAuth and reloads the exact native-created occurrences', { rawRepositoryMutations: rawMutations.length });
 
@@ -309,6 +311,7 @@ async function smoke() {
       const recovered = await recoveredCompletion; assert.equal(recovered.response.status(), 200);
       const receipt = await recovered.response.json(); assert.equal(receipt.ok, true); assert.equal(receipt.completed.length, 1); assert.equal(receipt.completed[0].result.id, droppedReceipt.id);
       await page.waitForURL(url => url.origin === FRONTEND && url.pathname === '/timelines/' + timeline.Name, { timeout: 60000 });
+      await page.getByRole('button', { name: 'Edit mode', exact: true }).click();
       await page.getByTitle('Edit Entry', { exact: true }).nth(2).waitFor({ timeout: 60000 }); assert.equal(await page.getByTitle('Edit Entry', { exact: true }).count(), 3);
       assert.equal(nativePlans.length, creationPlanMark + 1); assert.equal(nativeApplies.length, creationApplyMark + 2);
       const [originalApply, retryApply] = nativeApplies.slice(creationApplyMark);
@@ -335,6 +338,7 @@ async function smoke() {
     const deliberateSnapshot = assertCreatedOwnership(await read(deliberateReceipt.completed[0].result.id)); await assertRepositoryCreation(deliberateSnapshot);
     assert.notEqual(deliberateSnapshot.Id, droppedReceipt.id); assert.notEqual(deliberateSnapshot.Name, droppedReceipt.snapshot.Name);
     await page.waitForURL(url => url.origin === FRONTEND && url.pathname === '/timelines/' + timeline.Name, { timeout: 60000 });
+    await page.getByRole('button', { name: 'Edit mode', exact: true }).click();
     await page.getByTitle('Edit Entry', { exact: true }).nth(3).waitFor({ timeout: 60000 }); assert.equal(await page.getByTitle('Edit Entry', { exact: true }).count(), 4);
     assert.equal(nativeApplies.length, deliberateMark + 1); assert.equal(nativePlans.length, deliberatePlanMark + 1);
     assert.notEqual(nativeApplies[deliberateMark].path, nativeApplies[creationApplyMark].path); assert.ok(nativeApplies[deliberateMark].key !== nativeApplies[creationApplyMark].key, 'A deliberate new form must use a fresh idempotency key.');

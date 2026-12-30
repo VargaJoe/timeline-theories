@@ -13,8 +13,9 @@ import { addTimeline, directEditor, UnconfirmedWrite } from '../services/snEdito
 
 export const TimelineCreateForm: React.FC = () => {
   const [name, setName] = useState('');
+  const customName = useRef(false);
   const creation = useRef(new NativeCreationIntent());
-  const [displayName, setDisplayName] = useState('');  
+  const [displayName, setDisplayName] = useState('');
   const [description, setDescription] = useState('');
   const [sortOrder, setSortOrder] = useState<'chronological' | 'release'>('chronological');
   const [timelineType, setTimelineType] = useState<'chronological' | 'publisher-series'>('chronological');
@@ -31,12 +32,12 @@ export const TimelineCreateForm: React.FC = () => {
     if (!canCreate || loading || unconfirmed) return;
     const checkContext = captureOperationContext();
     setError('');
-    if (!name.trim()) {
+    if (!displayName.trim()) {
       setError('Title is required');
       return;
     }
     if (name.trim().length < 3) {
-      setError('Title must be at least 3 characters long');
+      setError('Use at least three characters for the URL name.');
       return;
     }
     setLoading(true);
@@ -60,142 +61,43 @@ export const TimelineCreateForm: React.FC = () => {
     }
   };
 
-  return (
-    <div style={{ maxWidth: 400, margin: '0 auto' }}>
-      <p style={{ color: '#6c757d' }}>Create the timeline first, then import from its page.</p>
-        <form onSubmit={handleSubmit} style={{
-          background: '#fff',
-          borderRadius: 12,
-          boxShadow: '0 2px 12px rgba(0,0,0,0.1)',
-          padding: 32,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 16
-        }}>
-          <h2 style={{ textAlign: 'center', marginBottom: 24, color: '#2a4d8f' }}>Create New Timeline</h2>
-
-          <div>
-            <label style={{ display: 'block', marginBottom: 4, fontWeight: 500 }}>Title *</label>
-            <input
-              value={displayName}
-              onChange={e => setDisplayName(e.target.value)}
-              placeholder="Enter timeline title..."
-              required
-              style={{
-                width: '100%',
-                padding: '12px 14px',
-                borderRadius: 6,
-                border: '1px solid #ccc',
-                fontSize: 16,
-                boxSizing: 'border-box'
-              }}
-            />
-          </div>
-          <div>
-            <label style={{ display: 'block', marginBottom: 4, fontWeight: 500 }}>Url *</label>
-            <input
-              value={name}
-              onChange={e => setName(e.target.value)}
-              placeholder="Enter timeline url slug..."
-              required
-              style={{
-                width: '100%',
-                padding: '12px 14px',
-                borderRadius: 6,
-                border: '1px solid #ccc',
-                fontSize: 16,
-                boxSizing: 'border-box'
-              }}
-            />
-          </div>
-          <div>
-            <label style={{ display: 'block', marginBottom: 4, fontWeight: 500 }}>Description (HTML supported)</label>
-            <ReactQuill
-              value={description}
-              onChange={setDescription}
-              theme="snow"
-              style={{
-                width: '100%',
-                minHeight: 80,
-                marginBottom: 8,
-                background: '#fff',
-                borderRadius: 6,
-                border: '1px solid #ccc',
-                fontSize: 16,
-                boxSizing: 'border-box',
-                color: '#222',
-              }}
-              className="quill-editor-dark"
-            />
-          </div>
-          <div>
-            <label style={{ display: 'block', marginBottom: 4, fontWeight: 500 }}>Sort Order</label>
-            <select
-              value={sortOrder}
-              onChange={e => setSortOrder(e.target.value as 'chronological' | 'release')}
-              style={{
-                width: '100%',
-                padding: '12px 14px',
-                borderRadius: 6,
-                border: '1px solid #ccc',
-                fontSize: 16,
-                boxSizing: 'border-box'
-              }}
-            >
-              <option value="chronological">Chronological Order</option>
-              <option value="release">Release Order</option>
-            </select>
-          </div>
-          <div>
-            <label style={{ display: 'block', marginBottom: 4, fontWeight: 500 }}>Timeline Type</label>
-            <select
-              value={timelineType}
-              onChange={e => setTimelineType(e.target.value as 'chronological' | 'publisher-series')}
-              style={{
-                width: '100%',
-                padding: '12px 14px',
-                borderRadius: 6,
-                border: '1px solid #ccc',
-                fontSize: 16,
-                boxSizing: 'border-box'
-              }}
-            >
-              <option value="chronological">Chronological</option>
-              <option value="publisher-series">Publisher Series</option>
-            </select>
-          </div>
-          <button
-            type="submit"
-            disabled={loading || unconfirmed || !canCreate}
-            style={{
-              background: loading || !canCreate ? '#6c757d' : '#2a4d8f',
-              color: '#fff',
-              border: 'none',
-              borderRadius: 6,
-              padding: '14px 0',
-              fontSize: 16,
-              fontWeight: 600,
-              cursor: loading || !canCreate ? 'not-allowed' : 'pointer',
-              marginTop: 8,
-              transition: 'background-color 0.2s'
-            }}
-          >
-            {loading || !canCreate ? 'Creating Timeline...' : 'Create Timeline'}
-          </button>
-          {error && (
-            <div style={{ 
-              color: '#721c24', 
-              backgroundColor: '#f8d7da',
-              border: '1px solid #f5c6cb',
-              borderRadius: 4,
-              padding: '12px',
-              textAlign: 'center',
-              fontSize: 14
-            }}>
-              {error}
-            </div>
-          )}
-        </form>
+  return <form className="tt-panel tt-stack" onSubmit={handleSubmit}>
+    <label className="tt-field">Title
+      <input value={displayName} onChange={event => {
+        const value = event.target.value;
+        setDisplayName(value);
+        if (!customName.current) setName(value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, ''));
+      }} placeholder="Enter timeline title..." required />
+    </label>
+    <label className="tt-field">URL name
+      <input value={name} onChange={event => { customName.current = true; setName(event.target.value); }}
+        placeholder="Enter timeline url slug..." required minLength={3} />
+      <small>/timelines/{name || '…'}</small>
+    </label>
+    <div className="tt-fields">
+      <label className="tt-field">Sort order
+        <select value={sortOrder} onChange={event => setSortOrder(event.target.value === 'release' ? 'release' : 'chronological')}>
+          <option value="chronological">Chronological</option>
+          <option value="release">Release order</option>
+        </select>
+      </label>
+      <label className="tt-field">Timeline type
+        <select value={timelineType} onChange={event => setTimelineType(event.target.value === 'publisher-series' ? 'publisher-series' : 'chronological')}>
+          <option value="chronological">Chronological</option>
+          <option value="publisher-series">Publisher series</option>
+        </select>
+      </label>
     </div>
-  );
+    <div className="tt-field">Description
+      <ReactQuill value={description} onChange={setDescription} theme="snow" />
+    </div>
+    {error && <p role="alert">{error}</p>}
+    <div className="tt-row">
+      <button className="tt-button tt-primary" type="submit" disabled={loading || unconfirmed || !canCreate}>
+        {loading ? 'Creating timeline…' : 'Create Timeline'}
+      </button>
+      <button className="tt-button" type="button" disabled={loading} onClick={() => navigate('/timelines')}>Cancel</button>
+    </div>
+  </form>;
 };

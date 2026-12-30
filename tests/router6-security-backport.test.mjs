@@ -176,7 +176,6 @@ test('actual dynamic navigation callsites encode content names before real Route
     'pages/TimelineDetail.tsx': 2,
     'pages/Reader.tsx': 1,
     'pages/MediaItemViewPage.tsx': 1,
-    'pages/TimelineEditorPage.tsx': 4,
     'pages/TimelineListPage.tsx': 1,
   };
   const routes = [];

@@ -1,1166 +1,261 @@
-import { routeSegment } from '../routeSegment.mjs';
-import { lazy, Suspense, useState, useEffect, useRef } from 'react';
-import ReactQuill from 'react-quill';
-import 'react-quill/dist/quill.snow.css';
-import { BulkUpdateDialog } from '../components/BulkUpdateDialog';
-import { TraktImportDialog } from '../components/TraktImportDialog';
-import { TimelineEntryEditModal } from '../components/TimelineEntryEditModal';
-import { PageHeader } from '../components/PageHeader';
-import { MEDIA_ITEM_CONTENT_TYPE, TIMELINE_ENTRY_CONTENT_TYPE } from '../contentTypes';
-import { DragDropContext, Droppable, Draggable } from 'react-beautiful-dnd';
-import { useParams, Link } from 'react-router-dom';
-import { LazyImage } from '../components/LazyImage';
-import { mediaLibraryPath, timelinesPath } from '../projectPaths';
-import { reader, coordinatedReader, assertOperations, captureOperationContext, patchContentWithRevision, type Operation } from '../services/sensenet';
-import { usePermissions, usePermissionState } from '../hooks/usePermissions';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
+import { CatalogTools } from '../components/CatalogTools';
+import { PortableTools } from '../components/PortableTools';
 import { PermissionContent } from '../components/PermissionContent';
 import { PermissionUnavailable } from '../components/PermissionUnavailable';
-import { useSharedAuth } from '../context/useSharedAuth';
-import { TimelineEntryService } from '../services/timelineEntryService';
-import { deleteEditorContent, saveEditorOrder, directEditor, saveTimeline, UnconfirmedWrite } from '../services/snEditor';
+import { TimelineEntryEditModal } from '../components/TimelineEntryEditModal';
+import { MEDIA_ITEM_CONTENT_TYPE, TIMELINE_ENTRY_CONTENT_TYPE } from '../contentTypes';
+import { usePermissionState, usePermissions } from '../hooks/usePermissions';
+import { mediaLibraryPath, timelinesPath } from '../projectPaths';
+import { readPresentations } from '../services/cardReader';
 import { singleChoice } from '../services/contentValues';
-import { siteConfig } from '../configuration';
-import { PortableTools } from '../components/PortableTools';
-import { CatalogTools } from '../components/CatalogTools';
-import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata } from './TimelineDetail';
-import { getCoverImageUrl, useTimelineBackground } from './timelineDetailDisplay';
+import { assertOperations, captureOperationContext, coordinatedReader, reader } from '../services/sensenet';
+import { deleteEditorContent, directEditor } from '../services/snEditor';
 import type { TimelineHeader } from '../services/timelineDetailReader';
+import { TimelineEntryService, type TimelineEntry } from '../services/timelineEntryService';
 import type { Timeline } from '../services/timelineService';
-import type { TimelineEntry } from '../services/timelineEntryService';
+import { EditorDetails } from './EditorDetails';
+import { EditorExchange } from './EditorExchange';
+import { EditorOrder } from './EditorOrder';
+import { OccurrenceList, ReaderCover } from './Reader';
+import { BackToTimelines } from './TimelineNavigation';
+import { orderLabels, resolveOrder, visibleEntries } from './timelineOrder';
+import './editor.css';
 
-const ImagePresentationEditor = lazy(() => import('../components/ImagePresentationEditor').then(module => ({ default: module.ImagePresentationEditor })));
+const EntryPicker = lazy(() => import('./TimelineEntryCreatePage').then(module => ({ default: module.EntryPicker })));
+const TraktImport = lazy(() => import('../components/TraktImportDialog').then(module => ({ default: module.TraktImportDialog })));
+const BulkUpdate = lazy(() => import('../components/BulkUpdateDialog').then(module => ({ default: module.BulkUpdateDialog })));
 
-function entryReadOperations(entry: TimelineEntry): Operation[] {
-  return [{ target: entry.id, action: 'read' }, ...(entry.mediaItem ? [{ target: entry.mediaItem.Id, action: 'read' as const }] : [])];
-}
-
-// Type definitions for react-beautiful-dnd to avoid TypeScript any warnings
-interface DropResult {
-  destination?: {
-    index: number;
-    droppableId: string;
-  } | null;
-  source: {
-    index: number;
-    droppableId: string;
-  };
-}
-
-interface DraggableProvided {
-  innerRef: (element: HTMLElement | null) => void;
-  draggableProps: Record<string, unknown>;
-  dragHandleProps: Record<string, unknown>;
-}
-
-interface DraggableStateSnapshot {
-  isDragging: boolean;
-}
-
-interface DroppableProvided {
-  innerRef: (element: HTMLElement | null) => void;
-  droppableProps: Record<string, unknown>;
-  placeholder: React.ReactElement;
-}
+type Panel = 'entries' | 'details' | 'add' | 'order' | 'tools';
+type Data = { timeline: Timeline; entries: TimelineEntry[] };
 
 export default function TimelineEditorPage() {
-  const auth = useSharedAuth();
+  const { id } = useParams();
+  const path = timelinesPath + '/' + id;
+  const read = usePermissionState(id ? [{ target: path, action: 'read' }] : []);
+  const [data, setData] = useState<Data>();
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [reload, setReload] = useState(0);
 
-  const [exchangeError, setExchangeError] = useState('');
-  // Export handler
-  const [isExporting, setIsExporting] = useState(false);
-  const handleExportTimeline = async () => {
-    if (!auth.isAuthenticated || !timeline) return;
-    const checkContext = captureOperationContext();
-    const parentPath = `${timelinesPath}/${timeline.name}`;
+  function refresh(message = '') {
+    setNotice(message);
+    setError('');
+    setData(undefined);
+    setReload(value => value + 1);
+  }
 
-    setExchangeError('');
-    setIsExporting(true);
-    try {
-      const { exportTimelineAsZip } = await import('../services/timelineExportService');
-      checkContext();
-      const result = await exportTimelineAsZip(
-        Number(timeline.id),
-        timeline.name,
-        parentPath
-      );
-      checkContext();
-
-      // Trigger ZIP download
-      const url = URL.createObjectURL(result.blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = result.filename;
-      link.click();
-      setTimeout(() => {
-        URL.revokeObjectURL(url);
-      }, 100);
-
-      console.log(`[TimelineEditorPage] Export complete. Skipped images: ${result.skippedImagesCount}`);
-    } catch (err) {
-      setExchangeError(err instanceof Error ? err.message : 'Failed to export timeline.');
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
-  // Import handler
-  const [isImporting, setIsImporting] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const handleImportTimeline = async (file: File) => {
-    if (!timeline) return;
-    const checkContext = captureOperationContext();
-    const parentPath = `${timelinesPath}/${timeline.name}`;
-
-    setExchangeError('');
-    setIsImporting(true);
-    try {
-      const { prepareTimelineImport } = await import('../services/timelineImportService');
-      const plan = await prepareTimelineImport(file, Number(timeline.id), parentPath);
-      checkContext();
-      const result = await plan.execute();
-
-      console.log(`[TimelineEditorPage] Import complete. Created: ${result.entriesCreated}, Updated: ${result.entriesUpdated}, Skipped: ${result.entriesSkipped}`);
-
-      // Reload entries after import
-      setEntriesLoading(true);
-      const entries = await TimelineEntryService.listTimelineEntries(Number(timeline.id), parentPath, timeline.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader);
-      checkContext();
-      setEntries(entries);
-    } catch (err) {
-      console.error('Import error:', err);
-      setError(err instanceof Error ? err.message : 'Failed to import timeline.');
-    } finally {
-      setEntriesLoading(false);
-      setIsImporting(false);
-    }
-  };
-
-  const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      handleImportTimeline(file);
-    }
-  };
-
-  const { id: timelineName } = useParams<{ id: string }>();
-
-  console.log('[TimelineEditorPage] Component mounted with timelineName:', timelineName);
-
-  const [timeline, setTimeline] = useState<Timeline | null>(null);
-  const [entries, setEntries] = useState<TimelineEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const backgroundImageUrl = useTimelineBackground();
-  const [entriesLoading, setEntriesLoading] = useState(false);
-  const [entriesError] = useState<string | null>(null);
-  const [reorderMode, setReorderMode] = useState(false);
-  const [pendingOrder, setPendingOrder] = useState<TimelineEntry[] | null>(null);
-  const [showBulkUpdateDialog, setShowBulkUpdateDialog] = useState(false);
-  const [editMode, setEditMode] = useState(false);
-  const [editTitle, setEditTitle] = useState('');
-  const [catalogRefresh, refreshCatalog] = useState(0);
-  const [editVisible, setEditVisible] = useState(false);
-  const [editDescription, setEditDescription] = useState('');
-  const [editSortOrder, setEditSortOrder] = useState<'chronological' | 'release'>('chronological');
-  const [editLoading, setEditLoading] = useState(false);
-  const [savingOrder, setSavingOrder] = useState(false);
-  const [deletingTimeline, setDeletingTimeline] = useState(false);
-  const [deletingEntry, setDeletingEntry] = useState(false);
-  const [unconfirmed, setUnconfirmed] = useState(false);
-  const [showImageTools, setShowImageTools] = useState(false);
-  const [editError, setEditError] = useState('');
-  const [showEntryEditModal, setShowEntryEditModal] = useState(false);
-  const [editingEntry, setEditingEntry] = useState<TimelineEntry | null>(null);
-  const [loadedContext, setLoadedContext] = useState('');
-
-  const editorReader = directEditor() ? reader : coordinatedReader;
-  const timelinePath = timelineName ? `${timelinesPath}/${timelineName}` : '';
-  const readContext = JSON.stringify([timelinePath, auth.accessToken, auth.user?.Id, auth.user?.sub]);
-  const readPermission = usePermissionState(timelinePath ? [{ target: timelinePath, action: 'read' }] : []);
-  const canRead = readPermission === 'allowed';
-  const canCreateEntry = usePermissions(timelinePath ? [{ target: timelinePath, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE }] : []);
-  const reorderOperations: Operation[] = entries.map(entry => ({ target: entry.id, action: 'update' }));
-  const canReorder = usePermissions(reorderOperations);
-  const mediaTargets = [...new Set(entries.flatMap(entry => entry.mediaItem ? [entry.mediaItem.Id] : []))].map(Id => ({ Id }));
-  const mediaUpdateOperations: Operation[] = mediaTargets.map(({ Id }) => ({ target: Id, action: 'update' }));
   useEffect(() => {
-    if (!canReorder) { setReorderMode(false); setPendingOrder(null); }
-  }, [canReorder]);
-
-  // Load timeline data
-  useEffect(() => {
-    console.log('[TimelineEditorPage] useEffect triggered, timelineName:', timelineName);
-    if (!timelineName || !canRead) {
-      console.log('[TimelineEditorPage] No timelineName, returning early');
-      return;
+    if (!id || read !== 'allowed') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function load() {
+      const client = directEditor() ? reader : coordinatedReader;
+      const { d } = await client.load<TimelineHeader & { revision?: string; image?: Timeline['image'] }>({
+        idOrPath: path, requestInit: { signal },
+        oDataOptions: {
+          metadata: 'no',
+          select: ['Id', 'Name', 'Type', 'Path', 'DisplayName', 'Description', 'SortOrder', 'CreationDate', 'IsVisible', 'TimelineType', 'CoverImageUrl'],
+        },
+      });
+      signal.throwIfAborted();
+      if (d.Type !== 'Timeline' || d.Path.toLowerCase() !== path.toLowerCase()) throw new Error('Timeline unavailable.');
+      const timelineType = singleChoice(d.TimelineType) || 'chronological';
+      const [entries, image] = await Promise.all([
+        TimelineEntryService.listTimelineEntries(d.Id, d.Path, timelineType === 'publisher-series' ? 'publication-date' : 'position', client),
+        directEditor() ? readPresentations([d], 'timeline', signal).then(images => images.get(d.Id)).catch(() => undefined) : d.image,
+      ]);
+      if (!signal.aborted) setData({ entries, timeline: {
+        id: String(d.Id), name: d.Name, displayName: d.DisplayName || d.Name, description: d.Description,
+        sort_order: singleChoice(d.SortOrder)?.toLowerCase() === 'release' ? 'release' : 'chronological',
+        timelineType, created_at: d.CreationDate, isVisible: d.IsVisible === true,
+        coverImageUrl: d.CoverImageUrl, image, revision: d.revision,
+      } });
     }
+    void load().catch(() => { if (!signal.aborted) setError('Could not load this timeline for editing.'); });
+    return () => controller.abort();
+  }, [id, path, read, reload]);
 
-    let cancelled = false;
-    const loadTimeline = async () => {
-      try {
-        setLoading(true);
-        setExchangeError('');
-        setError(null);
-        setEntries([]);
-        const parentPath = timelinePath;
-        const result = await editorReader.load<TimelineHeader & { CoverImageUrl?: string; image?: Timeline['image'] }>({
-          idOrPath: parentPath,
-          oDataOptions: {
-            metadata: 'no',
-            select: ['Id', 'Name', 'DisplayName', 'Description', 'SortOrder', 'CreationDate', 'IsVisible', 'TimelineType'],
-          },
-        });
-        if (cancelled) return;
-        const sortOrder = singleChoice(result.d.SortOrder)?.trim().toLowerCase() === 'release' ? 'release' : 'chronological';
-        const timelineData = {
-          id: String(result.d.Id),
-          revision: typeof result.d.revision === 'string' ? result.d.revision : undefined,
-          name: timelineName,
-          displayName: result.d.DisplayName,
-          description: result.d.Description || '',
-          sort_order: sortOrder,
-          created_at: result.d.CreationDate,
-          isVisible: typeof result.d.IsVisible === 'boolean' ? result.d.IsVisible : false,
-          timelineType: singleChoice(result.d.TimelineType) || 'chronological',
-          coverImageUrl: result.d.CoverImageUrl,
-          image: result.d.image,
-        };
+  return <div className="tt-catalog tt-reader tt-editor">
+    <div className="tt-reading">
+      <BackToTimelines />
+      {read === 'unavailable' ? <PermissionUnavailable />
+        : read === 'denied' ? <p role="status">This timeline is unavailable with your current permissions.</p>
+        : error ? <p role="alert">{error} <button className="tt-button" onClick={() => refresh()}>Try again</button></p>
+        : !data || read !== 'allowed' ? <p role="status">Loading timeline…</p>
+        : <Workspace {...data} refresh={refresh} initialNotice={notice} />}
+    </div>
+  </div>;
+}
 
-        setTimeline(timelineData);
-        setEditTitle(result.d.DisplayName);
-        setEditDescription(result.d.Description || '');
-        setEditSortOrder(sortOrder);
-        // Load timeline entries and media items
-        setEntriesLoading(true);
-        try {
-          const entries = await TimelineEntryService.listTimelineEntries(Number(result.d.Id), parentPath, timelineData.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader);
-          if (cancelled) return;
-          setEntries(entries);
-          console.log(`[TimelineEditorPage] Successfully loaded ${entries.length} entries`);
-        } catch (entriesError) {
-          if (cancelled) return;
-          console.error('[TimelineEditorPage] Error loading entries:', entriesError);
-          setError('Failed to load timeline entries: ' + (entriesError instanceof Error ? entriesError.message : String(entriesError)));
-        } finally {
-          setEntriesLoading(false);
-        }
-      } catch (err) {
-        if (cancelled) return;
-        let message = 'Failed to load timeline';
-        if (err && typeof err === 'object') {
-          if ('message' in err && typeof err.message === 'string') {
-            message += ': ' + err.message;
-          } else if ('toString' in err && typeof err.toString === 'function') {
-            message += ': ' + err.toString();
-          }
-        }
-        console.error('Failed to load timeline:', err);
-        setError(message);
-        setEntriesLoading(false);
-      } finally {
-        if (!cancelled) {
-          setLoadedContext(readContext);
-          setLoading(false);
-        }
+function Workspace(props: Data & { refresh: (message?: string) => void; initialNotice: string }) {
+  const [timeline, setTimeline] = useState(props.timeline);
+  const [entries, setEntries] = useState(props.entries);
+  const [panel, setPanel] = useState<Panel>('entries');
+  const [notice, setNotice] = useState(props.initialNotice);
+  const [error, setError] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [selection, setSelection] = useState<number[]>([]);
+  const [editing, setEditing] = useState<TimelineEntry>();
+  const [bulk, setBulk] = useState(false);
+  const [trakt, setTrakt] = useState(false);
+  const [params] = useSearchParams();
+  const path = timelinesPath + '/' + timeline.name;
+  const timelineId = Number(timeline.id);
+  const publisher = timeline.timelineType === 'publisher-series';
+  const order = resolveOrder(params.get('order'), publisher);
+  const ordered = useMemo(() => visibleEntries(entries, order, publisher, true), [entries, order, publisher]);
+  const canAdd = usePermissions([{ target: path, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE }]);
+  const canEdit = usePermissions([{ target: timeline.id, action: 'update' }]);
+  const canReorder = usePermissions(entries.length > 1 ? entries.map(row => ({ target: row.id, action: 'update' })) : []);
+  const selected = new Set(selection);
+  const mediaTargets = [...new Set(entries.flatMap(row =>
+    selected.has(Number(row.id)) && row.mediaItem ? [row.mediaItem.Id] : []))].map(Id => ({ Id }));
+  const tools = { timelineId, entries, title: timeline.displayName, refresh: props.refresh };
+  const main = panel === 'entries';
+
+  function open(next: Panel, message = '') {
+    setError('');
+    setNotice(message);
+    setSelection([]);
+    setPanel(next);
+    setTrakt(false);
+  }
+  function close() { open('entries'); }
+
+  async function remove(entry?: TimelineEntry) {
+    const prompt = entry
+      ? 'Remove “' + (entry.mediaItem?.DisplayName || entry.displayName) + '” from this timeline? The shared media item will stay in the library.'
+      : 'Delete “' + timeline.displayName + '” and all its entries? Shared media stays in the library.';
+    if (deleting || !window.confirm(prompt)) return;
+    const check = captureOperationContext();
+    setDeleting(true);
+    setError('');
+    try {
+      if (directEditor()) {
+        await deleteEditorContent(entry
+          ? { id: Number(entry.id), type: 'TimelineEntry', path: entry.path }
+          : { id: timelineId, type: 'Timeline', path });
+      } else if (entry) {
+        await TimelineEntryService.deleteTimelineEntry(entry);
+      } else {
+        const { deleteTimeline } = await import('../services/timelineService');
+        await assertOperations([{ target: timeline.id, action: 'delete' }]);
+        check();
+        await deleteTimeline(timeline.id);
       }
-    };
-    loadTimeline();
-    return () => { cancelled = true; };
-  }, [timelineName, timelinePath, canRead, readContext, editorReader, catalogRefresh]);
-
-  const toggleReorderMode = async () => {
-    if (!timeline || savingOrder || deletingEntry || deletingTimeline) return;
-    const checkContext = captureOperationContext();
-    if (reorderMode && pendingOrder) {
-      try {
-        setSavingOrder(true);
-        let saved = pendingOrder;
-        if (directEditor()) {
-          if (pendingOrder.some((entry, index) => entry.id !== entries[index]?.id)) {
-            saved = await saveEditorOrder(timeline.name, pendingOrder);
-          }
-        } else await TimelineEntryService.updateEntryPositions(pendingOrder);
-        checkContext();
-        setEntries(saved);
-        setPendingOrder(null);
-      } catch (error) {
-        console.error('Error saving display order:', error);
-        setError(error instanceof UnconfirmedWrite ? 'Some positions may have been saved. Reload the timeline to check the order.' :
-          error instanceof Error ? error.message : 'Failed to save display order.');
-        return;
-      } finally { setSavingOrder(false); }
-    } else {
-      setPendingOrder([...entries]);
-    }
-    setReorderMode(!reorderMode);
-  };
-
-  const onDragEnd = (result: DropResult) => {
-    if (savingOrder || !result.destination || !pendingOrder) return;
-
-    const newEntries = Array.from(pendingOrder);
-    const [reorderedEntry] = newEntries.splice(result.source.index, 1);
-    newEntries.splice(result.destination.index, 0, reorderedEntry);
-
-    setPendingOrder(newEntries);
-  };
-
-  if (readPermission === 'checking') return <div role="status" style={{ padding: 24 }}>Checking access…</div>;
-  if (readPermission === 'unavailable') return <PermissionUnavailable />;
-  if (!canRead) return <div role="status" style={{ padding: 24 }}>This timeline is unavailable with your current permissions.</div>;
-
-  if (loading || loadedContext !== readContext) {
-    return (
-      <div style={{ padding: 24, textAlign: 'center' }}>
-        <div style={{ color: '#666' }}>Loading timeline...</div>
-      </div>
-    );
+      check();
+      if (!entry) { window.location.assign('/timelines'); return; }
+      setEntries(rows => rows.filter(row => row.id !== entry.id));
+      open('entries', 'Entry removed. The shared media item is unchanged.');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not confirm removal. Reload to check the list.');
+    } finally { setDeleting(false); }
   }
 
-  if (error) {
-    return (
-      <div style={{ padding: 24, textAlign: 'center' }}>
-        <div style={{ color: '#dc3545', marginBottom: 16 }}>{error}</div>
-        <Link
-          to="/timelines"
-          style={{
-            color: '#007bff',
-            textDecoration: 'none'
-          }}
-        >
-          ← Back to Timelines
-        </Link>
+  return <>
+    <header className="tt-intro">
+      <ReaderCover timeline={timeline} entries={entries} />
+      <div>
+        <div className="tt-meta">Editing <span>{entries.length} {entries.length === 1 ? 'entry' : 'entries'}</span></div>
+        <h1>{timeline.displayName}</h1>
+        <div className="tt-row tt-editor-info">
+          <span className="tt-label">{timeline.isVisible ? 'Listed' : 'Unlisted'}</span>
+          {panel === 'order' ? orderLabels.manual : orderLabels[order]}
+        </div>
       </div>
-    );
-  }
-
-  if (!timeline) {
-    return (
-      <div style={{ padding: 24, textAlign: 'center' }}>
-        <div style={{ color: '#666' }}>Timeline not found</div>
-        <Link
-          to="/timelines"
-          style={{
-            color: '#007bff',
-            textDecoration: 'none'
-          }}
-        >
-          ← Back to Timelines
-        </Link>
-      </div>
-    );
-  }
-
-  return (
-    <>
-      <style>{`
-        @keyframes spin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
-        }
-      `}</style>
-      <PageHeader
-        title={timeline.displayName || timeline.name || 'Timeline'}
-        subtitle="Timeline Entries"
-        backgroundImage={backgroundImageUrl || undefined}
-        overlayOpacity={siteConfig.headerOverlayOpacity}
-        showSiteTitle={false}
-      >
-        {/* Header Actions */}
-        {canRead && (
-          <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-            <PermissionContent operations={[{ target: timeline.id, action: 'update' }]} fallback={null}><button
-              disabled={editLoading}
-              onClick={() => {
-                if (!editMode) {
-                  setEditTitle(timeline.displayName);
-                  setEditVisible(!!timeline.isVisible);
-                  setEditDescription(timeline.description || '');
-                  setEditSortOrder(timeline.sort_order === 'release' ? 'release' : 'chronological');
-                  setShowImageTools(false);
-                  if (!unconfirmed) setEditError('');
-                }
-                setEditMode(m => !m);
-              }}
-              title={editMode ? 'Cancel Edit' : 'Edit Timeline'}
-              style={{
-                background: '#007bff',
-                color: '#fff',
-                border: 'none',
-                borderRadius: 8,
-                padding: '12px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                transition: 'all 0.2s ease',
-                boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.transform = 'translateY(-1px)';
-                e.currentTarget.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.transform = 'translateY(0)';
-                e.currentTarget.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
-              }}
-            >
-              <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-              </svg>
-            </button></PermissionContent>
-            <PermissionContent operations={[{ target: timeline.id, action: 'delete' }]} fallback={null}><button
-              onClick={async () => {
-                const checkContext = captureOperationContext();
-                if (!deletingTimeline && window.confirm('Are you sure you want to delete this timeline and its entries?')) {
-                  setDeletingTimeline(true);
-                  try {
-                    if (directEditor()) {
-                      await deleteEditorContent({ id: Number(timeline.id), type: 'Timeline', path: timelinePath });
-                    } else {
-                      await assertOperations([{ target: timeline.id, action: 'delete' }]);
-                      await import('../services/timelineService').then(({ deleteTimeline }) => { checkContext(); return deleteTimeline(timeline.id); });
-                    }
-                    checkContext();
-                    window.location.href = '/timelines';
-                  } catch (error) {
-                    alert(error instanceof Error ? error.message : 'Failed to delete timeline.');
-                    setDeletingTimeline(false);
-                  }
-                }
-              }}
-              disabled={deletingTimeline || savingOrder || deletingEntry} title="Delete Timeline"
-              style={{
-                background: '#dc3545',
-                color: '#fff',
-                border: 'none',
-                borderRadius: 8,
-                padding: '12px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                transition: 'all 0.2s ease',
-                boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.transform = 'translateY(-1px)';
-                e.currentTarget.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.transform = 'translateY(0)';
-                e.currentTarget.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
-              }}
-            >
-              <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 6h18M6 6v12a2 2 0 002 2h8a2 2 0 002-2V6" />
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 10v6m6-6v6" />
-              </svg>
-            </button></PermissionContent>
-            <PermissionContent operations={[{ target: timelinePath, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE }]} fallback={null}><Link
-              to={`/timelines/${routeSegment(timelineName)}/add-entry`}
-              title="Add Timeline Entry"
-              style={{
-                background: '#28a745',
-                color: '#fff',
-                padding: '12px',
-                borderRadius: 8,
-                textDecoration: 'none',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                transition: 'all 0.2s ease',
-                boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.transform = 'translateY(-1px)';
-                e.currentTarget.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.transform = 'translateY(0)';
-                e.currentTarget.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
-              }}
-            >
-              <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-              </svg>
-            </Link></PermissionContent>
-            <PermissionContent operations={reorderOperations} fallback={null}><button
-              disabled={savingOrder || deletingEntry || deletingTimeline} onClick={toggleReorderMode}
-              title={reorderMode ? 'Save New Order' : 'Reorder Entries'}
-              style={{
-                background: reorderMode ? '#dc3545' : '#6c757d',
-                color: '#fff',
-                border: 'none',
-                borderRadius: 8,
-                padding: '12px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                transition: 'all 0.2s ease',
-                boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.transform = 'translateY(-1px)';
-                e.currentTarget.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.transform = 'translateY(0)';
-                e.currentTarget.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
-              }}
-            >
-              <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4" />
-              </svg>
-            </button></PermissionContent>
-            <PermissionContent operations={mediaUpdateOperations} fallback={null}><button
-              onClick={() => setShowBulkUpdateDialog(true)}
-              title="Bulk Update Media Items"
-              style={{
-                background: '#fd7e14',
-                color: '#fff',
-                border: 'none',
-                borderRadius: 8,
-                padding: '12px',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                transition: 'all 0.2s ease',
-                boxShadow: '0 2px 4px rgba(0,0,0,0.1)'
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.transform = 'translateY(-1px)';
-                e.currentTarget.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.transform = 'translateY(0)';
-                e.currentTarget.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
-              }}
-            >
-              <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-              </svg>
-            </button></PermissionContent>
-            {auth.isAuthenticated && <button
-              onClick={handleExportTimeline}
-              disabled={isExporting}
-              title={isExporting ? "Exporting timeline..." : "Export Timeline (ZIP with TSV + Images)"}
-              style={{
-                background: isExporting ? '#6c757d' : '#17a2b8',
-                color: '#fff',
-                border: 'none',
-                borderRadius: 8,
-                padding: '12px',
-                cursor: isExporting ? 'not-allowed' : 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                transition: 'all 0.2s ease',
-                boxShadow: '0 2px 4px rgba(0,0,0,0.1)',
-                opacity: isExporting ? 0.7 : 1
-              }}
-              onMouseEnter={e => {
-                if (!isExporting) {
-                  e.currentTarget.style.transform = 'translateY(-1px)';
-                  e.currentTarget.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-                }
-              }}
-              onMouseLeave={e => {
-                if (!isExporting) {
-                  e.currentTarget.style.transform = 'translateY(0)';
-                  e.currentTarget.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
-                }
-              }}
-            >
-              {isExporting ? (
-                <>
-                  <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24" style={{ animation: 'spin 1s linear infinite' }}>
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                  </svg>
-                  <span style={{ marginLeft: 8 }}>Exporting...</span>
-                </>
-              ) : (
-                <>
-                  <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-                  </svg>
-                  <span style={{ marginLeft: 8 }}>Export Timeline</span>
-                </>
-              )}
-            </button>}
-            <PermissionContent operations={[{ target: timelinePath, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE }]} fallback={null}><label
-              title={isImporting ? "Importing timeline..." : "Import Timeline (ZIP with TSV + Images)"}
-              style={{
-                background: isImporting ? '#6c757d' : '#28a745',
-                color: '#fff',
-                border: 'none',
-                borderRadius: 8,
-                padding: '12px',
-                cursor: isImporting ? 'not-allowed' : 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                transition: 'all 0.2s ease',
-                boxShadow: '0 2px 4px rgba(0,0,0,0.1)',
-                margin: 0,
-                opacity: isImporting ? 0.7 : 1,
-                pointerEvents: isImporting ? 'none' : 'auto'
-              }}
-              onMouseEnter={(e) => {
-                if (!isImporting) {
-                  e.currentTarget.style.transform = 'translateY(-1px)';
-                  e.currentTarget.style.boxShadow = '0 4px 8px rgba(0,0,0,0.15)';
-                }
-              }}
-              onMouseLeave={(e) => {
-                if (!isImporting) {
-                  e.currentTarget.style.transform = 'translateY(0)';
-                  e.currentTarget.style.boxShadow = '0 2px 4px rgba(0,0,0,0.1)';
-                }
-              }}
-            >
-              {isImporting ? (
-                <>
-                  <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24" style={{ animation: 'spin 1s linear infinite' }}>
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                  </svg>
-                  <span style={{ marginLeft: 8 }}>Importing...</span>
-                </>
-              ) : (
-                <>
-                  <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
-                  </svg>
-                  <span style={{ marginLeft: 8 }}>Import Timeline</span>
-                </>
-              )}
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".zip"
-                style={{ display: 'none' }}
-                onChange={handleFileSelect}
-                disabled={isImporting}
-              />
-            </label></PermissionContent>
-            {auth.isAuthenticated && <PermissionContent operations={[
-              { target: timelinePath, action: 'create', contentType: TIMELINE_ENTRY_CONTENT_TYPE },
-              { target: mediaLibraryPath, action: 'create', contentType: MEDIA_ITEM_CONTENT_TYPE },
-            ]} fallback={null}><div title="Import from Trakt List" style={{ display: 'inline-block' }}>
-              <TraktImportDialog
-                timelineName={timeline.name}
-                onImportComplete={() => {
-                  setEntriesLoading(true);
-                  TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`, timeline.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader)
-                    .then(setEntries)
-                    .finally(() => setEntriesLoading(false));
-                }}
-              />
-            </div></PermissionContent>}
-          </div>
-        )}
-
-        {/* Edit Form in Header */}
-        {editMode && (<PermissionContent operations={[{ target: timeline.id, action: 'update' }]} fallback={null}>
-          <form
-            onSubmit={async e => {
-              e.preventDefault();
-              if (editLoading || unconfirmed) return;
-              const checkContext = captureOperationContext();
-              setEditError('');
-              setEditLoading(true);
-              try {
-                if (directEditor()) {
-                  const saved = await saveTimeline(timeline, editTitle, editDescription, editSortOrder, editVisible);
-                  checkContext();
-                  setTimeline(current => current?.id === saved.id ? { ...current, displayName: saved.displayName,
-                    description: saved.description, sort_order: saved.sort_order, isVisible: saved.isVisible, revision: saved.revision } : current);
-                  setEditMode(false);
-                  return;
-                }
-                if (!timeline.revision) throw new Error('Reload this timeline before editing; its content revision is unavailable.');
-                await assertOperations([{ target: timeline.id, action: 'update' }]);
-                checkContext();
-                const updated = await patchContentWithRevision<{ revision: string }>(`${timelinesPath}/${timelineName}`, {
-                    DisplayName: editTitle,
-                    Description: editDescription,
-                    SortOrder: editSortOrder,
-                    IsVisible: editVisible,
-                }, timeline.revision);
-                setTimeline(t => t ? { ...t, revision: updated.d.revision, displayName: editTitle, description: editDescription, sort_order: editSortOrder, isVisible: editVisible } : t);
-                setEditMode(false);
-              } catch (error) {
-                if (error instanceof UnconfirmedWrite) setUnconfirmed(true);
-                setEditError(error instanceof Error ? error.message : 'Failed to update timeline.');
-              } finally {
-                setEditLoading(false);
-              }
-            }}
-            style={{ marginTop: 24, background: 'rgba(255,255,255,0.95)', padding: 20, borderRadius: 12 }}
-          >
-            <div style={{ marginBottom: 12 }}>
-              <label style={{ fontWeight: 500, color: '#333', display: 'block', marginBottom: 4 }}>Title</label>
-              <input
-                type="text"
-                value={editTitle}
-                disabled={editLoading}
-                onChange={e => setEditTitle(e.target.value)}
-                required
-                style={{
-                  width: '100%',
-                  padding: 8,
-                  border: '1px solid #ddd',
-                  borderRadius: 4,
-                  boxSizing: 'border-box'
-                }}
-              />
-            </div>
-            <div style={{ marginBottom: 12 }}>
-              <label style={{ fontWeight: 500, color: '#333', display: 'block', marginBottom: 4 }}>Description (HTML supported)</label>
-              <ReactQuill
-                value={editDescription}
-                readOnly={editLoading}
-                onChange={(value, _, source) => { if (source === 'user') setEditDescription(value); }}
-                theme="snow"
-                style={{
-                  width: '100%',
-                  minHeight: 80,
-                  marginBottom: 8,
-                  background: '#fff',
-                  borderRadius: 4,
-                  border: '1px solid #ddd',
-                  color: '#222',
-                }}
-                className="quill-editor-dark"
-              />
-            </div>
-            <label style={{ display: 'block', marginBottom: 16 }}>
-              <input type="checkbox" checked={editVisible} onChange={event => setEditVisible(event.target.checked)} disabled={editLoading} />
-              List in the public catalog for visitors who already have read access
-            </label>
-            <div style={{ marginBottom: 16 }}>
-              <label style={{ fontWeight: 500, color: '#333', display: 'block', marginBottom: 4 }}>Sort Order</label>
-              <select
-                value={editSortOrder}
-                disabled={editLoading}
-                onChange={e => setEditSortOrder(e.target.value as 'chronological' | 'release')}
-                style={{
-                  width: '100%',
-                  padding: 8,
-                  border: '1px solid #ddd',
-                  borderRadius: 4,
-                  boxSizing: 'border-box'
-                }}
-              >
-                <option value="chronological">Chronological</option>
-                <option value="release">Release Order</option>
-              </select>
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button type="submit" disabled={editLoading || unconfirmed} style={{
-                background: '#007bff',
-                color: '#fff',
-                border: 'none',
-                borderRadius: 4,
-                padding: '8px 16px',
-                cursor: editLoading ? 'not-allowed' : 'pointer',
-                opacity: editLoading ? 0.6 : 1
-              }}>
-                {editLoading ? 'Saving...' : 'Save'}
-              </button>
-              <button type="button" disabled={editLoading} onClick={() => setEditMode(false)} style={{
-                background: '#6c757d',
-                color: '#fff',
-                border: 'none',
-                borderRadius: 4,
-                padding: '8px 16px',
-                cursor: 'pointer'
-              }}>
-                Cancel
-              </button>
-            </div>
-            {editError && (
-              <div style={{ color: '#dc3545', fontSize: 14, marginTop: 8 }}>
-                {editError}
-              </div>
-            )}
-          </form>
-        </PermissionContent>)}
-
-        {editMode && directEditor() && !showImageTools && <button type="button" onClick={() => setShowImageTools(true)}>Edit images</button>}
-        {editMode && (!directEditor() || showImageTools) && <PermissionContent operations={[{ target: timeline.id, action: 'update' }]} fallback={null}>
-          <Suspense fallback={<p role="status">Loading image tools…</p>}><ImagePresentationEditor ownerId={Number(timeline.id)} kind="timeline-composite" candidates={entries.flatMap(entry => entry.mediaItem && ['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'].includes(entry.mediaItem.CoverImageBin?.__mediaresource?.content_type || '') ? [{ id: entry.mediaItem.Id, title: entry.mediaItem.DisplayName || entry.displayName, url: `/api/v1/content/${entry.mediaItem.Id}/cover`, image: entry.mediaItem.image }] : [])} onSaved={owner => {
-            setTimeline(previous => previous ? { ...previous, revision: owner.revision, image: owner.image as Timeline['image'] } : previous);
-          }} /></Suspense>
+    </header>
+    {main && <div className="tt-view">
+      {canAdd && <button className="tt-button tt-primary" title="Add Timeline Entry" disabled={deleting} onClick={() => open('add')}>+ Add entry</button>}
+      {canEdit && <button className="tt-button" title="Edit Timeline" disabled={deleting} onClick={() => open('details')}>Timeline details</button>}
+      {canReorder && <button className="tt-button" title="Reorder Entries" disabled={deleting} onClick={() => open('order')}>
+        {order === 'manual' ? 'Reorder' : 'Edit curated order'}
+      </button>}
+      <button className="tt-button tt-editor-end" disabled={deleting} onClick={() => open('tools')}>More actions</button>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+    {notice && <p className="tt-notice" role="status">{notice}</p>}
+    {((panel === 'details' && !canEdit) || (panel === 'add' && !canAdd) || (panel === 'order' && !canReorder)) &&
+      <div className="tt-row">
+        <p role="status">This action is unavailable.</p>
+        <button className="tt-button" onClick={close}>Back to entries</button>
+      </div>}
+    {panel === 'details' && canEdit && <EditorDetails timeline={timeline} entries={entries} refresh={tools.refresh}
+      onCancel={close} onSaved={updated => { setTimeline(updated); open('entries', 'Timeline saved.'); }}
+      onCover={change => setTimeline(current => ({ ...current, ...change }))} />}
+    {panel === 'add' && canAdd && <section className="tt-panel tt-stack">
+      <h2>Add entry</h2>
+      <Suspense fallback={<p role="status">Loading media picker…</p>}>
+        <EntryPicker timelineName={timeline.name} initialPosition={entries.reduce((max, row) => Math.max(max, row.position), 0) + 1}
+          onCancel={close} onAdded={() => props.refresh('Entry added.')} />
+      </Suspense>
+    </section>}
+    {panel === 'order' && canReorder && <EditorOrder name={timeline.name}
+      entries={visibleEntries(entries, 'manual', true, true)} onCancel={close}
+      onSaved={rows => {
+        if (publisher) props.refresh('Curated order saved.');
+        else { setEntries(rows); open('entries', 'Curated order saved.'); }
+      }} />}
+    {panel === 'tools' && <section className="tt-stack">
+      <div className="tt-row"><h2>More actions</h2><button className="tt-button tt-editor-end" onClick={close}>Back to entries</button></div>
+      <CatalogTools {...tools} section="copy" />
+      <PortableTools timelineId={timelineId} />
+      <EditorExchange timeline={timeline} canImport={canAdd} onImported={props.refresh} />
+      {canAdd && <PermissionContent operations={[{ target: mediaLibraryPath, action: 'create', contentType: MEDIA_ITEM_CONTENT_TYPE }]} fallback={null}>
+        <details className="tt-panel tt-tool" onToggle={event => setTrakt(event.currentTarget.open)}>
+          <summary>Import from Trakt</summary>
+          {trakt && <Suspense fallback={<p role="status">Loading Trakt…</p>}>
+            <TraktImport timelineName={timeline.name} onImportComplete={() => props.refresh()} />
+          </Suspense>}
+        </details>
+      </PermissionContent>}
+      <PermissionContent operations={[{ target: timeline.id, action: 'delete' }]} fallback={null}>
+        <div className="tt-panel tt-row">
+          <button className="tt-button tt-danger" title="Delete Timeline" disabled={deleting} onClick={() => remove()}>Delete timeline</button>
+          <small>Removes the timeline and its entries. Shared media stays in the library.</small>
+        </div>
+      </PermissionContent>
+    </section>}
+    {main && !!selection.length && <section className="tt-panel tt-stack tt-selection">
+      <div className="tt-row">
+        <strong>{selection.length} selected</strong>
+        <button className="tt-text" onClick={() => setSelection([])}>Clear selection</button>
+        {!!mediaTargets.length && <PermissionContent operations={mediaTargets.map(({ Id }) => ({ target: Id, action: 'update' }))} fallback={null}>
+          <button className="tt-button tt-editor-end" title="Bulk Update Media Items" onClick={() => setBulk(true)}>Update shared media</button>
         </PermissionContent>}
-        <TimelineMetadata timeline={timeline} />
-      </PageHeader>
-      {exchangeError && <p role="alert">
-        {exchangeError} <button type="button" onClick={() => setExchangeError('')}>Dismiss</button>
-      </p>}
-
-      {/* Main Content */}
-      <div className="main-content" style={{
-        maxWidth: 1200,
-        margin: '0 auto',
-        padding: '0 20px 24px 20px'
-      }}>
-        <TimelineIntro description={editMode ? undefined : timeline.description} />
-        {!editMode && !reorderMode && <PortableTools timelineId={Number(timeline.id)} />}
-        {!editMode && !reorderMode && !entriesLoading && (
-          <CatalogTools timelineId={Number(timeline.id)} title={timeline.displayName} entries={entries}
-            refresh={() => refreshCatalog(previous => previous + 1)} />
-        )}
-
-        {reorderMode && (
-          <div style={{
-            background: '#fff3cd',
-            border: '1px solid #ffeaa7',
-            borderRadius: 8,
-            padding: 16,
-            marginBottom: 24,
-            fontSize: 14
-          }}>
-            <strong>Reorder Mode:</strong> Drag and drop entries to reorder them, then click "Save New Order" in the header.
-          </div>
-        )}
-
-        {/* Timeline Entries */}
-        {entriesLoading ? (
-          <div style={{ textAlign: 'center', padding: 32, color: '#666' }}>
-            Loading timeline entries...
-          </div>
-        ) : entriesError ? (
-          <div style={{ textAlign: 'center', padding: 32, color: '#dc3545' }}>
-            {entriesError}
-          </div>
-        ) : entries.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: 32, color: '#666' }}>
-            <p style={{ marginBottom: 16 }}>No entries in this timeline yet.</p>
-            {canCreateEntry && (
-              <Link
-                to={`/timelines/${routeSegment(timelineName)}/add-entry`}
-                style={{
-                  background: '#007bff',
-                  color: '#fff',
-                  padding: '12px 24px',
-                  borderRadius: 8,
-                  textDecoration: 'none',
-                  display: 'inline-block'
-                }}
-              >
-                Add First Entry
-              </Link>
-            )}
-          </div>
-        ) : reorderMode && pendingOrder ? (
-          <DragDropContext onDragEnd={onDragEnd}>
-            <Droppable droppableId="timeline-entries">
-              {(provided: DroppableProvided) => (
-                <div
-                  ref={provided.innerRef}
-                  {...provided.droppableProps}
-                  className="timeline-list-grid"
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))',
-                    gap: 16,
-                    maxWidth: '1200px',
-                    margin: '0 auto',
-                    padding: '0'
-                  }}
-                >
-                  {pendingOrder.map((entry, idx) => {
-                    return (
-                      <PermissionContent key={entry.id} operations={entryReadOperations(entry)} fallback={null}>
-                      <Draggable draggableId={entry.id} index={idx}>
-                        {(provided: DraggableProvided, snapshot: DraggableStateSnapshot) => (
-                          <div
-                            ref={provided.innerRef}
-                            {...provided.draggableProps}
-                            {...provided.dragHandleProps}
-                            className="entry-card"
-                            style={{
-                              background: snapshot.isDragging ? 'rgba(229, 246, 253, 0.95)' : 'rgba(255, 255, 255, 0.95)',
-                              borderRadius: 12,
-                              border: `2px solid ${snapshot.isDragging ? '#3b82f6' : 'rgba(0, 0, 0, 0.1)'}`,
-                              boxShadow: snapshot.isDragging ? '0 8px 24px rgba(59, 130, 246, 0.25)' : '0 1px 3px rgba(0, 0, 0, 0.1)',
-                              cursor: 'grab',
-                              transition: 'all 0.2s ease',
-                              overflow: 'hidden',
-                              backdropFilter: 'blur(10px)',
-                              position: 'relative',
-                              ...(provided.draggableProps.style as React.CSSProperties || {})
-                            }}
-                          >
-                            {/* Drag Handle */}
-                            <div style={{
-                              position: 'absolute',
-                              top: 12,
-                              right: 12,
-                              background: snapshot.isDragging ? '#3b82f6' : '#9ca3af',
-                              color: '#fff',
-                              borderRadius: 6,
-                              padding: '4px 8px',
-                              fontSize: 16,
-                              zIndex: 1,
-                              cursor: 'grab'
-                            }}>
-                              ⋮⋮
-                            </div>
-
-                            {/* Position Badge */}
-                            <div style={{
-                              position: 'absolute',
-                              top: 12,
-                              left: 12,
-                              background: 'linear-gradient(135deg, #3b82f6, #1e40af)',
-                              color: '#fff',
-                              fontSize: 12,
-                              fontWeight: 600,
-                              padding: '4px 8px',
-                              borderRadius: 6,
-                              minWidth: 24,
-                              textAlign: 'center',
-                              zIndex: 1,
-                              boxShadow: '0 2px 4px rgba(59, 130, 246, 0.3)'
-                            }}>
-                              {idx + 1}
-                            </div>
-
-                            {/* Cover Image */}
-                            <div className="entry-card-image" style={{
-                              height: 160,
-                              position: 'relative',
-                              overflow: 'hidden'
-                            }}>
-                              {entry.mediaItem && (entry.mediaItem.image && entry.mediaItem.image.state !== 'legacy' || getCoverImageUrl(entry.mediaItem)) ? (
-                                <Link
-                                  to={`/media-library/${routeSegment(entry.mediaItem.Name)}`}
-                                  style={{ display: 'block', width: '100%', height: '100%' }}
-                                  title={entry.mediaItem.DisplayName}
-                                >
-                                  <LazyImage
-                                    src={getCoverImageUrl(entry.mediaItem) || ''}
-                                    image={entry.mediaItem.image}
-                                    alt={entry.mediaItem.DisplayName || 'Media cover'}
-                                    style={{
-                                      width: '100%',
-                                      height: '100%',
-                                      objectFit: 'cover'
-                                    }}
-                                  />
-                                </Link>
-                              ) : (
-                                <div style={{
-                                  width: '100%',
-                                  height: '100%',
-                                  background: 'linear-gradient(135deg, #f3f4f6, #e5e7eb)',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  color: '#9ca3af'
-                                }}>
-                                  <svg width="32" height="32" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                                  </svg>
-                                </div>
-                              )}
-                            </div>
-
-                            {/* Content */}
-                            <div className="entry-card-info" style={{ padding: 16 }}>
-                              <h4 style={{
-                                fontSize: 16,
-                                fontWeight: 600,
-                                color: '#1f2937',
-                                margin: '0 0 8px 0',
-                                lineHeight: '1.4',
-                                display: '-webkit-box',
-                                WebkitLineClamp: 2,
-                                WebkitBoxOrient: 'vertical',
-                                overflow: 'hidden'
-                              }}>
-                                {entry.mediaItem ? (
-                                  <Link
-                                    to={`/media-library/${routeSegment(entry.mediaItem.Name)}`}
-                                    style={{ color: '#1f2937', textDecoration: 'none' }}
-                                    title={entry.mediaItem.DisplayName}
-                                  >
-                                    {entry.mediaItem.DisplayName}
-                                  </Link>
-                                ) : 'Unknown Media'}
-                              </h4>
-                              {entry.notes && (
-                                <p style={{
-                                  color: '#6b7280',
-                                  margin: 0,
-                                  fontSize: 14,
-                                  lineHeight: 1.5,
-                                  display: '-webkit-box',
-                                  WebkitLineClamp: 2,
-                                  WebkitBoxOrient: 'vertical',
-                                  overflow: 'hidden'
-                                }}>
-                                  {entry.notes}
-                                </p>
-                              )}
-                              {(entry.chronologicalDescription || entry.chronologicalDate) && (
-                                <div style={{
-                                  color: '#059669',
-                                  margin: '8px 0 0 0',
-                                  fontSize: 13,
-                                  fontWeight: 500,
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: 4
-                                }}>
-                                  <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                                  </svg>
-                                  {entry.chronologicalDescription || (entry.chronologicalDate ? new Date(entry.chronologicalDate).toLocaleDateString() : '')}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        )}
-                      </Draggable>
-                      </PermissionContent>
-                    );
-                  })}
-                  {provided.placeholder}
-                </div>
-              )}
-            </Droppable>
-          </DragDropContext>
-        ) : (
-          <TimelineEntryGrid>
-            {entries.map((entry) => (
-              <PermissionContent key={entry.id} operations={entryReadOperations(entry)} fallback={null}>
-                <TimelineEntryCard entry={entry}>
-                  <PermissionContent operations={[{ target: entry.id, action: 'update' }]} fallback={null}>
-                    <button
-                      title="Edit Entry"
-                      style={{
-                        position: 'absolute',
-                        top: 12,
-                        right: 52,
-                        background: '#28a745',
-                        color: '#fff',
-                        border: 'none',
-                        borderRadius: 8,
-                        padding: '6px 10px',
-                        cursor: 'pointer',
-                        zIndex: 2,
-                        boxShadow: '0 2px 4px rgba(0,0,0,0.12)'
-                      }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setEditingEntry(entry);
-                        setShowEntryEditModal(true);
-                      }}
-                    >
-                      <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-                      </svg>
-                    </button>
-                  </PermissionContent>
-                  {/* Delete Entry Button (admin only) */}
-                  <PermissionContent operations={[{ target: entry.id, action: 'delete' }]} fallback={null}>
-                    <button
-                      title="Delete Entry"
-                      disabled={deletingEntry}
-                      style={{
-                        position: 'absolute',
-                        top: 12,
-                        right: 12,
-                        background: '#dc3545',
-                        color: '#fff',
-                        border: 'none',
-                        borderRadius: 8,
-                        padding: '6px 10px',
-                        cursor: 'pointer',
-                        zIndex: 2,
-                        boxShadow: '0 2px 4px rgba(0,0,0,0.12)'
-                      }}
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        if (deletingEntry || !window.confirm('Delete this timeline entry?')) return;
-                        setDeletingEntry(true);
-                        try {
-                          if (directEditor()) {
-                            await deleteEditorContent({ id: Number(entry.id), type: 'TimelineEntry', path: entry.path });
-                            setEntries(current => current.filter(item => item.id !== entry.id));
-                            setDeletingEntry(false);
-                            return;
-                          }
-                          await TimelineEntryService.deleteTimelineEntry(entry);
-                          window.location.reload();
-                        } catch {
-                          alert('Could not confirm deletion. Reload the timeline before trying again.');
-                        }
-                      }}
-                    >
-                      <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 6h18M6 6v12a2 2 0 002 2h8a2 2 0 002-2V6" />
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 10v6m6-6v6" />
-                      </svg>
-                    </button>
-                  </PermissionContent>
-                </TimelineEntryCard>
-              </PermissionContent>
-            ))}
-          </TimelineEntryGrid>
-        )}
       </div>
-
-      {/* Bulk Update Dialog */}
-      {showBulkUpdateDialog && <PermissionContent operations={entries.flatMap(entryReadOperations)} fallback={null}><BulkUpdateDialog
-        mediaItems={mediaTargets}
-        isOpen={showBulkUpdateDialog}
-        onClose={() => setShowBulkUpdateDialog(false)}
-        onUpdateComplete={(updatedCount) => {
-          // Reload entries after update
-          if (updatedCount > 0) {
-            setEntriesLoading(true);
-            if (timeline) {
-              TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`, timeline.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader)
-                .then(setEntries)
-                .finally(() => setEntriesLoading(false));
-            }
-          }
-        }}
-      /></PermissionContent>}
-
-      {/* Timeline Entry Edit Modal */}
-      {showEntryEditModal && editingEntry && <PermissionContent operations={entryReadOperations(editingEntry)} fallback={null}><TimelineEntryEditModal
-        entry={editingEntry}
-        timelineName={timeline.name}
-        isOpen={showEntryEditModal}
-        onClose={() => setShowEntryEditModal(false)}
-        onSave={async updated => {
-          if (updated) {
-            setEntries(current => {
-              const next = current.map(item => item.id === updated.id ? updated : item);
-              return timeline.timelineType === 'publisher-series' ? next :
-                next.sort((a, b) => a.position - b.position || Number(a.id) - Number(b.id));
-            });
-            return;
-          }
-          const checkContext = captureOperationContext();
-          setEntriesLoading(true);
-          try {
-            if (timeline) {
-              const refreshed = await TimelineEntryService.listTimelineEntries(Number(timeline.id), `${timelinesPath}/${timeline.name}`, timeline.timelineType === 'publisher-series' ? 'publication-date' : 'position', editorReader);
-              checkContext();
-              setEntries(refreshed);
-            }
-          } finally { setEntriesLoading(false); }
-        }}
-      /></PermissionContent>}
-    </>
-  );
+      <CatalogTools {...tools} section="bulk" selection={selection} />
+    </section>}
+    {main && !entries.length && <p>No entries in this timeline yet.</p>}
+    {main && <OccurrenceList entries={ordered} actions={(entry, index) =>
+      <div className="tt-row tt-row-actions">
+        <label><input type="checkbox" disabled={deleting} checked={selected.has(Number(entry.id))}
+          aria-label={'Select entry ' + (index + 1)}
+          onChange={event => {
+            setNotice('');
+            const id = Number(entry.id);
+            setSelection(event.target.checked ? [...selection, id] : selection.filter(value => value !== id));
+          }} /> Select</label>
+        <PermissionContent operations={[{ target: entry.id, action: 'update' }]} fallback={null}>
+          <button className="tt-text" title="Edit Entry" aria-label={'Edit entry ' + (index + 1)} disabled={deleting} onClick={() => setEditing(entry)}>Edit<span className="tt-wide">entry</span></button>
+        </PermissionContent>
+        <PermissionContent operations={[{ target: entry.id, action: 'delete' }]} fallback={null}>
+          <button className="tt-text tt-danger" title="Delete Entry" aria-label={'Remove entry ' + (index + 1) + ' from list'} disabled={deleting} onClick={() => remove(entry)}>Remove<span className="tt-wide">from list</span></button>
+        </PermissionContent>
+      </div>} />}
+    {bulk && <Suspense fallback={<p role="status">Loading media tools…</p>}>
+      <BulkUpdate mediaItems={mediaTargets} isOpen onClose={() => setBulk(false)}
+        onUpdateComplete={count => { if (count) props.refresh('Shared media updated.'); }} />
+    </Suspense>}
+    {editing && <TimelineEntryEditModal entry={editing} timelineName={timeline.name} isOpen allowPosition={order === 'manual'}
+      onClose={() => setEditing(undefined)} onSave={updated => {
+        if (!updated) { props.refresh('Changes saved.'); return; }
+        setEntries(current => {
+          const next = current.map(row => row.id === updated.id ? updated : row);
+          return publisher ? next : next.sort((a, b) => a.position - b.position || Number(a.id) - Number(b.id));
+        });
+        setNotice('Entry saved.');
+      }} />}
+  </>;
 }

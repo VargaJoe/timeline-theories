@@ -131,7 +131,7 @@ async function verifyBulk(site, media, bytesBase64) {
   for (const id of media) assert.equal((await site.read(id)).Id, id);
   log('bulk deletion and media survival verified');
 }
-async function verifyBrowser(url, title, rows) {
+async function editorSession(url, title) {
   const context = await browser.newContext({ viewport: { width: 1380, height: 900 } });
   await context.route('**/*', route => [origin, config.repository, config.authority].includes(new URL(route.request().url()).origin)
     ? route.continue() : route.abort());
@@ -157,6 +157,10 @@ async function verifyBrowser(url, title, rows) {
   await page.waitForURL(link => link.origin === origin);
   await page.getByRole('button', { name: /Logout/ }).waitFor();
   await page.goto(url);
+  return { context, page };
+}
+async function verifyBrowser(url, title, rows) {
+  const { context, page } = await editorSession(url, title);
   if (extended) {
     await page.getByRole('button', { name: 'My progress' }).click();
     await page.getByText('0 of 6 completed').waitFor();
@@ -234,6 +238,10 @@ async function main() {
   const playwright = require(process.env.M0_PLAYWRIGHT_MODULE_PATH || path.join(os.homedir(), '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'node', 'node_modules', 'playwright'));
   browser = await playwright.chromium.launch({ headless: true, executablePath: process.env.M0_CHROMIUM_EXECUTABLE_PATH ||
     path.join(os.homedir(), 'AppData', 'Local', 'ms-playwright', 'chromium-1234', 'chrome-win64', 'chrome.exe') });
+  if (process.argv.includes('--editor-sample')) {
+    const { verifyEditor } = await import('./lib/editor-sample.mjs');
+    return verifyEditor({ site, prefix, origin, editorSession, log, owned });
+  }
   const title = 'Club ' + prefix;
   const films = Array.from({ length: 5 }, (_, i) => ({ title: prefix.replaceAll('-', '') + 'film' + i, year: 2005 - i, releaseDate: (2005 - i) + '-01-11' }));
   const sessions = [0,1,2,3,4,0].map((film, i) => ({ film, notes: 'Discussion topic ' + (i + 1) }));

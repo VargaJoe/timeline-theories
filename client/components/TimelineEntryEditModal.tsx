@@ -11,6 +11,7 @@ import { directEditor, entryDateInput, saveEntry, UnconfirmedWrite } from '../se
 interface TimelineEntryEditModalProps {
   entry: TimelineEntry | null;
   isOpen: boolean;
+  allowPosition?: boolean;
   onClose: () => void;
   timelineName: string;
   onSave: (updated?: TimelineEntry) => void | Promise<void>;
@@ -18,7 +19,7 @@ interface TimelineEntryEditModalProps {
 
 type EditMode = 'entry' | 'media';
 
-export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, onSave }: TimelineEntryEditModalProps) {
+export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, onSave, allowPosition = true }: TimelineEntryEditModalProps) {
   const canUpdateEntry = usePermissions(entry ? [{ target: entry.id, action: 'update' }] : []);
   const canUpdateMedia = usePermissions(entry?.mediaItem ? [{ target: entry.mediaItem.Id, action: 'update' }] : []);
   const canUploadMedia = usePermissions(entry?.mediaItem ? [{ target: entry.mediaItem.Id, action: 'upload' }] : []);
@@ -177,120 +178,47 @@ export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, o
     }
   };
 
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const element = dialog.current;
+    if (!isOpen || !element) return;
+    element.showModal();
+    return () => element.close();
+  }, [isOpen]);
+
   if (!isOpen || !entry) return null;
-
-  return (
-    <div style={{
-      position: 'fixed',
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      background: 'rgba(0,0,0,0.5)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      zIndex: 1000,
-      padding: 20
-    }}>
-      <div style={{
-        background: '#fff',
-        borderRadius: 12,
-        padding: 24,
-        maxWidth: 600,
-        width: '100%',
-        maxHeight: '90vh',
-        overflow: 'auto',
-        boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04)'
-      }}>
-        {/* Header */}
-        <div style={{ marginBottom: 24 }}>
-          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: '#1f2937' }}>
-            Edit Timeline Entry
-          </h3>
-          <p style={{ margin: '8px 0 0 0', color: '#6b7280', fontSize: 14 }}>
-            {entry.mediaItem?.DisplayName}
-          </p>
-        </div>
-
-        {/* Mode Toggle */}
-        <div style={{ marginBottom: 24 }}>
-          <div style={{ display: 'flex', gap: 4, background: '#f3f4f6', borderRadius: 8, padding: 4 }}>
-            <button
-              onClick={() => setEditMode('entry')}
-              disabled={loading || unconfirmed || !canUpdateEntry}
-              style={{
-                flex: 1,
-                padding: '8px 16px',
-                border: 'none',
-                borderRadius: 6,
-                background: editMode === 'entry' ? '#fff' : 'transparent',
-                color: editMode === 'entry' ? '#1f2937' : '#6b7280',
-                fontSize: 14,
-                fontWeight: 500,
-                cursor: 'pointer',
-                boxShadow: editMode === 'entry' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none'
-              }}
-            >
-              Timeline Entry Data
-            </button>
-            <button
-              onClick={() => setEditMode('media')}
-              disabled={loading || unconfirmed || (!canUpdateMedia && !canUploadMedia)}
-              style={{
-                flex: 1,
-                padding: '8px 16px',
-                border: 'none',
-                borderRadius: 6,
-                background: editMode === 'media' ? '#fff' : 'transparent',
-                color: editMode === 'media' ? '#1f2937' : '#6b7280',
-                fontSize: 14,
-                fontWeight: 500,
-                cursor: 'pointer',
-                boxShadow: editMode === 'media' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none'
-              }}
-            >
-              Media Item Data
-            </button>
-          </div>
-        </div>
-
+  return <dialog className="tt-panel tt-entry-dialog" ref={dialog} aria-labelledby="edit-heading"
+    onCancel={event => { event.preventDefault(); if (!loading) onClose(); }}>
+    <div><h2 id="edit-heading">Edit Timeline Entry</h2>
+      <p>{entry.mediaItem?.DisplayName || entry.displayName}</p>
+    </div>
+    <div className="tt-row">
+      <button className="tt-button" onClick={() => setEditMode('entry')} aria-pressed={editMode === 'entry'}
+        disabled={loading || unconfirmed || !canUpdateEntry}>Timeline Entry Data</button>
+      <button className="tt-button" onClick={() => setEditMode('media')} aria-pressed={editMode === 'media'}
+        disabled={loading || unconfirmed || (!canUpdateMedia && !canUploadMedia)}>Media Item Data</button>
+    </div>
+    <p>{editMode === 'media' ? 'Changes to this shared item appear in every timeline that uses it.'
+      : allowPosition ? 'Changes apply to this occurrence only.' : 'Switch to curated order to change position.'}</p>
+    <fieldset className="tt-dialog-fields" disabled={loading || unconfirmed}>
         {/* Entry Form */}
         {editMode === 'entry' && (
-          <div style={{ display: 'grid', gap: 16 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-              <div>
-                <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                  Position
-                </label>
-                <input
+          <div className="tt-stack">
+            <div className="tt-fields">
+              <div className="tt-field">
+                <label htmlFor="edit-Position">Position</label>
+                <input id="edit-Position"
                   type="number"
-                  value={position}
+                  value={position} disabled={!allowPosition}
                   min={1}
                   onChange={e => setPosition(Number(e.target.value))}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    border: '1px solid #d1d5db',
-                    borderRadius: 6,
-                    fontSize: 14
-                  }}
                 />
               </div>
-              <div>
-                <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                  Entry Label
-                </label>
-                <select
+              <div className="tt-field">
+                <label htmlFor="edit-Entry">Entry Label</label>
+                <select id="edit-Entry"
                   value={entryLabel}
                   onChange={e => setEntryLabel(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    border: '1px solid #d1d5db',
-                    borderRadius: 6,
-                    fontSize: 14
-                  }}
                 >
                   <option value="mainstory">Main story</option>
                   <option value="firstappearance">First appearance</option>
@@ -301,59 +229,29 @@ export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, o
                 </select>
               </div>
             </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                Chronological Date (Optional)
-              </label>
-              <input
+            <div className="tt-field">
+              <label htmlFor="edit-Date">Chronological Date (Optional)</label>
+              <input id="edit-Date"
                 type="datetime-local"
                 value={chronologicalDate}
                 onChange={e => setChronologicalDate(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #d1d5db',
-                  borderRadius: 6,
-                  fontSize: 14
-                }}
               />
             </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                Chronological Description (Optional)
-              </label>
-              <input
+            <div className="tt-field">
+              <label htmlFor="edit-TimeNote">Chronological Description (Optional)</label>
+              <input id="edit-TimeNote"
                 type="text"
                 value={chronologicalDescription}
                 onChange={e => setChronologicalDescription(e.target.value)}
                 maxLength={200}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #d1d5db',
-                  borderRadius: 6,
-                  fontSize: 14
-                }}
                 placeholder="e.g., 'During the Clone Wars', 'Before Episode IV'"
               />
             </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                Importance
-              </label>
-              <select
+            <div className="tt-field">
+              <label htmlFor="edit-Importance">Importance</label>
+              <select id="edit-Importance"
                 value={importance}
                 onChange={e => setImportance(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #d1d5db',
-                  borderRadius: 6,
-                  fontSize: 14
-                }}
               >
                 <option value="essential">Essential</option>
                 <option value="important">Important</option>
@@ -361,67 +259,36 @@ export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, o
                 <option value="skipok">SkipOk</option>
               </select>
             </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                Notes
-              </label>
-              <textarea
+            <div className="tt-field">
+              <label htmlFor="edit-Notes">Notes</label>
+              <textarea id="edit-Notes"
                 value={notes}
                 onChange={e => setNotes(e.target.value)}
                 rows={3}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #d1d5db',
-                  borderRadius: 6,
-                  fontSize: 14,
-                  resize: 'vertical'
-                }}
                 placeholder="Optional notes about this entry..."
               />
             </div>
           </div>
         )}
-
         {/* Media Form */}
         {editMode === 'media' && (
-          <div style={{ display: 'grid', gap: 16 }}>
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                Display Name
-              </label>
-              <input
+          <div className="tt-stack">
+            <div className="tt-field">
+              <label htmlFor="edit-Display">Display Name</label>
+              <input id="edit-Display"
                 type="text"
                 value={mediaDisplayName}
                 disabled={!canUpdateMedia}
                 onChange={e => setMediaDisplayName(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #d1d5db',
-                  borderRadius: 6,
-                  fontSize: 14
-                }}
               />
             </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-              <div>
-                <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                  Media Type
-                </label>
-                <select
+            <div className="tt-fields">
+              <div className="tt-field">
+                <label htmlFor="edit-Media">Media Type</label>
+                <select id="edit-Media"
                   value={mediaType}
                   disabled={!canUpdateMedia}
                   onChange={e => setMediaType(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    border: '1px solid #d1d5db',
-                    borderRadius: 6,
-                    fontSize: 14
-                  }}
                 >
                   <option value="">Select type...</option>
                   <option value="movie">Movie</option>
@@ -440,161 +307,79 @@ export function TimelineEntryEditModal({ entry, timelineName, isOpen, onClose, o
                   {mediaType && !['movie','tvseries','tvseason','tvepisode','show','season','episode','book','comic','videogame','podcast','documentary','other'].includes(mediaType) && <option value={mediaType}>{mediaType}</option>}
                 </select>
               </div>
-              <div>
-                <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                  Release Date
-                </label>
-                <input
+              <div className="tt-field">
+                <label htmlFor="edit-Release">Release Date</label>
+                <input id="edit-Release"
                   type="text"
                   value={releaseDate}
                   disabled={!canUpdateMedia}
                   onChange={e => setReleaseDate(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    border: '1px solid #d1d5db',
-                    borderRadius: 6,
-                    fontSize: 14
-                  }}
                   placeholder="YYYY-MM-DD"
                 />
               </div>
             </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                Cover Image
-              </label>
-              <div style={{ marginBottom: 12 }}>
-                <label style={{ marginRight: 16, cursor: 'pointer', display: 'inline-block' }}>
+            <div className="tt-field">
+              <span>Cover Image</span>
+              <div className="tt-row">
+                <label>
                   <input
                     type="radio"
                     name="coverImageMode"
                     checked={coverImageMode === 'url'}
                     disabled={!canUpdateMedia}
                     onChange={() => setCoverImageMode('url')}
-                    style={{ marginRight: 6 }}
                   />
                   External URL
                 </label>
-                <label style={{ cursor: 'pointer', display: 'inline-block' }}>
+                <label>
                   <input
                     type="radio"
                     name="coverImageMode"
                     checked={coverImageMode === 'binary'}
                     disabled={!canUploadMedia}
                     onChange={() => setCoverImageMode('binary')}
-                    style={{ marginRight: 6 }}
                   />
                   Upload Image
                 </label>
               </div>
-              
               {coverImageMode === 'url' ? (
                 <input
-                  type="url"
+                  type="url" aria-label="Cover image URL"
                   value={coverImageUrl}
                   disabled={!canUpdateMedia}
                   onChange={e => setCoverImageUrl(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    border: '1px solid #d1d5db',
-                    borderRadius: 6,
-                    fontSize: 14
-                  }}
                   placeholder="https://..."
                 />
               ) : (
                 <input
-                  type="file"
+                  type="file" aria-label="Upload cover image"
                   disabled={!canUploadMedia}
                   accept="image/*"
                   onChange={e => setCoverImageFile(e.target.files?.[0] || null)}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    border: '1px solid #d1d5db',
-                    borderRadius: 6,
-                    fontSize: 14
-                  }}
                 />
               )}
             </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#374151', marginBottom: 6 }}>
-                Description
-              </label>
-              <textarea
+            <div className="tt-field">
+              <label htmlFor="edit-Description">Description</label>
+              <textarea id="edit-Description"
                 value={description}
                 disabled={!canUpdateMedia}
                 onChange={e => setDescription(e.target.value)}
                 rows={4}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #d1d5db',
-                  borderRadius: 6,
-                  fontSize: 14,
-                  resize: 'vertical'
-                }}
                 placeholder="Description of the media item..."
               />
             </div>
           </div>
         )}
-
         {/* Error */}
-        {error && (
-          <div style={{
-            marginTop: 16,
-            padding: 12,
-            background: '#fef2f2',
-            border: '1px solid #fecaca',
-            borderRadius: 6,
-            color: '#dc2626',
-            fontSize: 14
-          }}>
-            {error}
-          </div>
-        )}
-
-        {/* Actions */}
-        <div style={{ marginTop: 24, display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
-          <button
-            onClick={onClose}
-            disabled={loading}
-            style={{
-              padding: '8px 16px',
-              border: '1px solid #d1d5db',
-              borderRadius: 6,
-              background: '#fff',
-              color: '#374151',
-              fontSize: 14,
-              cursor: 'pointer'
-            }}
-          >
-            Cancel
-          </button>
-          <button
-            onClick={editMode === 'entry' ? handleSaveEntry : handleSaveMedia}
-            disabled={loading || unconfirmed || (editMode === 'entry' ? !canUpdateEntry : (!canUpdateMedia && mediaMetadataChanged) || (!canUpdateMedia && !canUploadMedia) || (coverImageMode === 'binary' && !!coverImageFile && !canUploadMedia))}
-            style={{
-              padding: '8px 16px',
-              border: 'none',
-              borderRadius: 6,
-              background: '#3b82f6',
-              color: '#fff',
-              fontSize: 14,
-              cursor: loading ? 'not-allowed' : 'pointer',
-              opacity: loading ? 0.6 : 1
-            }}
-          >
-            {loading ? 'Saving...' : 'Save Changes'}
-          </button>
-        </div>
-      </div>
+    </fieldset>
+    {error && <p role="alert">{error}</p>}
+    <div className="tt-row tt-dialog-footer">
+      <button className="tt-button" onClick={onClose} disabled={loading}>Cancel</button>
+      <button className="tt-button tt-primary" onClick={editMode === 'entry' ? handleSaveEntry : handleSaveMedia}
+        disabled={loading || unconfirmed || (editMode === 'entry' ? !canUpdateEntry : (!canUpdateMedia && mediaMetadataChanged) || (!canUpdateMedia && !canUploadMedia) || (coverImageMode === 'binary' && !!coverImageFile && !canUploadMedia))}>
+        {loading ? 'Saving...' : 'Save Changes'}
+      </button>
     </div>
-  );
+  </dialog>;
 }

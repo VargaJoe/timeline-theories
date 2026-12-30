@@ -268,7 +268,9 @@ async function smoke() {
   }
   async function openTimelineEditor() {
     await goto(editor.page, '/timelines/' + timeline.Name);
+    await editor.page.getByRole('button', { name: 'Edit mode', exact: true }).click();
     await editor.page.getByTitle('Edit Timeline', { exact: true }).click();
+    await editor.page.getByRole('button', { name: 'Edit images', exact: true }).click();
     const panel = editor.page.locator('section.image-editor').filter({ has: editor.page.getByRole('heading', { name: 'List cover', exact: true }) });
     await panel.getByRole('button', { name: 'Generate preview', exact: true }).waitFor();
     await panel.locator('input[type="checkbox"]').nth(3).waitFor();

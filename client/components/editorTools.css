@@ -1,0 +1,38 @@
+.tt-tool {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tt-tool summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--tt-ink);
+}
+.tt-tool summary:hover, .tt-tool summary::marker, .tt-tool a { color: var(--tt-accent); }
+.tt-tool p { margin: 10px 0; color: var(--tt-muted); font-size: .92rem; }
+.tt-tool fieldset {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  margin: 0;
+}
+.tt-tool > summary + fieldset, .tt-tool fieldset:not(.tt-row) > * + * { margin-top: 12px; }
+.tt-tool .tt-tool-fields { align-items: flex-end; }
+.tt-tool .tt-field { min-width: 0; flex: 1 1 12rem; }
+.tt-tool .tt-button { max-width: 100%; }
+.tt-tool [role="status"]:not(:empty), .tt-tool [role="alert"] { margin-top: 10px; }
+.tt-tool [role="alert"] { color: var(--tt-error); }
+.tt-tool-report { max-height: 50vh; overflow-y: auto; margin-top: 12px; }
+.tt-tool-report summary { padding-block: 8px; }
+.tt-tool-report ul { padding-left: 1.4em; margin: 4px 0 8px; }
+.tt-tool-report li { padding-block: 4px; }
+.tt-tool-restore { margin-top: 12px; }
+.tt-button + .tt-tool-restore { border-top: 1px solid var(--tt-line); padding-top: 12px; }
+.tt-tool-restore input[type="file"] {
+  box-sizing: border-box;
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding-block: 8px;
+  font: inherit;
+}

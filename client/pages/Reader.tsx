@@ -30,9 +30,10 @@ function remember(event: MouseEvent<HTMLAnchorElement>) {
   history.replaceState({ ...history.state, readerReturn }, '');
 }
 
-export function OccurrenceList({ entries, source, progress }: {
+export function OccurrenceList({ entries, source, progress, actions }: {
   entries: TimelineEntry[];
   source?: (index: number) => ReactNode;
+  actions?: (entry: TimelineEntry, index: number) => ReactNode;
   progress?: (entry: TimelineEntry, index: number) => ReactNode;
 }) {
   const restored = useRef(false);
@@ -78,6 +79,7 @@ export function OccurrenceList({ entries, source, progress }: {
           {entry.arcGroup && <div className="tt-arc">{entry.arcGroup}</div>}
           {entry.notes && <p>{entry.notes}</p>}
           {progress?.(entry, index)}
+          {actions?.(entry, index)}
         </div>
       </li>;
     })}

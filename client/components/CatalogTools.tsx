@@ -6,34 +6,80 @@ import { nativeSnapshot } from '../services/nativeApi';
 import type { TimelineEntry } from '../services/timelineEntryService';
 import { timelinesPath } from '../projectPaths';
 import { safeName } from '../domain/content.mjs';
+import { routeSegment } from '../routeSegment.mjs';
+import './editorTools.css';
 
 type Related = { id: number; label: string; name?: string };
-type Props = { timelineId: number; title: string; entries: TimelineEntry[]; refresh: () => void };
-const input = { padding: 8, maxWidth: '100%', minWidth: 0, border: '1px solid #8797aa', borderRadius: 6 };
-const group = { display: 'flex', flexWrap: 'wrap' as const, gap: 10, alignItems: 'center' };
+type Props = {
+  timelineId: number;
+  title: string;
+  entries: TimelineEntry[];
+  refresh: (message: string) => void;
+  section?: 'copy' | 'links' | 'bulk';
+  selection?: number[];
+};
 
-export function CatalogTools({ timelineId, title, entries, refresh }: Props) {
+function useAction() {
+  const [busy, setBusy] = useState('');
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  async function run(label: string, action: () => Promise<string>) {
+    if (busy) return;
+    setBusy(label);
+    setMessage('');
+    setError('');
+    try { setMessage(await action()); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Check saved items before retrying.'); }
+    finally { setBusy(''); }
+  }
+
+  return {
+    busy: !!busy, run,
+    feedback: <>
+      <div role="status">{busy || message}</div>
+      {error && <div role="alert">{error}</div>}
+    </>,
+  };
+}
+
+function IndependentCopy({ timelineId, title }: Props) {
   const [copyTitle, setCopyTitle] = useState(title + ' (copy)');
   const [short, setShort] = useState(false);
   const [copy, setCopy] = useState('');
+  const { busy, run, feedback } = useAction();
+
+  async function create() {
+    setCopy('');
+    const adapter = listAdapter();
+    const result = await cloneTimeline(adapter, timelineId, { title: copyTitle, skipOptional: short });
+    setCopy((await adapter.read(result.timelineId)).Name);
+    return 'Copied ' + result.entryIds.length + ' entries.';
+  }
+
+  return <details className="tt-panel tt-tool">
+    <summary>Independent copy</summary>
+    <p>Reuse the same media with separate notes and ordering. The copy starts unlisted and inherits folder permissions.</p>
+    <fieldset disabled={busy} className="tt-row" aria-label="Independent copy">
+      <label className="tt-field">Copy title
+        <input value={copyTitle} onChange={event => setCopyTitle(event.target.value)} />
+      </label>
+      <label className="tt-row"><input type="checkbox" checked={short} onChange={event => setShort(event.target.checked)} /> Skip optional entries</label>
+      <button type="button" className="tt-button tt-primary" disabled={!copyTitle.trim()} onClick={() => void run('Creating copy…', create)}>Create copy</button>
+    </fieldset>
+    {feedback}
+    {copy && <Link to={'/timelines/' + routeSegment(copy)}>Open copy</Link>}
+  </details>;
+}
+
+function TagsAndLinks({ timelineId, refresh }: Props) {
   const [related, setRelated] = useState<Related[]>([]);
   const [tags, setTags] = useState('');
   const [legacy, setLegacy] = useState('');
   const [revision, setRevision] = useState('');
   const [link, setLink] = useState('');
-  const [selection, setSelection] = useState<number[]>([]);
-  const [arc, setArc] = useState('');
-  const [optional, setOptional] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
+  const { busy, run, feedback } = useAction();
 
-  async function run(action: () => Promise<string>) {
-    setBusy(true);
-    setMessage('');
-    try { setMessage(await action()); }
-    catch (error) { setMessage(error instanceof Error ? error.message : 'Check saved items before retrying.'); }
-    finally { setBusy(false); }
-  }
   async function load() {
     const adapter = listAdapter();
     const row = await adapter.read(timelineId);
@@ -51,6 +97,7 @@ export function CatalogTools({ timelineId, title, entries, refresh }: Props) {
     setRelated(links);
     return '';
   }
+
   async function addLink() {
     const url = new URL(link, window.location.origin);
     const match = /^\/timelines\/([^/]+)\/?$/.exec(url.pathname);
@@ -61,68 +108,78 @@ export function CatalogTools({ timelineId, title, entries, refresh }: Props) {
     setLink('');
     return 'Save tags and links to keep this change.';
   }
-  return <details style={{ margin: '16px 0', padding: 16, background: '#fff', color: '#193453', borderRadius: 10 }}>
-    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Copy, group and link timelines</summary>
-    {message && <p role="status">{message}</p>}
-    <fieldset disabled={busy} style={{ border: 0, padding: 0, minWidth: 0 }}>
-      <h3>Independent copy</h3>
-      <p>Reuse the same media with a new order and notes. The copy starts unlisted and inherits the folder permissions.</p>
-      <div style={group}>
-        <input style={input} aria-label="Copy title" value={copyTitle} onChange={event => setCopyTitle(event.target.value)} />
-        <label><input type="checkbox" checked={short} onChange={event => setShort(event.target.checked)} /> Skip optional entries</label>
-        <button type="button" disabled={!copyTitle.trim()} onClick={() => void run(async () => {
-          const adapter = listAdapter();
-          const result = await cloneTimeline(adapter, timelineId, { title: copyTitle, skipOptional: short });
-          setCopy((await adapter.read(result.timelineId)).Name);
-          return 'Copied ' + result.entryIds.length + ' entries.';
-        })}>Create copy</button>
-        {copy && <Link to={'/timelines/' + encodeURIComponent(copy)}>Open copy</Link>}
-      </div>
-      <h3>Tags and related timelines</h3>
-      {!revision ? <button type="button" onClick={() => void run(load)}>Load tags and links</button> : <>
+
+  async function save() {
+    await updateCatalogTags(listAdapter(), timelineId, {
+      expectedRevision: revision, tags: tags.split(',').map(value => value.trim()).filter(Boolean), links: related.map(item => item.id),
+    });
+    refresh('Tags and links saved.');
+    return 'Tags and links saved.';
+  }
+
+  return <details className="tt-panel tt-tool">
+    <summary>Tags and related timelines</summary>
+    <fieldset disabled={busy} aria-label="Tags and related timelines">
+      {!revision ? <button type="button" className="tt-button" onClick={() => void run('Loading tags and links…', load)}>Load tags and links</button> : <>
         {legacy && <p>Existing tags kept separately · {legacy}</p>}
-        <div style={group}>
-          <input style={input} placeholder="Tags, comma separated" aria-label="Timeline tags" value={tags} onChange={event => setTags(event.target.value)} />
-          <input style={input} placeholder="Timeline link" aria-label="Related timeline link" value={link} onChange={event => setLink(event.target.value)} />
-          <button type="button" disabled={!link.trim()} onClick={() => void run(addLink)}>Add link</button>
+        <label className="tt-field">Timeline tags
+          <input placeholder="Separate tags with commas" value={tags} onChange={event => setTags(event.target.value)} />
+        </label>
+        <div className="tt-row tt-tool-fields">
+          <label className="tt-field">Related timeline link
+            <input placeholder="/timelines/…" value={link} onChange={event => setLink(event.target.value)} />
+          </label>
+          <button type="button" className="tt-button" disabled={!link.trim()} onClick={() => void run('Checking link…', addLink)}>Add link</button>
         </div>
-        {related.map(item => <p key={item.id}>
-          {item.name ? <Link to={'/timelines/' + encodeURIComponent(item.name)}>{item.label}</Link> : item.label}
-          {' '}<button type="button" onClick={() => setRelated(items => items.filter(row => row.id !== item.id))}>Remove link</button>
-        </p>)}
-        <button type="button" onClick={() => void run(async () => {
-          await updateCatalogTags(listAdapter(), timelineId, {
-            expectedRevision: revision, tags: tags.split(',').map(value => value.trim()).filter(Boolean), links: related.map(item => item.id),
-          });
-          await load();
-          refresh();
-          return 'Tags and links saved.';
-        })}>Save tags and links</button>
-      </>}
-      {!!entries.length && <>
-        <h3>Group entries</h3>
-        <div style={{ maxHeight: 220, overflowY: 'auto', marginBottom: 10 }}>
-          {entries.map((entry, index) => <label key={entry.id} style={{ display: 'block', padding: 6 }}>
-            <input type="checkbox" checked={selection.includes(Number(entry.id))} onChange={event => {
-              const id = Number(entry.id);
-              setSelection(event.target.checked ? [...selection, id] : selection.filter(value => value !== id));
-            }} /> {index + 1}. {entry.displayName} {entry.isOptional && ' · Optional'} {entry.arcGroup && ' · ' + entry.arcGroup}
-          </label>)}
-        </div>
-        <div style={group}>
-          <input style={input} placeholder="Story arc" aria-label="Story arc" value={arc} onChange={event => setArc(event.target.value)} />
-          <select style={input} aria-label="Optional setting" value={optional} onChange={event => setOptional(event.target.value)}>
-            <option value="">Keep optional setting</option><option value="yes">Optional</option><option value="no">Required</option>
-          </select>
-          <button type="button" disabled={!selection.length || (!optional && !arc.trim())} onClick={() => void run(async () => {
-            const ids = await bulkUpdateEntries(listAdapter(), timelineId, selection, {
-              ...(arc.trim() && { ArcGroup: arc.trim() }), ...(optional && { IsOptional: optional === 'yes' }),
-            });
-            if (ids.length) refresh();
-            return 'Updated ' + ids.length + ' entries.';
-          })}>Update selected ({selection.length})</button>
-        </div>
+        {related.map(item => <div className="tt-row" key={item.id}>
+          {item.name ? <Link to={'/timelines/' + routeSegment(item.name)}>{item.label}</Link> : item.label}
+          <button type="button" className="tt-button" aria-label={'Remove link to ' + item.label}
+            onClick={() => setRelated(items => items.filter(row => row.id !== item.id))}>Remove link</button>
+        </div>)}
+        <button type="button" className="tt-button tt-primary" onClick={() => void run('Saving tags and links…', save)}>Save tags and links</button>
       </>}
     </fieldset>
+    {feedback}
   </details>;
+}
+
+function BulkActions({ timelineId, selection = [], refresh }: Props) {
+  const [arc, setArc] = useState('');
+  const [optional, setOptional] = useState('');
+  const { busy, run, feedback } = useAction();
+
+  async function apply() {
+    const ids = await bulkUpdateEntries(listAdapter(), timelineId, selection, {
+      ...(arc.trim() && { ArcGroup: arc.trim() }), ...(optional && { IsOptional: optional === 'yes' }),
+    });
+    setArc('');
+    setOptional('');
+    if (ids.length) refresh('Updated ' + ids.length + ' entries.');
+    return ids.length ? 'Updated ' + ids.length + ' entries.' : 'The selected entries already match.';
+  }
+
+  return <div className="tt-tool">
+    <fieldset disabled={busy || !selection.length} className="tt-row tt-tool-fields" aria-label="Group selected entries">
+      <label className="tt-field">Story arc
+        <input placeholder="Keep current arc" value={arc} onChange={event => setArc(event.target.value)} />
+      </label>
+      <label className="tt-field">Optional setting
+        <select value={optional} onChange={event => setOptional(event.target.value)}>
+          <option value="">Keep optional setting</option><option value="yes">Optional</option><option value="no">Required</option>
+        </select>
+      </label>
+      <button type="button" className="tt-button tt-primary" disabled={!optional && !arc.trim()}
+        onClick={() => void run('Updating entries…', apply)}>Update selected ({selection.length})</button>
+    </fieldset>
+    {feedback}
+  </div>;
+}
+
+export function CatalogTools(props: Props) {
+  const { timelineId, section, entries } = props;
+  return <>
+    {(!section || section === 'links') && <TagsAndLinks key={'links-' + timelineId} {...props} />}
+    {(!section || section === 'copy') && <IndependentCopy key={'copy-' + timelineId} {...props} />}
+    {(!section || section === 'bulk') && entries.length > 0 && <BulkActions key={'bulk-' + timelineId} {...props} />}
+  </>;
 }

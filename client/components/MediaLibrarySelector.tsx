@@ -62,31 +62,34 @@ export const MediaLibrarySelector: React.FC<MediaLibrarySelectorProps> = ({ onSe
   if (!canRead) return <div role="status">This media library is unavailable with your current permissions.</div>;
 
   return (
-    <div>
+    <div className="tt-media-selector">
       <input
-        type="text"
+        type="search"
+        aria-label="Search media"
         placeholder="Search media..."
         value={search}
         onChange={e => setSearch(e.target.value)}
-        style={{ marginBottom: 12, width: '100%' }}
       />
       {loading && <div role="status">Loading media library...</div>}
-      {error && <div role="status" style={{ color: 'red' }}>{error}</div>}
-      <ul style={{ listStyle: 'none', padding: 0 }}>
+      {error && <div role="alert">{error}</div>}
+      {!loading && !error && !filtered.length && <div role="status">No matching media items.</div>}
+      <ul aria-label="Media items">
         {filtered.map(item => (
-          <li key={item.Id} style={{ marginBottom: 8, display: 'flex', alignItems: 'center' }}>
-            <span style={{ flex: 1 }}>{item.DisplayName}</span>
+          <li key={item.Id} className="tt-row">
+            <span>{item.DisplayName}</span>
+            <small>{[item.MediaType, item.ReleaseDate?.slice(0, 10), '#' + item.Id].filter(Boolean).join(' · ')}</small>
             <button
+              type="button"
+              className="tt-button"
               onClick={() => onSelect(item)}
               disabled={loading || disabledIds.includes(item.Id)}
-              style={{ marginLeft: 8 }}
             >
               Select
             </button>
           </li>
         ))}
       </ul>
-      {hasMore && <button onClick={loadMore} disabled={loading}>Load more</button>}
+      {hasMore && <button type="button" className="tt-button" onClick={loadMore} disabled={loading}>Load more</button>}
     </div>
   );
 };
