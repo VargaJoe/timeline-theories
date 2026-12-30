@@ -517,13 +517,13 @@ async function smoke() {
       await mediaPanel.screenshot({ path: path.join(output, 'original-upload-and-sizes.png') });
       return { mediaId: item.Id, originalWidth: 700, originalHeight: 1000, originalSha256: sha256(bytes), exactOriginalPreserved: true };
     });
-    visitor = await session({ width: 1280, height: 400 }, 2);
+    visitor = await session({ width: 1280, height: 180 }, 2);
     await checked('Visitor offscreen generated card fetches zero bytes, then exactly one appropriate image and no source pool', async () => {
       await goto(visitor.page, '/timelines?filter=q');
       const card = visitor.page.locator(`a[href="/timelines/${timeline.Name}"]`);
       await card.waitFor({ state: 'attached' });
       const image = card.locator('[data-image-state]'); await image.waitFor({ state: 'attached' });
-      const box = await image.boundingBox(); assert(box && box.y >= 400, 'Small viewport must place the generated card outside the viewport.');
+      const box = await image.boundingBox(); assert(box && box.y >= visitor.page.viewportSize().height, 'Small viewport must place the generated card outside the viewport.');
       await sleep(750);
       const ownImages = () => visitor.requests.filter(request => request.path.startsWith(`/api/v1/images/${timeline.Id}/`));
       assert.equal(ownImages().length, 0, 'Offscreen image must not join the fetch queue.');
@@ -548,7 +548,9 @@ async function smoke() {
       const heading = visitor.page.getByRole('heading', { name: media[0].DisplayName, exact: true }); await heading.waitFor();
       const item = heading.locator('..').locator('..'); await item.locator('[data-image-state="loaded"]').waitFor();
       const thumbnail = visitor.requests.filter(request => request.path.startsWith(`/api/v1/images/${media[0].Id}/`)).at(-1);
-      assert(thumbnail.path.endsWith('/w320'), '120px DPR2 thumbnail should use320.');
+      const slot = await item.locator('[data-image-state="loaded"]').boundingBox();
+      assert(slot && slot.width > 80 && slot.width <= 160, 'Keep catalog thumbnails within the DPR2 w320 budget.');
+      assert(thumbnail.path.endsWith('/w320'), 'DPR2 thumbnail should use w320.');
       const mark = visitor.requests.length;
       await goto(visitor.page, '/media-library/' + media[0].Name);
       await visitor.page.locator('[data-image-state="loaded"]').first().waitFor();

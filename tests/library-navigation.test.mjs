@@ -77,6 +77,10 @@ const media = compile('services/mediaReader.ts', {
 });
 const timelines = compile('services/timelineReader.ts', { ...services, './cardReader': cardReader, './mediaReader': media });
 const common = {
+  '../hooks/useCatalogFilter': compile('hooks/useCatalogFilter.ts', { react, 'react-router-dom': router }),
+  '../components/Catalog': compile('components/Catalog.tsx', {
+    'react/jsx-runtime': jsx, './CollectionPlaceholder': widget('CollectionPlaceholder'),
+  }),
   '../hooks/useListReturn': compile('hooks/useListReturn.ts', { react }),
   '../context/EditorMode': moduleUrl('export const useEditorMode=()=>false;'),
   react, 'react/jsx-runtime': jsx, 'react-router-dom': router,
@@ -96,7 +100,7 @@ const { MediaItemViewPage } = await import(compile('pages/MediaItemViewPage.tsx'
   ...common, '../services/mediaReader': media,
 }));
 const { TimelineListPage } = await import(compile('pages/TimelineListPage.tsx', {
-  ...common, dompurify: moduleUrl('export default {sanitize:value=>value};'),
+  ...common, dompurify: moduleUrl('export default {sanitize:value=>({textContent:value})};'),
   '../context/useSharedAuth': auth, '../services/timelineReader': timelines,
   '../components/MediaCoverMontage': widget('MediaCoverMontage'),
 }));
@@ -211,9 +215,15 @@ async function allowRead(state, ui) {
   state.permissions.at(-1).resolve(true); return settle(ui);
 }
 function assertChrome(tree, kind) {
-  assert.ok(find(tree, node => node.type === 'PageHeader' && node.props.title === (kind === 'media' ? 'Media Library' : 'Timeline Library')));
-  assert.ok(button(tree, 'B')); assert.ok(button(tree, 'C'));
-  assert.ok(find(tree, node => kind === 'media' ? node.type === 'input' : node.type === 'select'));
+  assert.equal(text(find(tree, node => node.type === 'h1')), kind === 'media' ? 'Media Library' : 'Timeline Library');
+  assert.ok(find(tree, node => node.type === 'input' && node.props.type === 'search'));
+  const picker = find(tree, node => node.type === 'select' && node.props['aria-label'] === 'First letter');
+  assert.ok(picker);
+  assert.match(text(picker), /Starts with BStarts with C/);
+}
+function chooseLetter(tree, value) {
+  const picker = find(tree, node => node.type === 'select' && node.props['aria-label'] === 'First letter');
+  picker.props.onChange({ target: { value } });
 }
 let nextId = 0;
 function item(kind, title) {
@@ -229,6 +239,32 @@ function assertReadOnly(state) {
   assert.equal(state.gatewayCalls, 0, 'no native snapshots');
 }
 const pages = [['media', MediaLibraryPage], ['timeline', TimelineListPage]];
+
+test('media: search the full catalog, retain the CMS title and clear to all letters', async () => {
+  const state = fixture(), ui = host(MediaLibraryPage);
+  state.searchParams = new URLSearchParams('keep=1');
+  try {
+    let tree = ui.flush();
+    const picker = tree => find(tree, node => node.type === 'select' && node.props['aria-label'] === 'First letter');
+    assert.equal(picker(tree).props.value, '');
+    find(tree, node => node.type === 'input').props.onChange({ target: { value: '  Western  ' } });
+    tree = ui.flush();
+    assert.equal(state.requests.length, 1);
+    find(tree, node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+    tree = ui.flush();
+    assert.equal(state.searchParams.toString(), 'keep=1&q=Western');
+    assert.equal(picker(tree).props.value, 'search');
+    state.requests[1].resolve([{ ...item('media', 'Western archive'), Title: ':Western Brothers (1990)', Year: 1990, MediaType: ['TVSeason'] }]);
+    tree = await settle(ui);
+    assert.equal(text(find(tree, node => node.type === 'h2')), ':Western Brothers (1990)');
+    assert.equal(text(find(tree, node => node.props?.className === 'tt-meta')), 'TV Season');
+    assert.equal(text(find(tree, node => node.props?.className === 'tt-monogram')), 'WB');
+    chooseLetter(tree, '');
+    ui.flush();
+    assert.equal(state.searchParams.toString(), 'keep=1&filter=all');
+    assertReadOnly(state);
+  } finally { ui.unmount(); }
+});
 
 test('timeline: title search replaces the letter, pages across the library and returns from history', async () => {
   const state = fixture(), ui = host(TimelineListPage);
@@ -258,7 +294,7 @@ test('timeline: title search replaces the letter, pages across the library and r
     await pending;
     tree = ui.flush();
     assert.match(text(tree), /Boring.*Spring.*The Ring/s);
-    button(tree, 'C').props.onClick();
+    chooseLetter(tree, 'c');
     tree = ui.flush();
     assert.equal(state.searchParams.toString(), 'filter=c');
     assert.equal(search(tree).props.value, '');
@@ -271,7 +307,7 @@ test('timeline: title search replaces the letter, pages across the library and r
     assert.equal(state.requests[4].oDataOptions.query, first.oDataOptions.query);
     state.requests[4].resolve([]);
     tree = await settle(ui);
-    assert.match(text(tree), /Try another part of the title/);
+    assert.match(text(tree), /Try a different search/);
     button(tree, 'Clear').props.onClick();
     ui.flush();
     assert.equal(state.searchParams.toString(), 'filter=all');
@@ -491,7 +527,7 @@ for (const [kind, Component] of pages) {
       assert.equal(find(tree, node => node.type === 'CollectionPlaceholder'), undefined);
       for (let pass = 0; pass < 3; pass++) await settle(ui);
       assert.equal(state.requests.length, 1, 'An outage does not install a retry loop');
-      button(tree, kind === 'timeline' ? 'Try Again' : 'B').props.onClick(); tree = ui.flush();
+      button(tree, 'Try Again').props.onClick(); tree = ui.flush();
       assert.equal(state.requests.length, 2);
       assert.ok(find(tree, node => node.props?.['aria-busy'] === true));
       state.requests[1].resolve([item(kind, 'Recovered card')]); tree = await settle(ui);
@@ -558,10 +594,10 @@ for (const [kind, Component] of pages) {
       ui.flush();
       state.requests[0].resolve([item(kind, 'Original approved card')]); await settle(ui);
       assert.match(text(ui.render()), /Original approved card/);
-      button(ui.render(), 'B').props.onClick(); let tree = ui.flush();
+      chooseLetter(ui.render(), 'b'); let tree = ui.flush();
       assertChrome(tree, kind); assert.match(text(tree), /Original approved card/);
       assert.ok(find(tree, node => node.props?.['aria-busy'] === true));
-      button(tree, 'C').props.onClick(); tree = ui.flush();
+      chooseLetter(tree, 'c'); tree = ui.flush();
       assert.match(text(tree), /Original approved card/);
       assert.equal(state.requests.length, 3);
       assert.equal(state.requests[1].signal.aborted, true);
@@ -582,7 +618,7 @@ for (const [kind, Component] of pages) {
       ui.flush();
       state.requests[0].resolve([item(kind, 'Private previous identity')]); await settle(ui);
       assert.match(text(ui.render()), /Private previous identity/);
-      button(ui.render(), 'B').props.onClick(); ui.flush();
+      chooseLetter(ui.render(), 'b'); ui.flush();
       state.auth = { ...state.auth, accessToken: 'different-user', user: { sub: 'different-user' } };
       state.invalidate();
       let tree = ui.render(); assertChrome(tree, kind);
@@ -612,7 +648,7 @@ for (const [kind, Component] of pages) {
     try {
       ui.flush();
       state.requests[0].resolve([item(kind, 'Previous card one'), item(kind, 'Previous card two')]); await settle(ui);
-      button(ui.render(), 'B').props.onClick(); ui.flush();
+      chooseLetter(ui.render(), 'b'); ui.flush();
       console.error = () => {};
       state.requests[1].reject(Error('filter unavailable'));
       const tree = await settle(ui); assertChrome(tree, kind);
