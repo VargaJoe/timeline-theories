@@ -32,10 +32,15 @@ export const TimelineListPage: React.FC = () => {
     const saved = localStorage.getItem('timeline-sort-order');
     return (saved === 'alphabetical' || saved === 'created_desc') ? saved : 'alphabetical';
   });
-  const [characterFilter, setCharacterFilter] = useState<string>('');
-  const [isInitialized, setIsInitialized] = useState<boolean>(false);
+  const appliedSearchQuery = searchParams.get('q')?.trim() || '';
+  const filter = searchParams.get('filter')?.toLowerCase();
+  const characterFilter = appliedSearchQuery || !siteConfig.timelineList.enableAbcPagination || filter === 'all'
+    ? '' : filter && /^[a-z#]$/.test(filter) ? filter : 'a';
+  const [searchQuery, setSearchQuery] = useState(appliedSearchQuery);
+  useEffect(() => setSearchQuery(appliedSearchQuery), [appliedSearchQuery, characterFilter]);
   
-  // Pagination state for "All" view
+  // Pagination state for the current filter
+  const [loadedFilter, setLoadedFilter] = useState({ q: '', filter: 'all' });
   const [loadedTimelines, setLoadedTimelines] = useState<Timeline[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -59,22 +64,23 @@ export const TimelineListPage: React.FC = () => {
   };
 
   const handleCharacterFilterChange = (character: string) => {
-    // Only set loading if the filter is actually changing
-    if (character !== characterFilter) {
-      setCharacterFilter(character);
-      setLoading(true); // Show loading while fetching new data
-      // Reset pagination state when changing filters
-      setHasMore(false);
-      setLoadingMore(false);
-    }
-
-    // Update URL parameter
+    setSearchQuery('');
+    if (!appliedSearchQuery && character === characterFilter) return;
     const newParams = new URLSearchParams(searchParams);
-    if (character === '') {
-      newParams.set('filter', 'all');
-    } else {
-      newParams.set('filter', character);
-    }
+    newParams.delete('q');
+    newParams.set('filter', character || 'all');
+    setSearchParams(newParams);
+  };
+
+  const handleSearch = (event: React.FormEvent) => {
+    event.preventDefault();
+    const term = searchQuery.trim();
+    if (!term) return handleCharacterFilterChange('');
+    setSearchQuery(term);
+    if (term === appliedSearchQuery) return;
+    const newParams = new URLSearchParams(searchParams);
+    newParams.delete('filter');
+    newParams.set('q', term);
     setSearchParams(newParams);
   };
 
@@ -84,7 +90,7 @@ export const TimelineListPage: React.FC = () => {
     setLoadingMore(true);
     try {
       const timelines = await getTimelines(!!user, characterFilter, loadedTimelines.length,
-        siteConfig.timelineList.allViewPageSize, sortOrder, view.signal);
+        siteConfig.timelineList.allViewPageSize, sortOrder, view.signal, appliedSearchQuery);
       if (!view.active()) return;
       setLoadedTimelines(previous => [...previous, ...timelines]);
       setHasMore(timelines.length === siteConfig.timelineList.allViewPageSize);
@@ -100,7 +106,7 @@ export const TimelineListPage: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!isInitialized || authLoading) return;
+    if (authLoading) return;
     let disposed = false;
     const checkContext = captureOperationContext();
     const active = () => {
@@ -117,12 +123,14 @@ export const TimelineListPage: React.FC = () => {
     };
     currentView.current = { active, enqueue, signal: controller.signal };
     setLoading(true);
+    setHasMore(false);
     setLoadingMore(false);
     setError('');
-    void getTimelines(!!user, characterFilter, 0, listReturn.top, sortOrder, controller.signal)
+    void getTimelines(!!user, characterFilter, 0, listReturn.top, sortOrder, controller.signal, appliedSearchQuery)
       .then(timelines => {
         if (!active()) return;
         setMediaCovers({});
+        setLoadedFilter({ q: appliedSearchQuery, filter: characterFilter || 'all' });
         setLoadedTimelines(timelines);
         setHasMore(timelines.length === listReturn.top);
         enqueue(timelines);
@@ -139,34 +147,7 @@ export const TimelineListPage: React.FC = () => {
       controller.abort();
       currentView.current = null;
     };
-  }, [characterFilter, sortOrder, isInitialized, user, accessToken, authLoading, permissionRevision, reloadRevision, listReturn.top]);
-
-  // Sync characterFilter with URL parameters
-  useEffect(() => {
-    if (!siteConfig.timelineList.enableAbcPagination) {
-      if (characterFilter !== '') {
-        setCharacterFilter('');
-      }
-      setIsInitialized(true);
-      return;
-    }
-    
-    const filterParam = searchParams.get('filter');
-    let expectedFilter = 'a'; // Default
-    if (filterParam === 'all') {
-      expectedFilter = '';
-    } else if (filterParam && /^[a-z#]$/i.test(filterParam)) {
-      expectedFilter = filterParam;
-    }
-    
-    if (characterFilter !== expectedFilter) {
-      setCharacterFilter(expectedFilter);
-      setLoading(true);
-      setHasMore(false);
-      setLoadingMore(false);
-    }
-    setIsInitialized(true);
-  }, [searchParams, characterFilter]);
+  }, [characterFilter, appliedSearchQuery, sortOrder, user, accessToken, authLoading, permissionRevision, reloadRevision, listReturn.top]);
 
   // Load background image from SenseNet
   useEffect(() => {
@@ -261,6 +242,25 @@ export const TimelineListPage: React.FC = () => {
             ))}
           </div>
 
+          <form role="search" onSubmit={handleSearch}
+            style={{ display: 'flex', flex: '1 1 400px', minWidth: 0, maxWidth: 520, gap: 8, flexWrap: 'wrap' }}>
+            <input type="search" aria-label="Search all timeline titles" placeholder="Search all timeline titles"
+              maxLength={200} value={searchQuery} onChange={event => setSearchQuery(event.target.value)}
+              style={{ flex: '1 1 190px', minWidth: 0, height: 44, padding: '0 12px', borderRadius: 6,
+                fontSize: 16, border: '1px solid #fff', background: '#fff', color: '#1e3b73' }} />
+            <button type="submit" style={{ minHeight: 44, padding: '0 16px', background: '#fff', color: '#1e3b73',
+              fontSize: 16, fontWeight: 600, borderRadius: 6, border: '1px solid #fff', cursor: 'pointer' }}>
+              Search
+            </button>
+            {appliedSearchQuery && (
+              <button type="button" onClick={() => handleCharacterFilterChange('')}
+                style={{ minHeight: 44, padding: '0 12px', background: 'transparent', color: '#fff',
+                  fontSize: 16, borderRadius: 6, border: '1px solid #fff', cursor: 'pointer' }}>
+                Clear
+              </button>
+            )}
+          </form>
+
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <label htmlFor="timeline-sort" style={{ fontWeight: 500, color: '#fff' }}>Sort by:</label>
             <select
@@ -313,7 +313,8 @@ export const TimelineListPage: React.FC = () => {
 
       <div aria-label="Timelines" aria-busy={loading} style={{ maxWidth: 1200, margin: '0 auto', padding: '0 20px 40px 20px' }}>
         <div role="status" style={{ minHeight: 24, marginBottom: 8, color: '#52627a', fontSize: 14 }}>
-          {loading ? (visibleTimelines.length ? 'Updating timelines…' : 'Loading timelines…') : ''}
+          {loading ? (visibleTimelines.length ? 'Updating timelines…' : 'Loading timelines…')
+            : !error && appliedSearchQuery && <span style={{ overflowWrap: 'anywhere' }}>Title results for “{appliedSearchQuery}”</span>}
         </div>
         {error && <div role="alert" style={{ padding: 16, marginBottom: 16, background: '#fef2f2', color: '#b91c1c', borderRadius: 8 }}>
           {error}{visibleTimelines.length > 0 && ' Previously loaded timelines remain below.'}
@@ -332,7 +333,7 @@ export const TimelineListPage: React.FC = () => {
           }}>
             <h3 style={{ marginBottom: 16, color: '#495057', fontSize: 24 }}>No timelines found</h3>
             <p style={{ color: '#6c757d', marginBottom: 32, fontSize: 16 }}>
-              It looks like there are no timelines available yet. 
+              {appliedSearchQuery ? 'Try another part of the title or clear your search.' : 'It looks like there are no timelines available yet.'}
             </p>
             {editing && <Suspense fallback={null}><PermissionContent fallback={null} operations={[{ target: timelinesPath, action: 'create', contentType: TIMELINE_CONTENT_TYPE }]}>
               <Link 
@@ -364,7 +365,7 @@ export const TimelineListPage: React.FC = () => {
               className="timeline-list-grid"
               style={{ 
                 display: 'grid', 
-                gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', 
+                gridTemplateColumns: 'repeat(auto-fill, minmax(min(300px, 100%), 1fr))',
                 gap: 24,
                 maxWidth: '100%',
                 opacity: loading ? 0.65 : 1,
@@ -391,6 +392,7 @@ export const TimelineListPage: React.FC = () => {
                   }}>
                     <Link 
                       to={`/timelines/${pathSegment}`} onClick={listReturn.remember}
+                      state={loadedFilter}
                       style={{ 
                         textDecoration: 'none',
                         color: 'inherit',

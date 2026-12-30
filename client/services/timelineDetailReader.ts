@@ -9,8 +9,14 @@ import type { Timeline } from './timelineService';
 
 const pageSize = 100;
 type CmsContent = { Id: number; Name: string; Path: string; Type: string; DisplayName: string } & Record<string, unknown>;
-type Media = CmsContent & Pick<MediaItemRef, 'CoverImageBin'>;
-type Entry = CmsContent & { MediaItem?: Media | Media[] | null; Position: number; Notes?: string };
+type Media = CmsContent & Pick<MediaItemRef, 'CoverImageBin' | 'ReleaseDate' | 'PublicationYear'> & { Year?: number };
+type Entry = CmsContent & {
+  MediaItem?: Media | Media[] | null;
+  Position: number;
+  ChronologicalDate?: string;
+  ReleaseOrderPosition?: number;
+  Notes?: string;
+};
 export type TimelineHeader = CmsContent & { Description?: string; CreationDate?: string; SortOrder?: string | string[]; TimelineType?: string | string[] };
 
 export async function readTimeline(name: string, signal: AbortSignal): Promise<Timeline> {
@@ -65,8 +71,9 @@ export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortS
         metadata: 'no',
         query: `+TypeIs:${TIMELINE_ENTRY_CONTENT_TYPE} +Hidden:0`,
         select: [
-          'Id', 'Path', 'Type', 'Name', 'Position', 'DisplayName', 'Notes',
+          'Id', 'Path', 'Type', 'Name', 'Position', 'DisplayName', 'Notes', 'ChronologicalDate', 'ReleaseOrderPosition',
           'MediaItem/Id', 'MediaItem/Name', 'MediaItem/DisplayName', 'MediaItem/Path', 'MediaItem/Type', 'MediaItem/CoverImageBin',
+          'MediaItem/ReleaseDate', 'MediaItem/PublicationYear', 'MediaItem/Year',
         ],
         expand: ['MediaItem'],
         orderby, top: pageSize, skip,
@@ -89,6 +96,8 @@ export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortS
         mediaItem: expandedMedia(row.MediaItem),
         timelineId: Number(timeline.id),
         position: Number(row.Position),
+        chronologicalDate: row.ChronologicalDate,
+        releaseOrderPosition: row.ReleaseOrderPosition,
         notes: row.Notes,
       };
     });
@@ -103,6 +112,8 @@ export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortS
         Name: media.Name,
         DisplayName: media.DisplayName || media.Name,
         CoverImageBin: media.CoverImageBin,
+        ReleaseDate: media.ReleaseDate,
+        PublicationYear: media.PublicationYear || media.Year,
         // Keep the text readable on an image query failure without guessing a fallback.
         image: images ? images.get(media.Id) : { state: 'blocked' as const },
       },

@@ -30,11 +30,12 @@ export async function connect(config, token, saveReceipt, options = {}) {
     return data;
   };
   const link = row => new URL('/timelines/' + encodeURIComponent(row.Name), config.baseUrl).href;
-  async function list(kind, query = {}) {
+  async function list(kind, query = {}, anonymous = false) {
     const items = [];
     let skip = 0;
     for (;;) {
-      const result = await call('/' + kind + '?' + new URLSearchParams({ ...query, top: 100, skip, includeHidden: true }));
+      const request = anonymous ? client.request : call;
+      const result = await request('/' + kind + '?' + new URLSearchParams({ ...query, top: 100, skip, includeHidden: !anonymous }));
       items.push(...result.items);
       const next = result.page.nextSkip;
       if (next === null) return items;
@@ -73,7 +74,27 @@ export async function connect(config, token, saveReceipt, options = {}) {
     return { inspected: timelines.length, findings };
   }
   const schema = async type => (await call('/schemas/' + type)).data;
-  return { read, lookup, link, list, entries, commit, resume, audit, schema };
+  async function publish(url) {
+    const timeline = await lookup(url);
+    const visitor = async id => (await client.request('/content/' + id)).data;
+    const rows = await entries(timeline.Id);
+    try {
+      await visitor(timeline.Id);
+      const publicIds = new Set((await list('entries', { timelineId: timeline.Id }, true)).map(row => row.Id));
+      if (rows.some(row => !publicIds.has(row.Id))) throw new Error('Some entries are private.');
+      for (const id of new Set(rows.map(row => row.MediaItem))) await visitor(id);
+      if (timeline.CoverImageBin?.Size > 0) {
+        const bytes = await client.request('/content/' + timeline.Id + '/cover', { binary: true });
+        if (!bytes.length) throw new Error('Missing cover.');
+      }
+    } catch (error) {
+      throw new Error('Could not confirm visitor access to the timeline, entries, media or cover. Check the CMS permissions.', { cause: error });
+    }
+    if (!timeline.IsVisible) await commit([update(timeline, { IsVisible: true })]);
+    if ((await visitor(timeline.Id)).IsVisible !== true) throw new Error('Catalog visibility could not be verified.');
+    return { link: link(timeline), entries: rows.length, public: true };
+  }
+  return { read, lookup, link, list, entries, commit, resume, audit, schema, publish };
 }
 
 function filmYear(film) {

@@ -157,6 +157,7 @@ export default function TimelineEditorPage() {
   const [showBulkUpdateDialog, setShowBulkUpdateDialog] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [editTitle, setEditTitle] = useState('');
+  const [editVisible, setEditVisible] = useState(false);
   const [editDescription, setEditDescription] = useState('');
   const [editSortOrder, setEditSortOrder] = useState<'chronological' | 'release'>('chronological');
   const [editLoading, setEditLoading] = useState(false);
@@ -371,6 +372,7 @@ export default function TimelineEditorPage() {
               onClick={() => {
                 if (!editMode) {
                   setEditTitle(timeline.displayName);
+                  setEditVisible(!!timeline.isVisible);
                   setEditDescription(timeline.description || '');
                   setEditSortOrder(timeline.sort_order === 'release' ? 'release' : 'chronological');
                   setShowImageTools(false);
@@ -669,10 +671,10 @@ export default function TimelineEditorPage() {
               setEditLoading(true);
               try {
                 if (directEditor()) {
-                  const saved = await saveTimeline(timeline, editTitle, editDescription, editSortOrder);
+                  const saved = await saveTimeline(timeline, editTitle, editDescription, editSortOrder, editVisible);
                   checkContext();
                   setTimeline(current => current?.id === saved.id ? { ...current, displayName: saved.displayName,
-                    description: saved.description, sort_order: saved.sort_order, revision: saved.revision } : current);
+                    description: saved.description, sort_order: saved.sort_order, isVisible: saved.isVisible, revision: saved.revision } : current);
                   setEditMode(false);
                   return;
                 }
@@ -683,8 +685,9 @@ export default function TimelineEditorPage() {
                     DisplayName: editTitle,
                     Description: editDescription,
                     SortOrder: editSortOrder,
+                    IsVisible: editVisible,
                 }, timeline.revision);
-                setTimeline(t => t ? { ...t, revision: updated.d.revision, displayName: editTitle, description: editDescription, sort_order: editSortOrder } : t);
+                setTimeline(t => t ? { ...t, revision: updated.d.revision, displayName: editTitle, description: editDescription, sort_order: editSortOrder, isVisible: editVisible } : t);
                 setEditMode(false);
               } catch (error) {
                 if (error instanceof UnconfirmedWrite) setUnconfirmed(true);
@@ -731,6 +734,10 @@ export default function TimelineEditorPage() {
                 className="quill-editor-dark"
               />
             </div>
+            <label style={{ display: 'block', marginBottom: 16 }}>
+              <input type="checkbox" checked={editVisible} onChange={event => setEditVisible(event.target.checked)} disabled={editLoading} />
+              List in the public catalog for visitors who already have read access
+            </label>
             <div style={{ marginBottom: 16 }}>
               <label style={{ fontWeight: 500, color: '#333', display: 'block', marginBottom: 4 }}>Sort Order</label>
               <select

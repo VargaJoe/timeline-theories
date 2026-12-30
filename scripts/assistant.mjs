@@ -4,6 +4,8 @@ import { connect, createFilmClub, order, update } from './list-assistant.mjs';
 
 export async function execute(site, task) {
   switch (task.action) {
+    case 'publish':
+      return site.publish(task.link);
     case 'audit':
       return site.audit();
     case 'film-club':

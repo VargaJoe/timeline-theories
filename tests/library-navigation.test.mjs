@@ -119,7 +119,7 @@ function fixture() {
     },
     loadCollection({ path, oDataOptions, requestInit }) {
       const { select, expand, query } = oDataOptions;
-      const response = results => ({ d: { results, __count: results.length } });
+      const response = (results, count = results.length) => ({ d: { results, __count: count } });
       if (select.some(field => /Actions|revision|CreatedBy/i.test(field)) || expand?.includes('Actions')) {
         this.editorCalls++;
         throw Error('Unexpected editor data');
@@ -130,7 +130,7 @@ function fixture() {
       }
       const pending = deferred();
       const bucket = expand?.includes('MediaItem') ? this.montages : this.requests;
-      bucket.push({ path, oDataOptions, signal: requestInit.signal, ...pending, resolve: rows => pending.resolve(response(rows)) });
+      bucket.push({ path, oDataOptions, signal: requestInit.signal, ...pending, resolve: (rows, count) => pending.resolve(response(rows, count)) });
       return pending.promise;
     },
     invalidate() { this.epoch++; for (const listener of this.listeners) listener(); },
@@ -229,6 +229,85 @@ function assertReadOnly(state) {
   assert.equal(state.gatewayCalls, 0, 'no native snapshots');
 }
 const pages = [['media', MediaLibraryPage], ['timeline', TimelineListPage]];
+
+test('timeline: title search replaces the letter, pages across the library and returns from history', async () => {
+  const state = fixture(), ui = host(TimelineListPage);
+  state.auth = { isAuthenticated: false, isLoading: false, accessToken: '', user: null };
+  const search = tree => find(tree, node => node.type === 'input' && node.props.type === 'search');
+  try {
+    let tree = ui.flush();
+    search(tree).props.onChange({ target: { value: '  RiNG  ' } });
+    tree = ui.flush();
+    assert.equal(state.requests.length, 1, 'typing does not fetch results');
+    find(tree, node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+    ui.flush();
+    assert.equal(state.requests[0].signal.aborted, true);
+    const saved = state.searchParams.toString();
+    assert.equal(saved, 'q=RiNG');
+    const first = state.requests[1];
+    assert.match(first.oDataOptions.query, /\+IsVisible:true \+DisplayName:"\*ring\*"/);
+    assert.doesNotMatch(first.oDataOptions.query, /DisplayName:"a\*"|Description:/);
+    first.resolve([item('timeline', 'Boring'), item('timeline', 'Spring')]);
+    tree = await settle(ui);
+    assert.deepEqual(find(tree, node => node.type === 'Link').props.state, { q: 'RiNG', filter: 'all' });
+    const pending = button(tree, 'Load More Timelines').props.onClick();
+    const next = state.requests[2];
+    assert.match(next.oDataOptions.query, /DisplayName:"\*ring\*"/);
+    assert.equal(next.oDataOptions.skip, 2);
+    next.resolve([item('timeline', 'The Ring')]);
+    await pending;
+    tree = ui.flush();
+    assert.match(text(tree), /Boring.*Spring.*The Ring/s);
+    button(tree, 'C').props.onClick();
+    tree = ui.flush();
+    assert.equal(state.searchParams.toString(), 'filter=c');
+    assert.equal(search(tree).props.value, '');
+    state.requests[3].resolve([item('timeline', 'Cinema')]);
+    tree = await settle(ui);
+    assert.deepEqual(find(tree, node => node.type === 'Link').props.state, { q: '', filter: 'c' });
+    state.searchParams = new URLSearchParams(saved);
+    tree = ui.flush();
+    assert.equal(search(tree).props.value, 'RiNG');
+    assert.equal(state.requests[4].oDataOptions.query, first.oDataOptions.query);
+    state.requests[4].resolve([]);
+    tree = await settle(ui);
+    assert.match(text(tree), /Try another part of the title/);
+    button(tree, 'Clear').props.onClick();
+    ui.flush();
+    assert.equal(state.searchParams.toString(), 'filter=all');
+    assertReadOnly(state);
+  } finally { ui.unmount(); }
+});
+
+test('timeline: literal title phrases can match beyond the first hundred candidates without adding query operators', async () => {
+  const state = fixture(), ui = host(TimelineListPage);
+  const term = 'Fény? * " +Hidden:1';
+  state.searchParams = new URLSearchParams({ q: term, filter: 'z' });
+  try {
+    ui.flush();
+    const candidates = Array.from({ length: 100 }, (_, i) => item('timeline', 'Hidden ' + i));
+    const match = item('timeline', 'A ' + term.toLowerCase() + ' story');
+    const initial = state.requests[0];
+    assert.match(initial.oDataOptions.query, /DisplayName:"\*hidden\*"/);
+    assert.doesNotMatch(initial.oDataOptions.query, /Hidden:1|DisplayName:"z\*"/);
+    initial.resolve(candidates, 101);
+    await settle(ui);
+    const page = state.requests[1];
+    assert.equal(page.oDataOptions.skip, 0);
+    assert.ok(!page.oDataOptions.select.includes('Description'));
+    page.resolve(candidates, 101);
+    await settle(ui);
+    assert.equal(state.requests[2].oDataOptions.skip, 100);
+    state.requests[2].resolve([match], 101);
+    await settle(ui);
+    assert.ok(state.requests[3].oDataOptions.query.includes('+Id:(' + match.Id + ')'));
+    state.requests[3].resolve([match]);
+    const tree = await settle(ui);
+    assert.ok(text(tree).includes(match.DisplayName));
+    assert.doesNotMatch(text(tree), /Hidden 0/);
+    assertReadOnly(state);
+  } finally { ui.unmount(); }
+});
 
 test('default route gates show pending access, an actionable outage and a separate real denial', async () => {
   const state = fixture();
