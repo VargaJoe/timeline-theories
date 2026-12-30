@@ -1,0 +1,147 @@
+import { randomUUID } from 'node:crypto';
+import { createClient } from './m1-client.mjs';
+
+export const update = (row, fields) => ({ action: 'update', targetId: row.Id, expectedRevision: row.revision, fields });
+export const order = (timelineId, rows) => ({
+  action: 'order', timelineId, entries: rows.map(({ Id: id, revision }) => ({ id, revision })),
+});
+
+export function timelineName(url, baseUrl) {
+  const link = new URL(url);
+  const match = /^\/timelines\/([^/]+)\/?$/.exec(link.pathname);
+  const name = match && decodeURIComponent(match[1]);
+  if (link.origin !== new URL(baseUrl).origin || link.username || link.password || link.searchParams.has('with') ||
+      !name || /[/\\\u0000-\u001f]/.test(name) || name === '.' || name === '..') throw new Error('Expected a timeline link for the configured site.');
+  return name;
+}
+
+// A fresh client can continue from a link and its own grant. Keep plan identifiers
+// outside the conversation so an interrupted apply can use the original receipt.
+export async function connect(config, token, saveReceipt, options = {}) {
+  const client = createClient(config);
+  const capabilities = await client.verify();
+  if (!capabilities.authentication.scopedCredentials || !/^tta_[a-zA-Z0-9_-]{43}$/.test(token)) throw new Error('Expected an application grant.');
+  const call = (path, args) => client.request(path, { ...args, token });
+  const read = async id => (await call('/content/' + id)).data;
+  const lookup = async url => {
+    const target = config.project + '/Timelines/' + timelineName(url, config.baseUrl);
+    const { data } = await call('/lookup', { method: 'POST', body: { target } });
+    if (data.Type !== 'Timeline' || data.Path.toLowerCase() !== target.toLowerCase()) throw new Error('Unexpected timeline.');
+    return data;
+  };
+  const link = row => new URL('/timelines/' + encodeURIComponent(row.Name), config.baseUrl).href;
+  async function list(kind, query = {}) {
+    const items = [];
+    let skip = 0;
+    for (;;) {
+      const result = await call('/' + kind + '?' + new URLSearchParams({ ...query, top: 100, skip, includeHidden: true }));
+      items.push(...result.items);
+      const next = result.page.nextSkip;
+      if (next === null) return items;
+      if (!Number.isSafeInteger(next) || next <= skip) throw new Error('Invalid continuation.');
+      skip = next;
+    }
+  }
+  const entries = async timelineId => (await list('entries', { timelineId })).sort((a,b) => a.Position - b.Position || a.Id - b.Id);
+  const resume = ({ planId, key }) => call('/plans/' + planId + '/apply', { method: 'POST', body: {}, idempotencyKey: key });
+  async function commit(commands) {
+    if (!commands.length) return [];
+    const plan = await call('/plans', { method: 'POST', body: { commands } });
+    if (plan.repositoryWrites !== 0 || !plan.id || plan.counts.commands !== commands.length) throw new Error('Invalid preview.');
+    const receipt = { planId: plan.id, key: randomUUID() };
+    await saveReceipt(receipt);
+    let result;
+    try { result = await resume(receipt); }
+    catch (error) {
+      if (error.result?.planId === receipt.planId && Array.isArray(error.result.completed)) {
+        await options.onComplete?.(error.result, commands);
+      }
+      throw error;
+    }
+    if (!result.ok || result.completed.length !== commands.length) throw new Error('Inspect the saved plan before continuing.');
+    await options.onComplete?.(result, commands);
+    return result.completed.map(item => item.result.id);
+  }
+  async function audit() {
+    const timelines = await list('timelines');
+    const findings = [];
+    for (const row of timelines) {
+      const empty = !(await call('/entries?' + new URLSearchParams({ timelineId: row.Id, top: 1, includeHidden: true }))).items.length;
+      const missingDescription = !row.Description?.trim();
+      if (empty || missingDescription) findings.push({ id: row.Id, link: link(row), empty, missingDescription });
+    }
+    return { inspected: timelines.length, findings };
+  }
+  const schema = async type => (await call('/schemas/' + type)).data;
+  return { read, lookup, link, list, entries, commit, resume, audit, schema };
+}
+
+function filmYear(film) {
+  if (typeof film.title !== 'string' || !film.title.trim()) throw new Error('Film title required.');
+  const date = film.releaseDate;
+  if (date != null && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+      new Date(date).toISOString().slice(0, 10) !== date)) throw new Error('Invalid release date.');
+  const year = film.year ?? (date ? Number(date.slice(0, 4)) : undefined);
+  if (year !== undefined && (!Number.isInteger(year) || year < 1 || year > 2100 || (date && Number(date.slice(0, 4)) !== year))) {
+    throw new Error('Invalid or conflicting release year.');
+  }
+  return year;
+}
+
+export function matchFilm(candidates, film) {
+  const normalized = value => String(value).normalize('NFC').trim().toLowerCase();
+  const expected = filmYear(film);
+  const year = row => row.Year || (row.ReleaseDate?.startsWith('0001-') ? undefined : Number(row.ReleaseDate?.slice(0, 4)));
+  const matches = candidates.filter(row => row.Type === 'MediaItem' && normalized(row.DisplayName) === normalized(film.title)
+    && [row.MediaType].flat().includes('movie') && (!year(row) || !expected || year(row) === expected));
+  if (matches.length > 1 || (matches.length && expected && !year(matches[0]))) throw new Error('Ambiguous film: ' + film.title);
+  return matches[0]?.Id;
+}
+
+export async function createFilmClub(site, brief) {
+  if (!brief.films.length || !brief.sessions.length || brief.sessions.some(s => !Number.isInteger(s.film) || !brief.films[s.film])) {
+    throw new Error('Each session must reference a film.');
+  }
+  const ids = [], missing = [], seen = new Set();
+  for (const [index, film] of brief.films.entries()) {
+    const identity = JSON.stringify([filmYear(film), film.title.normalize('NFC').trim().toLowerCase()]);
+    if (seen.has(identity)) throw new Error('Repeat the session instead of duplicating a film.');
+    seen.add(identity);
+    ids[index] = matchFilm(await site.list('media', { search: film.title }), film);
+    if (!ids[index]) missing.push(index);
+  }
+  if (missing.some(i => brief.films[i].year && !brief.films[i].releaseDate) &&
+      !(await site.schema('MediaItem')).fields.some(field => field.name === 'Year' && field.writable)) {
+    throw new Error('Provide a full release date for new films. This catalog has no writable year field.');
+  }
+  const created = await site.commit(missing.map(index => {
+    const film = brief.films[index];
+    return { action: 'create', type: 'MediaItem', fields: {
+      Name: brief.name + '-film-' + index, DisplayName: film.title, Title: film.title, MediaType: 'movie',
+      ...(film.releaseDate ? { ReleaseDate: film.releaseDate } : film.year ? { Year: film.year } : {}),
+    } };
+  }));
+  missing.forEach((index, i) => { ids[index] = created[i]; });
+  const [timelineId] = await site.commit([{ action: 'create', type: 'Timeline', fields: {
+    Name: brief.name, DisplayName: brief.title, Description: brief.description,
+    TimelineType: 'chronological', SortOrder: 'chronological', IsVisible: false,
+  } }]);
+  if (brief.cover) {
+    const { mimeType, bytesBase64 } = brief.cover;
+    await site.commit([{ action: 'cover', targetId: timelineId, expectedRevision: (await site.read(timelineId)).revision,
+      mimeType, bytesBase64, fileName: 'club-cover' }]);
+  }
+  await site.commit(brief.sessions.map(({ film, notes }, index) => ({
+    action: 'create', type: 'TimelineEntry', parentId: timelineId, fields: {
+      Name: brief.name + '-session-' + index, DisplayName: brief.films[film].title,
+      MediaItem: ids[film], Position: index + 1, Notes: notes,
+    },
+  })));
+  const timeline = await site.read(timelineId);
+  if (timeline.DisplayName !== brief.title || timeline.Description !== brief.description ||
+      timeline.IsVisible !== false || (brief.cover && !(timeline.CoverImageBin?.Size > 0))) throw new Error('Unexpected timeline readback.');
+  const rows = await site.entries(timelineId);
+  if (rows.length !== brief.sessions.length || rows.some((row, i) =>
+    row.Position !== i + 1 || row.MediaItem !== ids[brief.sessions[i].film] || row.Notes !== brief.sessions[i].notes)) throw new Error('Incomplete film club.');
+  return { link: site.link(timeline), timeline, rows, reused: ids.length - missing.length };
+}

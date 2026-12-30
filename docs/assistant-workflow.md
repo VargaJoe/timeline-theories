@@ -1,0 +1,34 @@
+# Working with personal timelines
+
+Use Node 22.21 or later. Follow [M1 connection and hosting](m1-native-api.md) for target discovery and an owner-issued, revocable JSON grant. Only use the designated repository, project and account. Keep the grant, task inputs, outputs and receipt directory private and outside Git. Save operations require the appropriate existing scopes. Film club creation needs content:read, timelines:write, entries:write and media:write. Include covers:write when supplying artwork.
+
+```sh
+node scripts/assistant.mjs config.json grant.json task.json private-receipts
+```
+
+The client verifies the target before using a grant. Supply one JSON task. It prints results to stdout and saved plan IDs to stderr. Pass the timeline link from the result to a fresh session with its own grant. Use occurrence IDs from inspect when editing a repeated work.
+
+```json
+{
+  "action": "film-club",
+  "privateParentVerified": true,
+  "name": "weekend-screenings",
+  "title": "Weekend screenings",
+  "description": "Two perspectives on the same film.",
+  "films": [{ "title": "Example film", "releaseDate": "2002-03-19" }],
+  "sessions": [
+    { "film": 0, "notes": "Watch the opening." },
+    { "film": 0, "notes": "Revisit the opening after the ending." }
+  ]
+}
+```
+
+- Verify the parent’s inherited permissions with the site owner before setting privateParentVerified. IsVisible controls catalog inclusion only. New media follows the media library's own permissions. Do not put private notes into shared media. Verify anonymous list and direct-link access separately.
+- Use one film definition per title and year. Session indexes start at zero. Ambiguous matches stop the task. For artwork, include a cover object with mimeType and bytesBase64 from an authorized image. Otherwise the list uses its existing automatic presentation.
+- Use `{"action":"inspect","link":"https://localhost:8080/timelines/weekend-screenings"}` to read the current list. For `edit` include the link and either a complete `order` array of occurrence IDs, a `notes` object keyed by occurrence ID, or both. Inspect again before reporting the result.
+- Use `{"action":"audit"}` for the readable catalog, including hidden items. Empty means no readable entries. For `describe` supply `lists` with only the authorized link and description pairs. Existing descriptions are preserved.
+- Each write previews a plan and saves its ID and key before applying. Operations across plans are not atomic. After interruption inspect the current items, then use the original grant and the saved plan ID and key with [M1 recovery](m1-native-api.md). Do not restart a creation task blindly. Keep the original credentials until all receipts are reconciled.
+
+## Local acceptance
+
+Run `npm run local:check`, then `node scripts/m2-assistant-smoke.mjs --local-handlers` with the local stock fixtures and Chromium installed. M0_PLAYWRIGHT_MODULE_PATH and M0_CHROMIUM_EXECUTABLE_PATH override the local defaults. This exercises the current request and background handlers over loopback HTTPS with local Blobs and the live local CMS. Browser checks use the app at https://localhost:8080. Omitting the flag sends API traffic through the running local app as well. The smoke creates its own fixtures, replays a saved apply, continues with a fresh grant, checks the mobile editor, deletes its own items and revokes both grants. Handler counts exclude browser traffic, SNAuth login and cleanup. The local timing includes the test harness and is unsuitable for production latency estimates.
