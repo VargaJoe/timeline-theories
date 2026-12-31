@@ -30,8 +30,11 @@ async function makeContext(credential, grant, scopes, config, store) {
   const repo = new StockRepository(config,credential), identity = await repo.identity();
   if (grant && identity.Id !== grant.identity) throw new DomainError('identity_mismatch','Backend credential identity changed.',401);
   const principal = grant ? 'grant:' + grant.id : credential ? 'session:' + identity.Id + ':' + hash(credential.value) : 'visitor';
-  const context = { repo, journal:new MutationJournal(store,principal,repo), credential, grant, scopes, identity, principal, check: async () => {
+  const checkGrant = async () => {
     if (grant && !await store.active(grant.id)) throw new DomainError('credential_revoked','Credential expired or was revoked before dispatch.',401);
+  };
+  const context = { repo, journal:new MutationJournal(store,principal,repo), credential, grant, scopes, identity, principal, checkGrant, check: async () => {
+    await checkGrant();
     const current = await repo.identity();
     if (current.Id !== identity.Id) throw new DomainError('identity_mismatch','Backend identity changed before dispatch.',401);
     if (grant && !await store.active(grant.id)) throw new DomainError('credential_revoked','Credential expired or was revoked during backend identity verification.',401);

@@ -243,7 +243,7 @@ async function main() {
   if (watchOrder) {
     assert.ok(handlers, 'Watch order testing requires isolated application storage.');
     const { verifyWatchOrder } = await import('./lib/watch-order-sample.mjs');
-    return verifyWatchOrder({ site, prefix, origin, editorSession, log, owned, fixtureDelete });
+    return verifyWatchOrder({ site, prefix, origin, editorSession, log, owned, fixtureDelete, counts: handlers.counts });
   }
   if (catalogSample) {
     assert.ok(handlers, 'Catalog testing requires isolated application storage.');
@@ -367,8 +367,11 @@ async function cleanup() {
         deletes.push(fixtureDelete(id, await original.read(id)));
       } catch (error) { errors.push([id, error.code || error.message]); }
     }
-    for (let i = 0; i < deletes.length; i += 50) {
-      try { await original.commit(deletes.slice(i, i + 50)); }
+    // Keep the watch-order sample's mixed book and media cleanup within the
+    // stock repository timeout even while it recycles a large library.
+    const batchSize = watchOrder && types.includes('MediaItem') ? 3 : 50;
+    for (let i = 0; i < deletes.length; i += batchSize) {
+      try { await original.commit(deletes.slice(i, i + batchSize)); }
       catch (error) { errors.push([types, error.code || error.message]); }
     }
   }

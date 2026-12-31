@@ -44,6 +44,15 @@ async function setup(t, extra = {}) {
       const url = new URL(req.url, 'https://localhost'), credential = req.headers.apikey || req.headers.authorization?.replace(/^Bearer /, '');
       state.requests.push({ method: req.method, path: url.pathname, permissions: url.searchParams.get('permissions'), select: url.searchParams.get('$select'), expand: url.searchParams.get('$expand'), credential });
       if (state.onRequest) await state.onRequest({ req, url });
+      if (state.lookupRows && url.pathname === '/odata.svc' + projectRoot) {
+        state.lookupQueries ??= [];
+        state.lookupQueries.push(url.searchParams);
+        if (url.searchParams.get('$select')?.includes('ApiKey')) {
+          const results = state.keyRows ?? [];
+          return send(res, 200, { results, __count: results.length });
+        }
+        return send(res, 200, { results: state.lookupRows, __count: state.lookupRows.length });
+      }
       if (url.pathname.endsWith('/GetCurrentUser')) return send(res, credential === 'rejected' ? 401 : 200, { Id: credential === 'other-user' ? 99 : 42, Name: 'AuthenticatedFixture', Path: '/Root/IMS/Public/AuthenticatedFixture' });
       if (await imageFixture.handle(req, res, url)) return;
       if (url.pathname.endsWith('/GetSchema')) {
@@ -105,6 +114,87 @@ async function setup(t, extra = {}) {
   }
   return { app, config, state, content, contents, request, enqueue, background, runNext, finish, invocations, preview };
 }
+
+test('a saved episode lookup uses one identity and one scoped SN Client query without a job', async t => {
+  const f = await setup(t);
+  const library = { Id: 2, Path: f.config.projectRoot + '/MediaLibrary', Type: 'Folder' };
+  const episode = { ...f.content, Title: '', DisplayName: 'North (2002) S01E02',
+    MediaType: ['tvepisode'], Actions: [{ Name: 'Edit', Forbidden: false }] };
+  delete episode.VersionId;
+  const lookup = (token = 'owner-user', extra = {}) => f.app.handleRequest(f.request('providers/media/lookup', {
+    method: 'POST', token, body: { mediaItem: { Id: 10, Title: 'Ignore me' }, preferredSources: ['tvmaze'], ...extra },
+  }));
+  const original = globalThis.fetch;
+  const external = [];
+  let revokeAfterSearch;
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = new URL(input.url ?? input);
+    if (url.hostname !== 'api.tvmaze.com') return original(input, init);
+    external.push(url);
+    if (revokeAfterSearch) await f.app.store.revoke(revokeAfterSearch, 42);
+    return Response.json(url.pathname === '/search/shows'
+      ? [{ show: { id: 64, name: 'North', premiered: '2002-03-04' } }]
+      : { id: 65, season: 1, number: 2, summary: 'Episode two' });
+  });
+  f.state.lookupRows = [episode, library];
+  const response = await lookup(undefined, { baseline: { VersionId: null, ModificationDate: episode.ModificationDate } });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).data.description, 'Episode two');
+  assert.deepEqual(external.map(url => url.pathname), ['/search/shows', '/shows/64/episodebynumber']);
+  assert.equal(external[0].searchParams.get('q'), 'North');
+  assert.equal(f.state.requests.length, 2);
+  assert.match(f.state.requests[0].path, /GetCurrentUser$/);
+  assert.match(f.state.requests[1].select, /Actions\/Forbidden/);
+  assert.equal(f.state.requests[1].expand, 'Actions');
+  assert.equal(f.state.lookupQueries[0].get('$top'), '2');
+  assert.ok(f.state.lookupQueries[0].get('query').includes('+(Id:10 Path:"' + library.Path + '")'));
+  assert.equal(f.invocations.length, 0);
+  assert.equal((await lookup(undefined, { baseline: { VersionId: -1 } })).status, 409);
+  const scoped = await f.app.handleRequest(f.request('grants', { method: 'POST', browser: false,
+    body: { scopes: ['providers:read'], expiresInSeconds: 60 } }));
+  assert.equal(scoped.status, 201);
+  assert.equal((await lookup((await scoped.json()).token)).status, 403);
+  for (const rows of [[episode], [library], [library, { ...episode, Id: 11 }],
+    [library, { ...episode, Path: '/Root/Content/Other/MediaLibrary/media' }],
+    [library, { ...episode, Actions: [] }],
+    [library, { ...episode, Actions: [...episode.Actions, { Name: 'Edit', Forbidden: true }] }]]) {
+    f.state.lookupRows = rows;
+    assert.equal((await lookup()).status, 403);
+  }
+  assert.equal((await lookup('rejected')).status, 401);
+  assert.equal(external.length, 2);
+  f.state.lookupRows = [library, episode];
+  const grant = await (await f.app.handleRequest(f.request('grants', { method: 'POST', browser: false,
+    body: { scopes: ['providers:read', 'metadata:write'], expiresInSeconds: 60 } }))).json();
+  revokeAfterSearch = grant.id;
+  assert.equal((await lookup(grant.token)).status, 401);
+  assert.equal(external.length, 3, 'A revoked grant must not dispatch the second provider request');
+});
+
+test('keyed media sources share one configuration query and reject ambiguous paths', async t => {
+  const f = await setup(t, { providerKeyPaths: { tmdb: '/(structure)/apikeys/tmdb', omdb: '/(structure)/apikeys/omdb' } });
+  for (const name of ['TMDB_API_KEY', 'OMDB_API_KEY']) {
+    const saved = process.env[name];
+    delete process.env[name];
+    t.after(() => { if (saved !== undefined) process.env[name] = saved; });
+  }
+  const path = f.config.projectRoot + f.config.providerKeyPaths.tmdb;
+  f.state.lookupRows = [{ ...f.content, MediaType: 'movie', Actions: [{ Name: 'Edit', Forbidden: false }] },
+    { Id: 2, Path: f.config.projectRoot + '/MediaLibrary', Type: 'Folder' }];
+  const lookup = () => f.app.handleRequest(f.request('providers/media/lookup', {
+    method: 'POST', body: { mediaItem: { Id: 10 }, preferredSources: ['tmdb', 'omdb'] },
+  }));
+  f.state.keyRows = [{ Path: path, ApiKey: 'fixture-only' }, { Path: path.toUpperCase(), ApiKey: 'ambiguous' }];
+  const response = await lookup();
+  assert.equal(response.status, 503);
+  const body = await response.text();
+  assert.match(body, /provider_secret_denied/);
+  assert.doesNotMatch(body, /fixture-only|ambiguous/);
+  assert.equal(f.state.requests.length, 3);
+  assert.equal(f.state.lookupQueries.length, 2);
+  assert.match(f.state.lookupQueries[1].get('query'), /apikeys\/tmdb.*apikeys\/omdb/);
+  assert.equal(f.invocations.length, 0);
+});
 
 test('owned job GET negotiates an outcome envelope without bypassing current target ACL or changing saved results', async t => {
   const f = await setup(t), id = await f.enqueue('plans', { commands: [] });

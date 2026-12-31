@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { MediaUpdateService, type BulkUpdateProgress, type MediaUpdateResult, type UpdateOptions } from '../services/mediaUpdateService';
+import { MediaUpdateService, type BulkUpdateProgress, type MediaUpdateResult, type UpdateOptions, type MetadataSelection } from '../services/mediaUpdateService';
 import { DEFAULT_MEDIA_SOURCES, MEDIA_SOURCES } from '../domain/media-sources.mjs';
 import { usePermissions } from '../hooks/usePermissions';
 
@@ -16,7 +16,7 @@ const choices = [
 ] as const;
 
 export function BulkUpdateDialog({ mediaItems, isOpen, onClose, onUpdateComplete }: {
-  mediaItems: { Id: number }[]; isOpen: boolean; onClose: () => void; onUpdateComplete: (count: number) => void;
+  mediaItems: MetadataSelection[]; isOpen: boolean; onClose: () => void; onUpdateComplete: (count: number) => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [options, setOptions] = useState<UpdateOptions & { coverImageMode: 'url' | 'binary' }>({

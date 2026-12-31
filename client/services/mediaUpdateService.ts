@@ -1,10 +1,12 @@
 import { acknowledgeNativeCommands, applyNativeCommands, nativeCoverPayload, nativeRequest, nativeSnapshots } from './nativeApi';
-import type { NativeApplyResult, NativeCommand, NativeCoverPayload } from './nativeApi';
+import type { NativeApplyResult, NativeCommand, NativeCoverPayload, NativeSnapshot } from './nativeApi';
 import { singleChoice } from './contentValues';
 import { metadataDiff, suggestedMetadata } from '../domain/content.mjs';
 import { assertOperations, captureOperationContext } from './sensenet';
 import { resizeImageToDefault } from './mediaLibraryService';
 import type { MediaItem } from './mediaLibraryService';
+
+export type MetadataSelection = { Id: number; scanned?: (id: number) => NativeSnapshot | undefined };
 
 // Rate limiting interfaces
 export interface RateLimitInfo {
@@ -94,15 +96,13 @@ export class MediaUpdateService {
   private static rateLimitState: Map<DataSourceType, RateLimitInfo> = new Map();
 
   /** Preference, identity validation, fallback and bounded retry run on the gateway. */
-  static async fetchUpdateData(mediaItem: PreviewMedia, options?: UpdateOptions): Promise<MediaUpdateData | null> {
+  static async fetchUpdateData(mediaItem: PreviewMedia, options?: UpdateOptions, scanned?: NativeSnapshot): Promise<MediaUpdateData | null> {
     try {
       const data = await nativeRequest<MediaUpdateData | null>('/api/v1/providers/media/lookup', {
         method: 'POST',
         body: JSON.stringify({
-          mediaItem: {
-            Id: mediaItem.Id, DisplayName: mediaItem.DisplayName, Title: mediaItem.Title,
-            Subtitle: mediaItem.Subtitle, MediaType: mediaItem.MediaType, ExternalLinks: mediaItem.ExternalLinks,
-          },
+          mediaItem: { Id: mediaItem.Id },
+          baseline: scanned && { VersionId: scanned.VersionId, ModificationDate: scanned.ModificationDate },
           preferredSources: options?.preferredSources, bookSources: options?.bookSources,
         }),
       });
@@ -158,7 +158,7 @@ export class MediaUpdateService {
 
   /** Check the entire batch before the first provider request, including preview. */
   static async processBulkUpdate(
-    mediaItems: Pick<MediaItem, 'Id'>[],
+    mediaItems: MetadataSelection[],
     options: UpdateOptions & { coverImageMode?: 'url' | 'binary' },
     onProgress?: ProgressCallback,
     isPreview: boolean = true
@@ -170,9 +170,13 @@ export class MediaUpdateService {
       { target, action: 'update' as const },
       ...(selectedOptions.updateCoverImages && selectedOptions.coverImageMode === 'binary' ? [{ target, action: 'upload' as const }] : []),
     ]);
-    await assertOperations(operations);
+    // The data quality report already read this revision. The direct lookup
+    // checks Edit on the server. Keep batch and binary upload preflights.
+    const scanned = isPreview && mediaItems.length === 1 ? mediaItems[0].scanned?.(ids[0]) : undefined;
+    if (scanned && (scanned.Id !== ids[0] || !scanned.revision)) throw new Error('Refresh the data quality report.');
+    if (!scanned || operations.length > 1) await assertOperations(operations);
     checkContext();
-    const snapshots = await nativeSnapshots(ids, { includeImages: false });
+    const snapshots = scanned ? [scanned] : await nativeSnapshots(ids, { includeImages: false });
     checkContext();
     const results: MediaUpdateResult[] = [];
     // The preview and the approved command must describe the same CMS values.
@@ -196,7 +200,7 @@ export class MediaUpdateService {
       const progress: BulkUpdateProgress = { current: index + 1, total: snapshots.length, currentItem: mediaItem.DisplayName || 'Unknown' };
       onProgress?.(progress);
       try {
-        const updateData = await this.fetchUpdateData(mediaItem, selectedOptions);
+        const updateData = await this.fetchUpdateData(mediaItem, selectedOptions, scanned);
         checkContext();
         if (!updateData) { results.push({ mediaItem, updateData: null, hasChanges: false, error: 'No data found' }); continue; }
         if (updateData.source) {
