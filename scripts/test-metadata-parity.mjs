@@ -26,7 +26,9 @@ const dependencies = {
     providerCalls++; trace.push('provider');
     if (failProvider) throw Object.assign(new Error('TMDB provider is not configured'), { status: 503 });
     const input = JSON.parse(init.body);
-    return { title: input.mediaItem.DisplayName, year: 2001, description: 'Metadata description',
+    assert.deepEqual(Object.keys(input.mediaItem), ['Id']);
+    if (input.baseline) assert.deepEqual(input.baseline, { VersionId: 31, ModificationDate: '2002-03-04' });
+    return { title: media(input.mediaItem.Id).DisplayName, year: 2001, description: 'Metadata description',
       coverImageUrl: 'https://image.tmdb.org/t/p/w500/cover.jpg', source: 'TMDB', sources: structuredClone(sources) };
   },
   assertOperations: async ops => {
@@ -66,6 +68,15 @@ async function test(name, run) {
 }
 
 async function main() {
+  await test('data quality uses its bound baseline for a single preview and keeps the reviewed revision', async () => {
+    const snapshot = { ...media(1), Type: 'MediaItem', VersionId: 31, ModificationDate: '2002-03-04', revision };
+    const result = await service.processBulkUpdate([{ Id: 1, scanned: () => snapshot }], options);
+    assert.deepEqual(trace, ['provider']);
+    assert.equal(result[0].expectedRevision, revision);
+    await assert.rejects(service.processBulkUpdate([{ Id: 2, scanned: () => snapshot }], options), /Refresh/);
+    await assert.rejects(service.processBulkUpdate([{ Id: 1, scanned: () => { throw new Error('Session changed'); } }], options), /Session changed/);
+    assert.equal(providerCalls, 1);
+  });
   await test('mixed denied preview sends zero provider requests', async () => {
     deny = true; await assert.rejects(service.processBulkUpdate([media(1), media(2)], options), /Permission denied/);
     assert.equal(providerCalls, 0); assert.equal(sent.length, 0);
@@ -170,18 +181,22 @@ async function main() {
   });
   await test('default key reads exclude Trakt and explicit Trakt preferences still resolve linked metadata', async () => {
     const reads = [];
-    const context = { repo: { assert: async () => {}, api: async target => {
-      reads.push(target);
-      return { ApiKey: 'fixture' };
+    const context = { repo: { assert: async () => {}, api: async () => ({ ApiKey: 'fixture' }),
+      config: { repositoryUrl: 'https://repo.example' }, request: async url => {
+      const query = new URL(url).searchParams;
+      assert.deepEqual(query.get('$select').split(','), ['Id', 'Path', 'Name', 'Type', 'ApiKey']);
+      const paths = [...query.get('query').matchAll(/Path:"([^"]+)"/g)].map(match => match[1]);
+      reads.push(paths);
+      return { bytes: JSON.stringify({ d: { results: paths.map(path => ({ Path: path.toUpperCase(), ApiKey: 'fixture' })) } }) };
     } } };
     const config = { projectRoot: '/Root', providerKeyPaths: configuredKeyPaths({}) };
     const resolve = (operation, input, env = {}) => resolveProviderKeys(context, config, operation, input, async () => {}, env);
     assert.deepEqual(await resolve('media.lookup', {}, { TRAKT_API_KEY: 'fixture' }), { omdb: 'fixture', tmdb: 'fixture' });
-    assert.deepEqual(reads, ['/Root/(structure)/apikeys/omdb', '/Root/(structure)/apikeys/tmdb']);
+    assert.deepEqual(reads, [['/Root/(structure)/apikeys/omdb', '/Root/(structure)/apikeys/tmdb']]);
     reads.length = 0;
     const input = { mediaItem: { Title: 'Existing', MediaType: 'movie', ExternalLinks: '{"trakt":123}' }, preferredSources: ['trakt'] };
     const keys = await resolve('media.lookup', input);
-    assert.deepEqual(reads, ['/Root/(structure)/apikeys/trakt']);
+    assert.deepEqual(reads, [['/Root/(structure)/apikeys/trakt']]);
     const calls = [];
     const provider = createProviderService({ keys, fetchImpl: async url => {
       calls.push(new URL(url).pathname);

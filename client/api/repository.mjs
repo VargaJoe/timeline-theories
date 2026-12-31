@@ -132,7 +132,7 @@ export class Repository {
 function matchesTarget(row, target) {
   return Number.isSafeInteger(row?.Id) && row.Id > 0 && (typeof target === 'number' ? row.Id === target : typeof row.Path === 'string' && row.Path.toLowerCase() === target.toLowerCase());
 }
-function permissionActions(value) {
+export function permissionActions(value) {
   const rows = Array.isArray(value) ? value : value?.results, actions = new Map();
   // Duplicate descriptors cannot cancel an explicit or malformed prohibition.
   for (const row of Array.isArray(rows) ? rows : []) if (typeof row?.Name === 'string') actions.set(row.Name, row.Forbidden === false && actions.get(row.Name) !== false);

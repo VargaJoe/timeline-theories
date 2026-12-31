@@ -17,6 +17,7 @@ import { entryFieldsFromRow } from '../domain/exchange.mjs';
 import { openApi } from './openapi.mjs';
 import { fetchPublicCover, coverOrigins, storedCoverMime } from './covers.mjs';
 import { resolveProviderKeys } from './provider-secrets.mjs';
+import { lookupSavedMedia, mediaIdentity } from './media-lookup.mjs';
 import { JobService } from './jobs.mjs';
 import { TransferService, TRANSFER_JSON_BYTES, TRANSFER_CHUNK_BYTES } from './transfers.mjs';
 import { verifyAppStorage } from './storage-selftest.mjs';
@@ -28,7 +29,7 @@ import { resumeImageSet } from './image-resume.mjs';
 import { discoverPendingImageDrafts } from './image-recovery-discovery.mjs';
 
 const routes = ['capabilities','progress/{timelineId}','openapi.json','schemas/{type}','lookup','snapshots','content/{id}','content/{id}/cover','content/{id}/image-presentation','content/{id}/image-presentation/editor','content/{id}/image-sets','images/capabilities','images/preview-sources','images/resume','images/recovery','images/recovery/pending','images/drafts','images/drafts/{setId}/variants/{name}','images/drafts/{setId}/seal','images/drafts/{setId}/delete','images/{ownerId}/{generationId}/{name}','timelines','media','books','entries','edits','plans','plans/{id}/apply','recovery','providers/books/search','providers/books/details','providers/media/lookup','providers/trakt/list','exchange/{timelineId}/export','exchange/{timelineId}/preview','grants','grants/{id}/revoke','jobs/{id}','jobs/{id}/cancel','uploads','uploads/{id}/chunks/{index}','uploads/{id}/complete','downloads/{id}/chunks/{index}'];
-const longRoute = (method, route) => method === 'POST' && (imageJobAction(route) || route === 'plans' || /^plans\/[0-9a-f-]{36}\/apply$/.test(route) || route.startsWith('providers/') || /^exchange\/\d+\/preview$/.test(route)) || method === 'GET' && /^exchange\/\d+\/export$/.test(route);
+const longRoute = (method, route) => method === 'POST' && (imageJobAction(route) || route === 'plans' || /^plans\/[0-9a-f-]{36}\/apply$/.test(route) || (route.startsWith('providers/') && route !== 'providers/media/lookup') || /^exchange\/\d+\/preview$/.test(route)) || method === 'GET' && /^exchange\/\d+\/export$/.test(route);
 const descriptor = (status, value, readTargets = []) => ({ status, headers: {'Content-Type':'application/json; charset=utf-8'}, body: Buffer.from(JSON.stringify(value)), readTargets });
 function failure(error, requestId) {
   const recognized = error instanceof DomainError || error?.code?.startsWith('provider_') || error?.code === 'invalid_provider_input';
@@ -243,11 +244,18 @@ export function createFunctionApp(config, { store = new Store(config), coordinat
     }
     const type={timelines:'Timeline',media:'MediaItem',books:'BookMediaItem',entries:'TimelineEntry'}[route];
     if (type && method==='GET') { requireScope(context,'content:read');for(const key of url.searchParams.keys())if(!['skip','top','search','timelineId','includeHidden'].includes(key))throw new DomainError('invalid_query','Unknown list parameter.');const data=await context.repo.list(type,{skip:Number(url.searchParams.get('skip')||0),top:Number(url.searchParams.get('top')||50),search:url.searchParams.get('search')||'',parentId:url.searchParams.has('timelineId')?Number(url.searchParams.get('timelineId')):undefined,includeHidden:url.searchParams.get('includeHidden')==='true'});return descriptor(200,data,data.items.map(row=>row.Id)); }
+    if (route === 'providers/media/lookup' && method === 'POST' && !job) {
+      requireScope(context, 'providers:read');
+      requireScope(context, 'metadata:write');
+      const data = await lookupSavedMedia(context, config, await bodyJson(request));
+      return descriptor(200, { data });
+    }
+    // Continue to accept previously queued jobs during a rolling deployment.
     if (route.startsWith('providers/') && method==='POST') {
       requireScope(context,'providers:read');const input=await bodyJson(request),operation={'providers/books/search':'books.search','providers/books/details':'books.details','providers/media/lookup':'media.lookup','providers/trakt/list':'trakt.list'}[route];
       if(!operation)throw new DomainError('route_unavailable','Provider route not found.',404);
       const ops=[{target:context.repo.paths.media,action:'read'}],mediaRoot=await context.repo.read(context.repo.paths.media,{parent:true}),readTargets=[mediaRoot.Id];
-      if(operation==='media.lookup') { const media=await context.repo.read(assertId(input.mediaItem?.Id),{expectedType:'MediaItem'});input.mediaItem=Object.fromEntries(['Id','DisplayName','Title','Subtitle','MediaType','ExternalLinks','Year','ReleaseDate','Type','Author','PublicationYear','ISBN'].map(field=>[field,field==='MediaType'&&Array.isArray(media[field])?media[field][0]:media[field]]).filter(([,v])=>v!==null&&v!==undefined));ops.push({target:media.Id,action:'update'});requireScope(context,'metadata:write');readTargets.push(media.Id); }
+      if(operation==='media.lookup') { const media=await context.repo.read(assertId(input.mediaItem?.Id),{expectedType:'MediaItem'});input.mediaItem=mediaIdentity(media);ops.push({target:media.Id,action:'update'});requireScope(context,'metadata:write');readTargets.push(media.Id); }
       if(operation==='trakt.list') { requireScope(context,'entries:write');requireScope(context,'media:write');ops.push({target:context.repo.paths.media,action:'create',type:'MediaItem'}); }
       const beforeFetch=async()=>{if(job)await job.assertOwner();else await context.check();await context.repo.assert(ops);};await beforeFetch();
       const book = operation === 'media.lookup' && (input.mediaItem.Type === 'BookMediaItem' || input.mediaItem.MediaType === 'book');

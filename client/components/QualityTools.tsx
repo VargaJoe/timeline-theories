@@ -2,6 +2,8 @@ import { lazy, Suspense, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { routeSegment } from '../routeSegment.mjs';
 import { listAdapter } from '../services/listAdapter';
+import { captureOperationContext } from '../services/displayRepository';
+import type { NativeSnapshot } from '../services/nativeApi';
 import { scanMaintenance, type MaintenanceScan } from '../domain/maintenance.mjs';
 import { useMaintenance } from './MaintenanceReview';
 
@@ -14,7 +16,7 @@ const labels: Record<string, string> = {
 };
 
 export function QualityTools({ timelineId, refresh }: { timelineId: number; refresh: (message: string) => void }) {
-  const [report, setReport] = useState<MaintenanceScan>();
+  const [report, setReport] = useState<MaintenanceScan & { snapshot: (id: number) => NativeSnapshot | undefined }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [repair, setRepair] = useState<number>();
@@ -27,7 +29,27 @@ export function QualityTools({ timelineId, refresh }: { timelineId: number; refr
     setError('');
     setReport(undefined);
     setRepair(undefined);
-    try { setReport(await scanMaintenance(listAdapter(), timelineId)); }
+    try {
+      const check = captureOperationContext();
+      const site = listAdapter();
+      const media = new Map<number, NativeSnapshot>();
+      const scan = await scanMaintenance({
+        ...site,
+        async readMany(ids) {
+          const rows = await site.readMany(ids);
+          for (const row of rows) media.set(row.Id, row);
+          return rows;
+        },
+        async read(id) {
+          // A batch with an inaccessible reference falls back to individual reads.
+          const row = await site.read(id);
+          if (id !== timelineId) media.set(row.Id, row);
+          return row;
+        },
+      }, timelineId);
+      check();
+      setReport({ ...scan, snapshot(id) { check(); return media.get(id); } });
+    }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not check this timeline.'); }
     finally { setBusy(false); }
   }
@@ -77,7 +99,7 @@ export function QualityTools({ timelineId, refresh }: { timelineId: number; refr
       </details>
     </div>}
     {lookup && <Suspense fallback={<p role="status">Loading metadata tools…</p>}>
-      <Metadata isOpen mediaItems={[{ Id: lookup }]} onClose={() => setLookup(undefined)}
+      <Metadata isOpen mediaItems={[{ Id: lookup, scanned: report?.snapshot }]} onClose={() => setLookup(undefined)}
         onUpdateComplete={() => refresh('Shared media updated.')} />
     </Suspense>}
   </details>;
