@@ -5,6 +5,39 @@ import { EventEmitter } from 'node:events';
 import https from 'node:https';
 import { connect, matchFilm, timelineName, order } from '../scripts/list-assistant.mjs';
 
+test('combine resolves global ranks without media reads and batches only unique fallback dates', async () => {
+  const first = Array.from({ length: 100 }, (_, i) => ({
+    Id: 1000 + i, MediaItem: i + 1, Position: i + 1, ReleaseOrderPosition: i + 2,
+  }));
+  const last = [
+    { Id: 2000, MediaItem: 101, Position: 1, ReleaseOrderPosition: 1, ArcGroup: 'Meeting' },
+    { Id: 2001, MediaItem: 1, Position: 2, ReleaseOrderPosition: 102, ArcGroup: 'Meeting' },
+  ];
+  const reads = [];
+  const site = {
+    lookup: async Name => ({ Id: Name === 'left' ? 1 : 2, Name }),
+    link: row => 'https://example.org/timelines/' + row.Name,
+    entries: async id => id === 1 ? first : last,
+    readMany: async ids => {
+      reads.push(ids);
+      return ids.map(Id => ({ Id, ReleaseDate: Id === 1 ? '2000-01-01' : '2001-01-01' }));
+    },
+  };
+  const task = { action: 'combine', order: 'release', link: 'left', with: 'right', arc: 'Meeting' };
+  assert.deepEqual((await execute(site, task)).items.map(item => item.id), [2000, 2001]);
+  assert.deepEqual(reads, []);
+  // Collision outside the selected arc must still switch the entire view to dates.
+  first[0].ReleaseOrderPosition = 1;
+  assert.deepEqual((await execute(site, task)).items.map(item => item.id), [2001, 2000]);
+  assert.deepEqual(reads, [first.map(e => e.MediaItem), [101]]);
+  delete task.arc;
+  const full = await execute(site, task);
+  assert.equal(full.items.length, 102);
+  assert.deepEqual(full.items.slice(0, 2).map(item => item.id), [1000, 2001]);
+  site.readMany = async () => [];
+  await assert.rejects(execute(site, task), /Unexpected media snapshots/);
+});
+
 async function assistant(t, edits, reply) {
   const config = { baseUrl: 'https://app.test/api/v1', repository: 'https://cms.test', authority: 'https://auth.test', project: '/Root/Content/lists' };
   const writes = [], receipts = [];

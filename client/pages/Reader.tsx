@@ -52,7 +52,8 @@ export function OccurrenceList({ entries, source, progress, actions }: {
     {entries.map((entry, index) => {
       const media = entry.mediaItem;
       const name = media?.DisplayName || entry.displayName || 'Untitled';
-      const year = media?.PublicationYear || media?.ReleaseDate?.match(/^\d{4}/)?.[0];
+      const release = media?.ReleaseDate;
+      const year = media?.PublicationYear || (release?.startsWith('0001-01-01') ? undefined : release?.match(/^\d{4}/)?.[0]);
       const suffix = ' (' + year + ')';
       const title = year && name.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
       const cover = media && getCoverImageUrl(media);

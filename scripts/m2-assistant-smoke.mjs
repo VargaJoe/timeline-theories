@@ -19,6 +19,7 @@ assert.equal(config.authority, 'https://localhost:41017');
 let client, handlers;
 const extended = process.argv.includes('--extended');
 const catalogSample = process.argv.includes('--catalog-sample');
+const watchOrder = process.argv.includes('--watch-order');
 const bulk = process.argv.includes('--bulk');
 if (bulk) assert.ok(process.argv.includes('--local-handlers'), '--bulk requires --local-handlers.');
 const prefix = 'club-' + randomUUID();
@@ -45,7 +46,7 @@ const record = (result, commands) => {
 let owner, browser, original;
 async function session() {
   const grant = await client.request('/grants', { method: 'POST', token: owner.token,
-    body: { scopes: ['content:read', 'timelines:write', 'entries:write', 'media:write', 'covers:write', ...(catalogSample ? ['providers:read','metadata:write'] : []), ...(extended ? ['progress:read', 'progress:write'] : [])], expiresInSeconds: 3600 } });
+    body: { scopes: ['content:read', 'timelines:write', 'entries:write', 'media:write', 'covers:write', ...(catalogSample || watchOrder ? ['providers:read','metadata:write'] : []), ...(extended ? ['progress:read', 'progress:write'] : [])], expiresInSeconds: 3600 } });
   grants.push(grant.id);
   return connect(config, grant.token, save, { onComplete: record });
 }
@@ -239,6 +240,11 @@ async function main() {
   const playwright = require(process.env.M0_PLAYWRIGHT_MODULE_PATH || path.join(os.homedir(), '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'node', 'node_modules', 'playwright'));
   browser = await playwright.chromium.launch({ headless: true, executablePath: process.env.M0_CHROMIUM_EXECUTABLE_PATH ||
     path.join(os.homedir(), 'AppData', 'Local', 'ms-playwright', 'chromium-1234', 'chrome-win64', 'chrome.exe') });
+  if (watchOrder) {
+    assert.ok(handlers, 'Watch order testing requires isolated application storage.');
+    const { verifyWatchOrder } = await import('./lib/watch-order-sample.mjs');
+    return verifyWatchOrder({ site, prefix, origin, editorSession, log, owned, fixtureDelete });
+  }
   if (catalogSample) {
     assert.ok(handlers, 'Catalog testing requires isolated application storage.');
     const { verifyCatalog } = await import('./lib/catalog-sample.mjs');

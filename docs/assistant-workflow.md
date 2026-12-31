@@ -51,6 +51,8 @@ The `catalog` action reports tags, inaccessible timeline references and missing 
 
 Use `combine` with two single-timeline URLs in link and with. Choose order (manual, story or release) and optionally arc and hideOptional. The result includes a shareable reader URL and ordered source links for the matching occurrences. The viewer needs access to both timelines. Filtering leaves both source lists unchanged.
 
+Release order uses saved positions when they are complete and unique across **both** lists. Otherwise the assistant loads dates in batches of up to 100 distinct media IDs before filtering. Repeat appearances keep their individual positions and notes.
+
 ## Data quality and portable copies
 
 Use `quality` with a link for missing fields and possible duplicates. Review candidates before editing shared media. The `export` task with a link outputs self-contained JSON. Pass the parsed object as archive in a `restore` task using the target configuration and grant. This always creates new items and remaps local IDs. A restore can span several plans. On interruption inspect partial results before resuming.
@@ -94,3 +96,11 @@ Pass the same `link` and the complete reviewed result as `preview` to `apply-mai
 Run `node scripts/m7d-reader-smoke.mjs [origin]` for the anonymous Western Brothers reader check. It defaults to the public site, uses Chromium and saves timings and screenshots under `temp/m7d-screenshots/`. The timings describe one sample run.
 
 Run `node scripts/m2-assistant-smoke.mjs --local-handlers --catalog-sample` against the local stock SNAuth stack. This uses real public provider searches for Metropolis, Firefly and Foundation. It saves and reads back local test records and removes them afterwards. Browser captures go to `temp/m9-screenshots/`. Append `--agent-only` for a headless assistant round trip without the editor.
+
+### Watch order scenarios
+
+Run `node scripts/m2-assistant-smoke.mjs --local-handlers --watch-order` on the same local stack. The built-in example creates unlisted lists, removes an unrelated entry while retaining its book, previews and fills TVmaze metadata, checks the uploaded cover byte for byte, and opens combined and crossover views with SNAuth. The combined sample uses synthetic release positions to exercise ordering. Block labels do not imply calculated broadcast dates. Browser captures stay in `temp/watch-order-screenshots/`.
+
+To try a different sample, copy the shape of `example` in `scripts/lib/watch-order-sample.mjs` to `temp/watch-order.json` and append `--local-sample`. The first item needs season artwork and the last needs an episode summary on TVmaze. Optional `date` and `imdb` fields identify existing dates and series IDs. Only use public titles and identifiers suitable for provider lookup. Use two tracks and a shared arc. The sample never accepts repository targets.
+
+For TVmaze parts use `Show (2002) Season 1` or `Show (2002) S01E03` and the matching season or episode type. The year in the label identifies the series premiere. Confirm the matched part, attribution and image rights before using suggestions. Filling gaps preserves existing dates, including placeholders that require editorial correction.

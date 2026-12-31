@@ -1,7 +1,5 @@
-import { createRequire } from 'node:module';
+import JSZip from 'jszip';
 import { decodeTimelineArchive, encodeTimelineArchive } from '../domain/exchange.mjs';
-const require = createRequire(new URL('../client/package.json', import.meta.url));
-const JSZip = require('jszip');
 
 /** Repository reads, target permissions and revision preconditions belong to the gateway. */
 export async function decodeArchive(buffer) {

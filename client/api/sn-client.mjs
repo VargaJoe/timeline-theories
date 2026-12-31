@@ -1,5 +1,9 @@
-import { Repository } from '@sensenet/client-core';
+import { createRequire } from 'node:module';
 import { DomainError, assertId } from '../domain/content.mjs';
+
+// Use the package's CommonJS entry when module detection is disabled.
+const require = createRequire(import.meta.url);
+const { Repository } = require('@sensenet/client-core');
 
 export const sdkPath = path => path.split('/').map(encodeURIComponent).join('/');
 export const projection = { metadata: 'no', select: ['Id', 'ParentId', 'Name', 'Path', 'Type'] };

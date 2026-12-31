@@ -21,7 +21,7 @@ const image = {
   descriptionurl: 'https://commons.wikimedia.org/wiki/File:Poster.jpg',
   extmetadata: { LicenseShortName: { value: 'Public domain' }, Copyrighted: { value: 'False' }, AttributionRequired: { value: 'false' } },
 };
-function fixture({ shows = [show], films = [film('Q1', 2000)], poster = image } = {}) {
+function fixture({ shows = [show], films = [film('Q1', 2000)], poster = image, seasons, episode, query = 'Example' } = {}) {
   const calls = [], checks = [];
   const service = createProviderService({ keys: { trakt: 'fixture' }, maxAttempts: 1, fetchImpl: async (url, options) => {
     const { host, pathname, searchParams } = new URL(url);
@@ -30,8 +30,14 @@ function fixture({ shows = [show], films = [film('Q1', 2000)], poster = image } 
     assert.equal(options.redirect, 'error');
     assert.ok(!JSON.stringify([url, options.headers]).includes('fixture'));
     if (host === 'api.tvmaze.com') {
+      if (pathname === '/shows/8/seasons') return Response.json(seasons);
+      if (pathname === '/shows/8/episodebynumber') {
+        assert.equal(searchParams.get('season'), '2');
+        assert.equal(searchParams.get('number'), '3');
+        return Response.json(episode);
+      }
       assert.equal(pathname, '/search/shows');
-      assert.equal(searchParams.get('q'), 'Example');
+      assert.equal(searchParams.get('q'), query);
       return Response.json(shows.map(show => ({ show })));
     }
     if (host === 'commons.wikimedia.org') {
@@ -102,6 +108,61 @@ test('TVmaze matches the series premiere year, retains credit and refuses ambigu
   assert.equal(await lookup({ ...series, MediaType: 'episode' }, ['tvmaze']), null);
   assert.equal(await lookup(movie, ['tvmaze']), null);
   assert.equal(await lookup(series, ['wikidata']), null);
+});
+
+test('TVmaze uses only the requested season, including its own artwork, date and source', async () => {
+  const media = { Title: '', DisplayName: 'Example (2000) Season 1', MediaType: ['tvseason'] };
+  const season = { number: 1, id: 21, premiereDate: '2000-09-21', url: 'https://www.tvmaze.com/seasons/21/example-season-1',
+    image: { medium: 'https://static.tvmaze.com/uploads/images/medium_portrait/1/3.jpg' } };
+  const { lookup, checks } = fixture({ seasons: [{ ...season, number: 2, id: 22 }, season] });
+  const data = await lookup(media);
+  assert.equal(data.title, media.DisplayName);
+  assert.equal(data.releaseDate, season.premiereDate);
+  assert.equal(data.coverImageUrl, season.image.medium);
+  assert.equal(data.sources[0].url, season.url);
+  assert.equal(data.description, undefined);
+  assert.deepEqual(checks, ['tvmaze', 'tvmaze']);
+  for (const seasons of [[], [season, season], [{ ...season, id: -1 }]]) {
+    assert.equal(await fixture({ seasons }).lookup(media), null);
+  }
+});
+
+test('TVmaze checks the episode coordinates and series premiere independently of the episode airdate', async () => {
+  const media = { Title: '', DisplayName: '3-2-1: Example (2020) S02E03', MediaType: 'tvepisode', ReleaseDate: '2021-02-01' };
+  const query = '3-2-1: Example';
+  const shows = [{ ...show, name: query, premiered: '2020-01-19' }];
+  const episode = { id: 23, season: 2, number: 3, airdate: '2021-02-01', summary: '<p>Episode.</p>', runtime: 60,
+    image: { original: 'https://static.tvmaze.com/uploads/images/1/3.jpg' }, url: 'https://www.tvmaze.com/episodes/23/example' };
+  const { lookup, checks } = fixture({ query, shows, episode });
+  const data = await lookup(media);
+  assert.equal(data.title, media.DisplayName);
+  assert.equal(data.releaseDate, episode.airdate);
+  assert.equal(data.year, 2021);
+  assert.equal(data.description, 'Episode.');
+  assert.equal(data.runtime, 60);
+  assert.equal(data.coverImageUrl, episode.image.original);
+  assert.equal(data.sources[0].url, episode.url);
+  assert.deepEqual(checks, ['tvmaze', 'tvmaze']);
+  for (const changes of [{ season: 3 }, { number: 4 }, { _links: { show: { href: 'https://api.tvmaze.com/shows/7' } } }]) {
+    assert.equal(await fixture({ query, shows, episode: { ...episode, ...changes } }).lookup(media), null);
+  }
+  const missing = await fixture({ query, shows, episode: { ...episode, image: null, summary: null } }).lookup(media);
+  assert.equal(missing.coverImageUrl, undefined);
+  assert.equal(missing.description, undefined);
+});
+
+test('TVmaze rejects malformed labels before fetching and unresolved series before part lookup', async () => {
+  const { lookup, calls } = fixture();
+  for (const DisplayName of ['Example Season 1', 'Example (2000) S02E03', 'Example (2000) Season 0', 'Example (2000) Season 1 extra']) {
+    assert.equal(await lookup({ DisplayName, MediaType: 'tvseason' }), null);
+  }
+  const media = { DisplayName: 'Example (2000) S02E03', MediaType: 'tvepisode' };
+  assert.equal(await lookup({ ...media, Title: 'Other' }), null);
+  assert.equal(await lookup({ ...media, DisplayName: 'Example (2000) S02E00' }), null);
+  assert.equal(calls.length, 0);
+  assert.equal(await lookup({ ...media, ExternalLinks: '{"imdb":"tt123"}' }), null);
+  assert.equal(await lookup({ ...media, DisplayName: 'Example (1998) S02E03' }), null);
+  assert.equal(calls.length, 2);
 });
 
 test('public selections never require private repository key nodes', async () => {
