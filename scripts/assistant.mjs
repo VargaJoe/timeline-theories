@@ -1,5 +1,6 @@
 import { bulkUpdateEntries, cloneTimeline, readCatalogTags, updateCatalogTags } from '../client/domain/catalog.mjs';
 import { combinedLink, combineTimelines } from '../client/domain/combined-timelines.mjs';
+import { hasReleasePositions } from '../client/domain/entry-order.mjs';
 import { exportPortable, importPortable } from '../client/domain/portable.mjs';
 import { scanMaintenance, previewMaintenance, applyMaintenance } from '../client/domain/maintenance.mjs';
 import { previewEnrichment, applyEnrichment } from './lib/enrich.mjs';
@@ -39,12 +40,20 @@ export async function execute(site, task) {
       for (const url of [task.link, task.with]) {
         const timeline = await site.lookup(url);
         const entries = await site.entries(timeline.Id);
-        if (task.order === 'release') {
-          for (const { MediaItem: id } of entries) {
-            if (id && !mediaById.has(id)) mediaById.set(id, await site.read(id));
+        sources.push({ timeline, entries, mediaById });
+      }
+      if (task.order === 'release') {
+        const entries = sources.flatMap(source => source.entries);
+        // Check across both complete lists before any arc or optional filters.
+        if (!hasReleasePositions(entries.map(e => ({ releaseOrderPosition: e.ReleaseOrderPosition })))) {
+          const ids = [...new Set(entries.map(e => e.MediaItem).filter(Boolean))];
+          for (let i = 0; i < ids.length; i += 100) {
+            const batch = ids.slice(i, i + 100);
+            const rows = site.readMany ? await site.readMany(batch) : await Promise.all(batch.map(id => site.read(id)));
+            if (rows.length !== batch.length || rows.some((row, j) => row?.Id !== batch[j])) throw new Error('Unexpected media snapshots.');
+            for (const row of rows) mediaById.set(row.Id, row);
           }
         }
-        sources.push({ timeline, entries, mediaById });
       }
       const result = combineTimelines(sources, task);
       return {

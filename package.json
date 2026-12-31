@@ -6,6 +6,7 @@
     "dev:netlify": "node scripts/m1-dev.mjs",
     "dev:readonly": "node scripts/m1-dev.mjs --readonly",
     "test:api": "node scripts/m1-native-smoke.mjs",
+    "test:packaged-api": "node scripts/test-packaged-api.mjs",
     "test:parity": "node scripts/test-metadata-parity.mjs && node scripts/test-native-read-availability.mjs && node scripts/test-native-receipts.mjs",
     "dev:m0": "npm run local:up",
     "local:up": "docker compose -f compose.local.yaml up -d --build",

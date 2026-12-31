@@ -21,7 +21,7 @@ function dateKey(raw, fallbackYear) {
   return Number.isInteger(year) && year > 0 && year <= 9999 ? String(year).padStart(4, '0') + '~' : '~';
 }
 
-function hasReleasePositions(entries) {
+export function hasReleasePositions(entries) {
   const used = new Set();
   return entries.every(({ releaseOrderPosition: position }) => {
     if (!Number.isSafeInteger(position) || position < 0 || used.has(position)) return false;

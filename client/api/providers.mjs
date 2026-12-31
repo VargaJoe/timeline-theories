@@ -24,7 +24,7 @@ const ORIGINS = Object.freeze({
   commons: 'https://commons.wikimedia.org',
 });
 const BOOK_SOURCES = ['openlibrary', 'googlebooks'];
-const PUBLIC_MEDIA_KINDS = { tvmaze: 'show', wikidata: 'movie' };
+const PUBLIC_MEDIA_KINDS = { tvmaze: ['show', 'season', 'episode'], wikidata: ['movie'] };
 
 export class ProviderError extends Error {
   constructor(message, { status = 502, code = 'provider_failed', source, retryAfter } = {}) {
@@ -248,12 +248,24 @@ function exactTitle(actual, expected) {
   const normalize = value => value.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
   return typeof actual === 'string' && normalize(actual) === normalize(expected);
 }
-function publicIdentity(item, links) {
+function publicIdentity(item, links, kind) {
+  const imdb = /^tt\d+$/.test(links.imdb) ? links.imdb : undefined;
+  if (kind === 'season' || kind === 'episode') {
+    // Imported labels include the series premiere year. Year and ReleaseDate may refer to the part.
+    const label = inputText(item.DisplayName || item.Title, 'media label');
+    const match = kind === 'season'
+      ? label.match(/^(.+?)\s+\(([1-9]\d{3})\)\s+Season\s+(\d{1,3})$/i)
+      : label.match(/^(.+?)\s+\(([1-9]\d{3})\)\s+S(\d{1,3})E(\d{1,4})$/i);
+    if (!match || !Number(match[3]) || (kind === 'episode' && !Number(match[4]))) return null;
+    const [, title, premiered, season, episode] = match;
+    if (item.Title && ![label, title, title + ' (' + premiered + ')'].some(value => exactTitle(item.Title, value))) return null;
+    return { title, year: Number(premiered), imdb, label, season: Number(season), episode: number(episode) };
+  }
   const search = titleQuery(item.Title || item.DisplayName);
   const years = new Set([year(search.year), year(item.Year), year(item.ReleaseDate),
     year(item.DisplayName?.match(/\((\d{4})\)$/)?.[1])].filter(Boolean));
   if (!search.title || years.size > 1) return null;
-  return { title: search.title, year: [...years][0], imdb: /^tt\d+$/.test(links.imdb) ? links.imdb : undefined };
+  return { title: search.title, year: [...years][0], imdb };
 }
 function providerUrl(value, hosts) {
   const url = safeCover(value);
@@ -522,14 +534,36 @@ export function createProviderService({
       (!search.imdb || show.externals?.imdb === search.imdb));
     if (matches.length !== 1) return null;
     const [show] = matches;
+    let record = show, path = 'shows', releaseDate = show.premiered;
+    if (search.episode) {
+      record = await request('tvmaze', '/shows/' + show.id + '/episodebynumber',
+        { season: search.season, number: search.episode }, context);
+      if (record?.season !== search.season || record.number !== search.episode) return null;
+      const parent = record._links?.show?.href;
+      if (parent && parent !== ORIGINS.tvmaze + '/shows/' + show.id) return null;
+      path = 'episodes';
+      releaseDate = record.airdate;
+    } else if (search.season) {
+      const seasons = await request('tvmaze', '/shows/' + show.id + '/seasons', {}, context);
+      if (seasons === null) return null;
+      if (!Array.isArray(seasons)) throw invalidResponse('tvmaze');
+      const parts = seasons.filter(part => part?.number === search.season);
+      if (parts.length !== 1) return null;
+      [record] = parts;
+      path = 'seasons';
+      releaseDate = record.premiereDate;
+    }
+    if (!Number.isSafeInteger(record.id) || record.id < 1) return null;
+    const url = 'https://www.tvmaze.com/' + path + '/' + record.id;
+    const canonical = providerUrl(record.url, ['www.tvmaze.com']);
     return {
-      title: show.name, year: year(show.premiered), releaseDate: text(show.premiered),
-      description: text(show.summary)?.replace(/<\/p>|<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim(),
-      runtime: number(show.runtime ?? show.averageRuntime),
-      genres: Array.isArray(show.genres) ? show.genres.filter(value => text(value)) : undefined,
-      coverImageUrl: providerUrl(show.image?.original ?? show.image?.medium, ['static.tvmaze.com']),
+      title: search.label ?? show.name, year: year(releaseDate), releaseDate: text(releaseDate),
+      description: text(record.summary)?.replace(/<\/p>|<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim(),
+      runtime: number(record.runtime ?? record.averageRuntime),
+      genres: Array.isArray(record.genres) ? record.genres.filter(value => text(value)) : undefined,
+      coverImageUrl: providerUrl(record.image?.original ?? record.image?.medium, ['static.tvmaze.com']),
       source: 'TVmaze',
-      sources: [{ url: 'https://www.tvmaze.com/shows/' + show.id, confidence: 0.65,
+      sources: [{ url: search.label && canonical?.startsWith(url + '/') ? canonical : url, confidence: 0.65,
         note: 'TVmaze (CC BY-SA). Series title search, summary converted to plain text. Review the match and retain attribution.' }],
     };
   }
@@ -594,9 +628,9 @@ export function createProviderService({
     const preferred = sources(input.preferredSources, [...MEDIA_SOURCES, 'imdb', 'tvdb'], DEFAULT_MEDIA_SOURCES).map(source => source === 'imdb' ? 'omdb' : source);
     const kind = mediaKind(item.MediaType);
     const selected = [...new Set(preferred)].filter(source => MEDIA_SOURCES.includes(source) &&
-      (!PUBLIC_MEDIA_KINDS[source] || PUBLIC_MEDIA_KINDS[source] === kind));
+      (!PUBLIC_MEDIA_KINDS[source] || PUBLIC_MEDIA_KINDS[source].includes(kind)));
     const links = externalIds(item.ExternalLinks);
-    const publicSearch = publicIdentity(item, links);
+    const publicSearch = publicIdentity(item, links, kind);
     const hasPublicSource = selected.some(source => PUBLIC_MEDIA_KINDS[source]);
     const errors = [];
     const lookup = { omdb: omdbLookup, tmdb: tmdbLookup, trakt: traktLookup };
