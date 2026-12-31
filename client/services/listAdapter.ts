@@ -1,5 +1,5 @@
 import { captureOperationContext } from './displayRepository';
-import { acknowledgeNativeCommands, applyNativeCommands, nativeResponse, nativeCoverPayload, nativeRequest, nativeSnapshot, type NativeSnapshot, type NativeCommand } from './nativeApi';
+import { acknowledgeNativeCommands, applyNativeCommands, nativeResponse, nativeCoverPayload, nativeRequest, nativeSnapshot, nativeSnapshots, type NativeSnapshot, type NativeCommand } from './nativeApi';
 
 type Page = { items: NativeSnapshot[]; page: { nextSkip: number | null } };
 export function listAdapter() {
@@ -48,5 +48,11 @@ export function listAdapter() {
     check();
     return payload;
   }
-  return { read, entries, commit, schema, cover };
+  async function readMany(ids: number[]) {
+    check();
+    const rows = await nativeSnapshots(ids, { includeImages: false });
+    check();
+    return rows;
+  }
+  return { read, readMany, entries, commit, schema, cover };
 }

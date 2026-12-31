@@ -1,4 +1,4 @@
-import { FIELDS, CHOICES } from '../domain/content.mjs';
+import { FIELDS, CHOICES, METADATA_FILL_FIELDS, REVIEWED_ENTRY_FIELDS } from '../domain/content.mjs';
 import { DEFAULT_MEDIA_SOURCES, MEDIA_SOURCES } from '../domain/media-sources.mjs';
 import { TRANSFER_CHUNK_BYTES, TRANSFER_INLINE_BYTES, TRANSFER_JSON_BYTES } from './transfers.mjs';
 import { IMAGE_LIMITS } from './image-assets.mjs';
@@ -74,7 +74,7 @@ export function openApi(capabilities) {
     '/plans/{id}/apply':{post:{...post('Explicitly apply a saved plan. Saved plans use a durable application coordinator and gateway intents/results across restart. Raw repository admin writes are outside this boundary. Batches, full order and fields+cover are not atomic. HTTP 207 reports completed/notApplied/conflicted targets; retrySamePlan signals an uncertain outcome which must be checked with the original saved plan/key without redispatch.',{type:'object',additionalProperties:false}),parameters:[...binding,{name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',pattern:'^[A-Za-z0-9_.:-]{8,128}$'}}],responses:{...responses,207:{description:'Partial result; inspect completed, notApplied and conflicted.'}}}},
     '/providers/books/search':{post:post('Search configured OpenLibrary/GoogleBooks after library read authorization.',{type:'object',required:['query'],properties:{query:{type:'string',maxLength:500},sources:{type:'array',items:{enum:['openlibrary','googlebooks']}},limit:{type:'integer'}}})},
     '/providers/books/details':{post:post('Read a selected book provider record.',{type:'object',required:['source','externalId'],properties:{source:{enum:['openlibrary','googlebooks']},externalId:{type:'string'}}})},
-    '/providers/media/lookup':{post:post('Preview existing-provider metadata. Exact media Save permission is checked before each provider fetch; repository snapshot supplies lookup identity. Provider keys stay server-side.',{type:'object',required:['mediaItem'],properties:{mediaItem:{type:'object',required:['Id'],properties:{Id:{type:'integer',minimum:1}}},preferredSources:{type:'array',default:DEFAULT_MEDIA_SOURCES,items:{enum:MEDIA_SOURCES},description:'Trakt is used only when explicitly selected.'}}})},
+    '/providers/media/lookup':{post:post('Preview existing-provider metadata. Exact media Save permission is checked before each provider fetch; repository snapshot supplies lookup identity. Provider keys stay server-side.',{type:'object',required:['mediaItem'],properties:{mediaItem:{type:'object',required:['Id'],properties:{Id:{type:'integer',minimum:1}}},bookSources:{type:'array',default:['openlibrary'],items:{enum:['openlibrary','googlebooks']}},preferredSources:{type:'array',default:DEFAULT_MEDIA_SOURCES,items:{enum:MEDIA_SOURCES},description:'Trakt is used only when explicitly selected.'}}})},
     '/providers/trakt/list':{post:post('Read the existing Trakt list-items path. Library MediaItem create and entry-write scope are required before provider fetch.',{type:'object',required:['username','listSlug'],properties:{username:{type:'string'},listSlug:{type:'string'}}})},
     '/exchange/{timelineId}/export':{get:{...get('Export the active 19-column TSV+cover ZIP. Existing local media IDs; no cross-repository portability claim.'),responses:{...responses,200:{description:'Timeline ZIP; skipped covers count in X-Timeline-Skipped-Covers.',content:{'application/zip':{schema:{type:'string',format:'binary'}}}}}}},
     '/exchange/{timelineId}/preview':{post:{description:'Prepare active ZIP import into an existing timeline. All targets/cover rights and revisions are preflighted. Then apply its returned plan with explicit approval.',parameters:binding,requestBody:{required:true,content:{'application/zip':{schema:{type:'string',format:'binary'}}}},responses}},
@@ -148,6 +148,8 @@ export function openApi(capabilities) {
   const target = {targetId:{type:'integer',minimum:1},expectedRevision:{type:'string',pattern:'^sha256:[0-9a-f]{64}$'}};
   const variant=(action,properties,required)=>({type:'object',additionalProperties:false,required:['action',...required],properties:{action:{const:action},...properties}});
   const fieldChoice={anyOf:Object.keys(FIELDS).map(type=>({$ref:'#/components/schemas/'+type+'Fields'}))};
+  const metadataProposal={type:'object',required:['fields','sources'],properties:{fields:fieldChoice,sources:{type:'array',minItems:1,maxItems:20,items:{type:'object',required:['url','confidence','note'],properties:{url:{type:'string',format:'uri'},confidence:{type:'number',minimum:0,maximum:1},note:{type:'string',maxLength:2000}}}}}};
+  const fieldSubset=names=>({type:'object',additionalProperties:false,minProperties:1,properties:Object.fromEntries(names.map(name=>[name,fieldSchema(name)]))});
   const byteSources={anyOf:[{required:['bytesBase64'],not:{required:['uploadId']}},{required:['uploadId'],not:{required:['bytesBase64']}}]};
   const coverProperties={bytesBase64:{type:'string',contentEncoding:'base64',minLength:1,maxLength:limits.jsonBytes,description:`Entire inline JSON request is limited to ${limits.jsonBytes} bytes. Use an owned uploadId for larger images; decoded image maximum is ${limits.coverBytes} bytes.`},uploadId:{type:'string',format:'uuid',description:'Completed cover upload owned by this exact principal and matching target, revision, MIME type and file name.'},mimeType:{enum:['image/png','image/jpeg','image/webp']},fileName:{type:'string',minLength:1,maxLength:100}};
   const transferProperties={id:{type:'string',format:'uuid'},size:{type:'integer',minimum:1,maximum:limits.zipBytes},sha256:{type:'string',pattern:'^[0-9a-f]{64}$'},chunkSize:{const:limits.chunkBytes},chunks:{type:'integer',minimum:1,maximum:Math.ceil(limits.zipBytes/limits.chunkBytes)},expiresAt:{type:'string',format:'date-time'}};
@@ -165,11 +167,13 @@ export function openApi(capabilities) {
   DownloadManifest:{type:'object',additionalProperties:false,required:['download'],properties:{download:{type:'object',additionalProperties:false,required:[...transferRequired,'contentType','status','headers'],properties:{...transferProperties,contentType:{type:'string',minLength:1},status:{type:'integer',minimum:200,maximum:599},headers:{type:'object',additionalProperties:{type:'string'}}}}}},
   Edit:{oneOf:[
     variant('delete',{targetId:target.targetId,type:{enum:Object.keys(FIELDS)},path:{type:'string',minLength:1}},['targetId','type','path']),
+    variant('fill-metadata',{targetId:target.targetId,proposal:{...metadataProposal,properties:{...metadataProposal.properties,fields:fieldSubset(METADATA_FILL_FIELDS)}}},['targetId','proposal']),
     variant('fill-description',{targetId:target.targetId,description:{type:'string',minLength:1,maxLength:100000}},['targetId','description']),
     variant('fill-cover',{targetId:target.targetId,bytesBase64:coverProperties.bytesBase64,mimeType:coverProperties.mimeType,fileName:coverProperties.fileName},['targetId','mimeType','bytesBase64']),
     variant('create',{type:{enum:['Timeline','MediaItem','BookMediaItem']},fields:fieldChoice},['type','fields']),
     variant('create',{type:{const:'TimelineEntry'},parentId:target.targetId,fields:fieldChoice},['type','parentId','fields']),
     variant('update',{targetId:target.targetId,fields:fieldChoice},['targetId','fields']),
+    variant('update',{...target,fields:fieldSubset(REVIEWED_ENTRY_FIELDS)},['targetId','fields','expectedRevision']),
     variant('cover',{targetId:target.targetId,bytesBase64:coverProperties.bytesBase64,mimeType:coverProperties.mimeType,fileName:coverProperties.fileName},['targetId','mimeType','bytesBase64']),
     variant('order',{timelineId:target.targetId,ids:{type:'array',minItems:1,maxItems:5000,uniqueItems:true,items:target.targetId}},['timelineId','ids']),
   ]},
@@ -180,7 +184,7 @@ export function openApi(capabilities) {
     {...variant('cover',{...target,...coverProperties},['targetId','expectedRevision','mimeType']),...byteSources},
     variant('cover-presentation',{...target,setId:{type:['integer','null'],minimum:1}},['targetId','expectedRevision','setId']),
     variant('order',{timelineId:{type:'integer',minimum:1},entries:{type:'array',minItems:1,maxItems:5000,items:{type:'object',additionalProperties:false,required:['id','revision'],properties:{id:{type:'integer',minimum:1},revision:{type:'string',pattern:'^sha256:[0-9a-f]{64}$'}}}}},['timelineId','entries']),
-    variant('metadata',{...target,overwrite:{type:'boolean',default:false},cover:{$ref:'#/components/schemas/CoverSource'},proposal:{type:'object',required:['fields','sources'],properties:{fields:fieldChoice,sources:{type:'array',minItems:1,maxItems:20,items:{type:'object',required:['url','confidence','note'],properties:{url:{type:'string',format:'uri'},confidence:{type:'number',minimum:0,maximum:1},note:{type:'string',maxLength:2000}}}}}}},['targetId','expectedRevision','proposal']),
+    variant('metadata',{...target,overwrite:{type:'boolean',default:false},cover:{$ref:'#/components/schemas/CoverSource'},proposal:metadataProposal},['targetId','expectedRevision','proposal']),
   ]}}}};
 }
 function fieldSchema(name) {

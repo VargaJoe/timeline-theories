@@ -200,7 +200,7 @@ function Workspace(props: Data & { refresh: (message?: string) => void; initialN
     {panel === 'tools' && <section className="tt-stack">
       <div className="tt-row"><h2>More actions</h2><button className="tt-button tt-editor-end" onClick={close}>Back to entries</button></div>
       <CatalogTools {...tools} section="copy" />
-      <PortableTools timelineId={timelineId} />
+      <PortableTools timelineId={timelineId} refresh={props.refresh} />
       <EditorExchange timeline={timeline} canImport={canAdd} onImported={props.refresh} />
       {canAdd && <PermissionContent operations={[{ target: mediaLibraryPath, action: 'create', contentType: MEDIA_ITEM_CONTENT_TYPE }]} fallback={null}>
         <details className="tt-panel tt-tool" onToggle={event => setTrakt(event.currentTarget.open)}>

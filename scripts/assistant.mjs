@@ -1,6 +1,8 @@
 import { bulkUpdateEntries, cloneTimeline, readCatalogTags, updateCatalogTags } from '../client/domain/catalog.mjs';
 import { combinedLink, combineTimelines } from '../client/domain/combined-timelines.mjs';
-import { exportPortable, importPortable, scanPortableQuality } from '../client/domain/portable.mjs';
+import { exportPortable, importPortable } from '../client/domain/portable.mjs';
+import { scanMaintenance, previewMaintenance, applyMaintenance } from '../client/domain/maintenance.mjs';
+import { previewEnrichment, applyEnrichment } from './lib/enrich.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { connect, createFilmClub, order, update } from './list-assistant.mjs';
@@ -14,7 +16,17 @@ export async function execute(site, task) {
     case 'progress':
       return site.progress((await site.lookup(task.link)).Id, task.changes);
     case 'quality':
-      return scanPortableQuality(site, (await site.lookup(task.link)).Id);
+      return scanMaintenance(site, (await site.lookup(task.link)).Id);
+    case 'preview-metadata':
+      return previewEnrichment(site, task);
+    case 'apply-metadata':
+      return { updated: await applyEnrichment(site, task.preview) };
+    case 'preview-maintenance':
+      return previewMaintenance(site, (await site.lookup(task.link)).Id, task.request);
+    case 'apply-maintenance': {
+      if ((await site.lookup(task.link)).Id !== task.preview?.timelineId) throw new Error('Preview belongs to another timeline.');
+      return { updated: await applyMaintenance(site, task.preview) };
+    }
     case 'export':
       return exportPortable(site, (await site.lookup(task.link)).Id);
     case 'restore': {

@@ -133,6 +133,42 @@ export function metadataDiff(content, proposal, { overwrite = false, choices } =
   const fields = validateFields(content.Type, proposal.fields, { choices });
   const protectedFields = new Set(['Name', 'Position', 'ReleaseOrderPosition', 'Notes', 'ChronologicalDate', 'ChronologicalDescription', 'MediaItem', 'IsVisible']);
   for (const field of Object.keys(fields)) if (protectedFields.has(field)) throw new DomainError('protected_editorial_field', `${field} requires an explicit editorial update, outside metadata enrichment.`);
-  const accepted = Object.fromEntries(Object.entries(fields).filter(([f]) => overwrite || content[f] === undefined || content[f] === null || content[f] === '' || content[f] === 0 && ['Year','Duration','PublicationYear'].includes(f) || Array.isArray(content[f]) && !content[f].length));
+  const accepted = Object.fromEntries(Object.entries(fields).filter(([field]) => {
+    if (overwrite) return true;
+    if (field === 'CoverImageUrl' && selectedCover(content)) return false;
+    const value = content[field];
+    return value == null || value === '' || (value === 0 && ['Year','Duration','PublicationYear'].includes(field)) ||
+      (Array.isArray(value) && !value.length) ||
+      (field === 'ReleaseDate' && /^0001-01-01T00:00:00(?:\.0+)?Z$/.test(value));
+  }));
   return { fields: accepted, diff: fieldDiff(content, accepted), sources, protected: Object.keys(fields).filter(f => !Object.hasOwn(accepted, f)) };
+}
+
+export const REVIEWED_ENTRY_FIELDS = Object.freeze(['MediaItem', 'EntryLabel', 'Importance', 'IsOptional', 'ArcGroup']);
+export const METADATA_FILL_FIELDS = Object.freeze(['Year', 'PublicationYear', 'Description', 'Author', 'Publisher', 'ReleaseDate', 'CoverImageUrl', 'DisplayName']);
+
+function selectedCover(row) {
+  const binary = row.CoverImageBin;
+  const hasBinary = binary && binary.Size !== 0 &&
+    !(binary.__mediaresource?.content_type === '' && binary.__mediaresource.media_etag === null);
+  return hasBinary || row.HasSelectedCover || ['active', 'blocked'].includes(row.image?.state);
+}
+
+// Only propose fields the editor and agent both support. A binary cover
+// occupies the same slot as a URL, even if the URL field itself is blank.
+export function suggestedMetadata(row, data, options = {}) {
+  const fields = {};
+  const book = row.Type === 'BookMediaItem';
+  if (options.updateTitles !== false) {
+    if (data.title) fields.DisplayName = data.title;
+    if (data.year && (book || row.Year !== undefined)) fields[book ? 'PublicationYear' : 'Year'] = data.year;
+    if (book && data.author) fields.Author = data.author;
+    if (book && data.publisher) fields.Publisher = data.publisher;
+    if (!book && data.releaseDate && /^\d{4}-\d{2}-\d{2}$/.test(data.releaseDate)) fields.ReleaseDate = data.releaseDate;
+  }
+  if (options.updateDescriptions !== false && data.description) fields.Description = data.description;
+  if (options.updateCoverImages !== false && data.coverImageUrl && (!selectedCover(row) || options.onlyMissing === false)) {
+    fields.CoverImageUrl = data.coverImageUrl;
+  }
+  return fields;
 }

@@ -74,3 +74,23 @@ The local HTTP counter includes plan previews, applies, job reads and verificati
 With the stock local SNAuth stack running, put a three-film example in the ignored file `temp/m7c-sample.json`. Use a JSON object with a `title` and a `films` array. Each film needs a `title`, an ISO `releaseDate` and a `jpeg` containing raw base64 JPEG data.
 
 Run `node scripts/m2-assistant-smoke.mjs --local-handlers --editor-sample`. This creates local test copies, signs in with the local editor account and checks the saved title, order, notes and repeated entry through the CMS. The ZIP preview is cancelled before import. The test removes its fixtures and leaves screenshots under `temp/m7c-screenshots/`. Keep sample content and captures out of Git.
+
+### Review metadata and timeline quality
+
+Run `quality` with a timeline `link` to see missing data, broken references and potential duplicate media. Several occurrences of the same media ID are intentional. The report counts them separately and checks each distinct work once.
+
+1. For metadata, send `preview-metadata` with `mediaIds` (1–50). Optionally set `preferredSources` and `bookSources`. The film and series defaults include configured OMDb and TMDB plus TVmaze for series and Wikidata for films. Trakt only runs when selected. The default book source is Open Library. Google Books is optional. Lookup uses saved CMS identity fields and sends matching details to the selected services. Check the match, source links, image rights and notes before saving.
+2. Pass the reviewed result as `preview` to `apply-metadata`. Remove unwanted rows from `changes` to approve a subset. This fills missing fields only. Media changes affect every timeline using these records. The agent needs `content:read`, `providers:read`, `metadata:write` and `media:write` for the whole workflow.
+3. For entries, send `preview-maintenance` with the timeline `link` and one of the following `request` objects. Replace example IDs with IDs from the report.
+
+```jsonl
+{"kind":"bulk","entryIds":[11,12],"fields":{"Importance":"important","ArcGroup":"Origins"}}
+{"kind":"repair","entryIds":[13],"targetId":21}
+{"kind":"consolidate","sourceId":22,"targetId":21}
+```
+
+Pass the same `link` and the complete reviewed result as `preview` to `apply-maintenance` with `content:read` and `entries:write`. A changed selection requires a new preview. Consolidation redirects every occurrence of the chosen source on this timeline only. It preserves occurrence IDs, order, notes and both library records. A denied reference needs an access check first.
+
+Run `node scripts/m7d-reader-smoke.mjs [origin]` for the anonymous Western Brothers reader check. It defaults to the public site, uses Chromium and saves timings and screenshots under `temp/m7d-screenshots/`. The timings describe one sample run.
+
+Run `node scripts/m2-assistant-smoke.mjs --local-handlers --catalog-sample` against the local stock SNAuth stack. This uses real public provider searches for Metropolis, Firefly and Foundation. It saves and reads back local test records and removes them afterwards. Browser captures go to `temp/m9-screenshots/`. Append `--agent-only` for a headless assistant round trip without the editor.

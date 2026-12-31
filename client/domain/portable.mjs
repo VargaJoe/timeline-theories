@@ -268,22 +268,32 @@ export function portableQuality(archive) {
 
 /** A scan reads cover indicators only; external URLs and binaries are never downloaded. */
 export async function scanPortableQuality(adapter, timelineId) {
-  const mediaNames = {};
-  async function inspect(id, types) {
+  const timeline = await adapter.read(assertId(timelineId));
+  if (timeline?.Id !== timelineId || timeline.Type !== 'Timeline') fail('Unexpected timeline in quality scan.');
+  const entries = await captureEntries(adapter, timelineId);
+  const media = [];
+  for (const id of new Set(entries.map(row => row.fields.MediaItem))) {
     const snapshot = await adapter.read(assertId(id));
+    if (snapshot?.Id !== id) fail('Unexpected content ID in quality scan.');
+    media.push(snapshot);
+  }
+  return snapshotQuality(timeline, media, entries.length);
+}
+
+// Maintenance can inspect the readable subset even when a reference blocks export.
+export function snapshotQuality(timelineSnapshot, mediaSnapshots, occurrences) {
+  const mediaNames = {};
+  function inspect(snapshot, types) {
     const row = capture(snapshot, types);
-    if (row.sourceId !== id) fail('Unexpected content ID in quality scan.');
-    if (types === MEDIA && typeof snapshot.Name === 'string') mediaNames[id] = snapshot.Name;
+    if (types === MEDIA && typeof snapshot.Name === 'string') mediaNames[row.sourceId] = snapshot.Name;
     const binary = snapshot.CoverImageBin;
-    row.cover = snapshot.image?.state === 'active' || snapshot.CoverImageUrl ||
+    row.cover = snapshot.HasSelectedCover || ['active', 'blocked'].includes(snapshot.image?.state) || snapshot.CoverImageUrl ||
       (binary && binary.Size !== 0 && (binary.Size > 0 || binary.ContentType));
     return row;
   }
-  const timeline = await inspect(timelineId, ['Timeline']);
-  const entries = await captureEntries(adapter, timelineId);
-  const media = [];
-  for (const id of new Set(entries.map(row => row.fields.MediaItem))) media.push(await inspect(id, MEDIA));
-  return { ...qualityReport({ timeline, media }), mediaCount: media.length, occurrences: entries.length, mediaNames };
+  const timeline = inspect(timelineSnapshot, ['Timeline']);
+  const media = mediaSnapshots.map(snapshot => inspect(snapshot, MEDIA));
+  return { ...qualityReport({ timeline, media }), mediaCount: media.length, occurrences, mediaNames };
 }
 
 function qualityReport({ timeline, media }) {
@@ -312,7 +322,7 @@ function qualityReport({ timeline, media }) {
         else group('isbn:' + isbn, 'Matching ISBN', row);
       }
       const title = normalize(fields.Title) || normalize(fields.DisplayName);
-      group(JSON.stringify([kind || type, title, normalize(fields.Subtitle)]), 'Matching media type and title', row);
+      if (title && kind) group(JSON.stringify([kind, title, normalize(fields.Subtitle)]), 'Matching media type and title', row);
     }
     if (gaps.length) missing.push({ type, sourceId, title: fields.DisplayName, fields: gaps });
   }

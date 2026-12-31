@@ -52,12 +52,14 @@ export async function connect(config, token, saveReceipt, options = {}) {
       return commands.length === 1 && (commands[0].entries.length <= 50 || capabilities.edits?.orderBatches);
     if (commands[0]?.action === 'delete')
       return capabilities.edits?.deleteBatch && commands.every(c => c.action === 'delete' && c.type && c.path);
+    if (commands[0]?.action === 'metadata')
+      return capabilities.edits?.fillMetadata === true && commands.every(c => c.action === 'metadata' && c.overwrite === false && !c.cover);
     return commands.every(c => ['create', 'update', 'cover'].includes(c.action) &&
       !(c.action === 'update' && c.fields?.Name !== undefined) && (!c.parentId || c.type === 'TimelineEntry'));
   };
   const resume = ({ planId, key, edits }) => call(edits ? '/edits' : '/plans/' + planId + '/apply',
     { method: 'POST', body: {}, idempotencyKey: key });
-  async function commit(commands, { preview = false, fillMissing = false } = {}) {
+  async function commit(commands, { preview = false, fillMissing = false, reviewedEntries = false } = {}) {
     if (!commands.length) return [];
     if (fillMissing && !preview && capabilities.edits?.fillMissing && commands.length > 1 && !direct(commands)) {
       if (new Set(commands.map(c => c.targetId)).size !== commands.length)
@@ -67,7 +69,7 @@ export async function connect(config, token, saveReceipt, options = {}) {
       const first = await commit(commands.slice(0, middle), { fillMissing });
       return first.concat(await commit(commands.slice(middle), { fillMissing }));
     }
-    const immediate = !preview && (!fillMissing || capabilities.edits?.fillMissing) && direct(commands);
+    const immediate = !preview && (!reviewedEntries || capabilities.edits?.reviewedEntries) && (!fillMissing || capabilities.edits?.fillMissing) && direct(commands);
     if (!immediate && commands.some(c => c.action === 'delete'))
       throw new Error('Recycling requires a supported site and a separate batch of up to 50 typed paths.');
     // A large DeleteBatch can outlive the repository transport timeout.
@@ -83,12 +85,14 @@ export async function connect(config, token, saveReceipt, options = {}) {
     }
     if (immediate) {
       const body = { commands: commands.map(command => {
+        if (command.action === 'metadata')
+          return { action: 'fill-metadata', targetId: command.targetId, proposal: command.proposal };
         if (fillMissing && command.action === 'update')
           return { action: 'fill-description', targetId: command.targetId, description: command.fields.Description };
         if (command.action === 'order') return { action: 'order', timelineId: command.timelineId, ids: command.entries.map(row => row.id) };
         const fields = { ...command };
         if (fillMissing && fields.action === 'cover') fields.action = 'fill-cover';
-        delete fields.expectedRevision;
+        if (!reviewedEntries) delete fields.expectedRevision;
         return fields;
       }) };
       let pending = body.commands[0].ids?.length ?? 0;
@@ -174,7 +178,14 @@ export async function connect(config, token, saveReceipt, options = {}) {
     const result = await call(route, { method: 'POST', body: { expectedVersion: data.version, changes } });
     return result.data;
   }
-  return { direct, read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover, progress };
+  async function metadata(id, { preferredSources, bookSources } = {}) {
+    return (await call('/providers/media/lookup', { method: 'POST',
+      body: { mediaItem: { Id: id }, preferredSources, bookSources } })).data;
+  }
+  async function readMany(ids) {
+    return (await call('/snapshots', { method: 'POST', body: { ids, includeImages: false } })).data;
+  }
+  return { metadata, readMany, direct, read, lookup, link, list, entries, commit, resume, audit, schema, publish, cover, progress };
 }
 
 function filmYear(film) {

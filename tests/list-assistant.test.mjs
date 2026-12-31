@@ -157,3 +157,15 @@ test('catalog maintenance leaves unknown binary lengths untouched', async () => 
   await execute(site, { action: 'fill-covers', lists: [{ link: 'existing' }] });
   assert.equal(commands.length, 0);
 });
+
+test('reviewed entry updates carry their original revisions and metadata fills use direct edits', async t => {
+  const { site, writes } = await assistant(t, { reviewedEntries: true, fillMetadata: true }, key => ({
+    ok: true, planId: key, completed: [{ index: 0, result: { id: 21 } }],
+  }));
+  const command = { action: 'update', targetId: 21, fields: { Importance: 'important' }, expectedRevision: 'reviewed' };
+  await site.commit([command], { reviewedEntries: true });
+  assert.deepEqual(writes[0].body.commands, [command]);
+  const proposal = { fields: { Description: 'Intro' }, sources: [{ url: 'https://example.org', confidence: 0.9, note: 'Work' }] };
+  await site.commit([{ action: 'metadata', overwrite: false, targetId: 21, proposal }]);
+  assert.deepEqual(writes[1].body.commands, [{ action: 'fill-metadata', targetId: 21, proposal }]);
+});
