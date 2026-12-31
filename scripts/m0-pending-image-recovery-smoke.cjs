@@ -110,7 +110,9 @@ async function signIn(account, observeRequest) {
 }
 async function openEditor(timeline) {
   await page.goto(FRONTEND + '/timelines/' + encodeURIComponent(timeline.Name));
+  await page.getByRole('button', { name: 'Edit mode', exact: true }).click();
   await page.getByTitle('Edit Timeline', { exact: true }).click();
+  await page.getByRole('button', { name: 'Edit images', exact: true }).click();
   const panel = page.locator('section.image-editor');
   await panel.getByRole('button', { name: 'Generate preview', exact: true }).waitFor(); return panel;
 }
@@ -409,7 +411,9 @@ console.log(JSON.stringify({operationId,requestId:input.requestId,repositoryWrit
     recovered = true;
     report.checks.push('Original owner discovers the exact old-session draft; explicit stopped registered request closure changes no owner content and sends no upload');
     await panel.screenshot({ path: path.join(directory, 'recovered.png') });
-    await page.reload(); await page.getByTitle('Edit Timeline', { exact: true }).click(); panel = page.locator('section.image-editor');
+    await page.reload(); await page.getByRole('button', { name: 'Edit mode', exact: true }).click();
+    await page.getByTitle('Edit Timeline', { exact: true }).click();
+    await page.getByRole('button', { name: 'Edit images', exact: true }).click(); panel = page.locator('section.image-editor');
     await panel.getByRole('button', { name: 'Generate preview', exact: true }).waitFor();
     await preview(panel); await publish(panel);
     const ownPresentation = await assertPublished(oldTimeline, foreignDraftIsolation ? 2 : 1); await assertPublished(newTimeline);

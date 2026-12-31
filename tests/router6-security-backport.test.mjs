@@ -174,7 +174,8 @@ test('actual dynamic navigation callsites encode content names before real Route
     'pages/TimelineEntryCreatePage.tsx': 1,
     'pages/MediaLibraryPage.tsx': 1,
     'pages/TimelineDetail.tsx': 2,
-    'pages/TimelineEditorPage.tsx': 4,
+    'pages/Reader.tsx': 1,
+    'pages/MediaItemViewPage.tsx': 1,
     'pages/TimelineListPage.tsx': 1,
   };
   const routes = [];
@@ -197,6 +198,7 @@ test('actual dynamic navigation callsites encode content names before real Route
     assert.ok(importsHelper, `${file} must import the actual shared segment encoder`);
     let dynamicCount = 0;
     for (const destination of destinations) {
+      if (destination.getText(source) === '-1') continue; // History back, not a content route.
       if (ts.isStringLiteral(destination) || ts.isNoSubstitutionTemplateLiteral(destination)) continue;
       assert.ok(ts.isTemplateExpression(destination), `${file}: unsupported dynamic destination bypasses the segment policy`);
       assert.ok(['/timelines/', '/media-library/'].includes(destination.head.text), `${file}: missing fixed route prefix`);
@@ -231,7 +233,7 @@ test('actual dynamic navigation callsites encode content names before real Route
       // implementations of the route builders.
       const build=new Function('routeSegment','timeline','timelineName','item','entry',route.code);
       for(const name of names) {
-        const destination=build(routeSegment,{name},name,{Name:name},{mediaItem:{Name:name}});
+        const destination=build(routeSegment,{name,Name:name},name,{Name:name},{mediaItem:{Name:name}});
         const resolved=router.resolvePath(destination,'/current');
         const browserUrl=new URL(resolved.pathname+resolved.search+resolved.hash,'https://timeline.example');
         assert.equal(browserUrl.origin,'https://timeline.example',route.file+': '+name);

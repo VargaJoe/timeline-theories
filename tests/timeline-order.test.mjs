@@ -4,7 +4,7 @@ import test from 'node:test';
 import ts from '../client/node_modules/typescript/lib/typescript.js';
 
 // Use the reader and order functions together, substituting only their SDK dependencies.
-const files = ['services/contentValues', 'services/timelineDetailReader', 'pages/timelineOrder'];
+const files = ['services/contentValues', 'services/timelineDetailReader', 'pages/timelineOrder', 'pages/moveOccurrence'];
 const source = files.map(file => fs.readFileSync(new URL('../client/' + file + '.ts', import.meta.url), 'utf8')
   .replace(/^import .* from .*;\r?$/gm, '')).join('\n');
 const fixture = [
@@ -15,7 +15,7 @@ const fixture = [
   'export const reader = {};',
 ];
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
-const { reader, readTimelineEntryPages, visibleEntries, resolveOrder, orderParams, readerLink, timelineListSearch } =
+const { reader, moveOccurrence, occurrenceId, readTimelineEntryPages, visibleEntries, resolveOrder, orderParams, readerLink, timelineListSearch } =
   await import('data:text/javascript;base64,' + Buffer.from(fixture.join('\n') + compiled.outputText).toString('base64'));
 
 test('default and shared views preserve the selected order across readers without forwarding private queries', () => {
@@ -106,4 +106,23 @@ test('a late duplicate changes the entire release order across SDK pages while r
   assert.deepEqual(ids(release.slice(0, 4)), ['103', '130', '1', '2']);
   assert.equal(new Set(ids(release)).size, rows.length);
   assert.deepEqual(ids(entries.slice(0, 2)), ['1', '2']);
+});
+
+test('return targets identify an occurrence independently of its rank and shared media', () => {
+  const entry = { id: '32', timelineId: 7, mediaItem: { Id: 41 }, position: 1 };
+  assert.equal(occurrenceId(entry), occurrenceId({ ...entry, position: 4 }));
+  assert.notEqual(occurrenceId(entry), occurrenceId({ ...entry, id: '33' }));
+  assert.notEqual(occurrenceId(entry), occurrenceId({ ...entry, timelineId: 8 }));
+});
+
+test('manual draft moves only the requested occurrence without reordering the reader', () => {
+  const rows = [{ id: 8, mediaId: 1 }, { id: 9, mediaId: 2 }, { id: 10, mediaId: 1 }];
+  const moved = moveOccurrence(rows, 2, 0);
+  assert.deepEqual(moved.map(row => row.id), [10, 8, 9]);
+  assert.equal(moved[0], rows[2]);
+  assert.deepEqual(rows.map(row => row.id), [8, 9, 10]);
+  assert.deepEqual(moveOccurrence(moved, 0, 2), rows);
+  for (const [from, to] of [[0, -1], [2, 3], [3, 0], [1, 1]]) {
+    assert.equal(moveOccurrence(rows, from, to), rows);
+  }
 });

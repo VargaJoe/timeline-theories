@@ -1,57 +1,119 @@
-.poster-fan {
+.poster-fan, .tt-montage {
   position: relative;
+  display: flex;
   width: 100%;
-  max-width: 400px;
   aspect-ratio: 2 / 1;
-  margin: auto;
-  overflow: visible;
+  container-type: size;
+  overflow: hidden;
   isolation: isolate;
+  background: #e7e0ce;
 }
 
-/* The hit window stays still while its decorative face moves. */
-.poster-fan__card {
-  position: absolute;
-  display: block;
-  transform: translate(-50%, -50%);
-  z-index: var(--poster-fan-layer);
-}
+.poster-fan { max-width: 400px; margin: auto; }
+.tt-art .poster-fan, .tt-art .tt-montage { position: absolute; inset: 0; max-width: none; height: 100%; }
 
-/* Keep the resting rotated corners hittable even after the face straightens. */
+/* Panels overlap by the slope of the cut. Only the mask is angled, never the artwork. */
+.poster-fan__card, .tt-montage > div {
+  --slope: min(8cqw, 65cqw / var(--poster-count, 4));
+  --seam: clamp(1px, .42cqw, 2px);
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  margin-inline: calc(var(--slope) / -2);
+  --cut: polygon(
+    var(--start, var(--slope)) 0, 100% 0,
+    var(--end, calc(100% - var(--slope))) 100%, 0 100%
+  );
+}
+/* Hit targets stay at the original cuts even when a panel expands over a neighbor. */
+.poster-fan__card { pointer-events: none; }
 .poster-fan__card::before {
   content: '';
   position: absolute;
-  inset: -6% -5%;
-  transform: rotate(var(--poster-fan-angle));
+  inset: 0;
+  clip-path: var(--cut);
+  pointer-events: auto;
 }
+.poster-fan__panel, .tt-montage > div {
+  clip-path: var(--cut);
+  overflow: hidden;
+  background: #102427;
+}
+.poster-fan__panel {
+  position: absolute;
+  left: var(--anchor);
+  translate: calc(-1 * var(--anchor)) 0;
+  width: 100%;
+  height: 100%;
+  transition: width 180ms ease;
+}
+:is(.poster-fan__card, .tt-montage > div):first-child { --start: 0%; }
+:is(.poster-fan__card, .tt-montage > div):last-child { --end: 100%; }
+:is(.poster-fan__card, .tt-montage > div) + * { margin-left: calc(var(--slope) / -2 + var(--seam)); }
 
 .poster-fan__surface {
   position: absolute;
-  inset: 0;
   display: block;
-  border-radius: 5%;
+  left: 50%;
+  top: 23%;
+  width: max(100%, 100cqh * var(--poster-ratio));
+  aspect-ratio: var(--poster-ratio);
   background-image: var(--poster-fan-source);
   background-repeat: no-repeat;
-  outline: 1px solid rgb(255 255 255 / 22%);
-  box-shadow: 0 11px 20px rgb(0 0 0 / 34%), 0 2px 5px rgb(0 0 0 / 24%);
-  transform: rotate(var(--poster-fan-angle));
-  transform-origin: center;
+  transform: translate(-50%, -23%);
   pointer-events: none;
-  transition: transform 180ms ease, box-shadow 180ms ease;
+  transition: transform 180ms ease;
+}
+
+/* Single posters keep the complete portrait against a softened copy of the same pixels. */
+.poster-fan__card:only-child .poster-fan__surface { width: calc(100cqh * var(--poster-ratio)); }
+.poster-fan__card:only-child .poster-fan__surface::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: inherit;
+  transform: scale(4);
+  filter: blur(6px) brightness(.6);
+}
+.poster-fan__card:only-child .poster-fan__surface::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: inherit;
+  box-shadow: 0 0 24px #0009;
+}
+
+:is(.poster-fan__panel, .tt-montage > div)::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  --dot: min(1.05cqw, 4px);
+  --stop: #fffaf0;
+  background:
+    radial-gradient(circle at 50% 87%, var(--stop) var(--dot), transparent calc(var(--dot) + .75px)),
+    linear-gradient(#fff9, #fff9) center 87% / 100% 1px no-repeat,
+    linear-gradient(180deg, #04131808 40%, #04131835 64%, #031217e8);
+}
+.poster-fan__card:first-child .poster-fan__panel::after,
+.poster-fan__card:hover .poster-fan__panel::after,
+.tt-montage > div:first-child::after {
+  --stop: #ffcb70;
+  --dot: min(1.4cqw, 5px);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .poster-fan__card:hover {
     z-index: 20;
   }
-
+  .poster-fan__card:hover .poster-fan__panel {
+    width: max(100%, 38cqw);
+  }
   .poster-fan__card:hover .poster-fan__surface {
-    transform: translateY(-6%) rotate(0deg) scale(1.035);
-    box-shadow: 0 15px 24px rgb(0 0 0 / 38%), 0 3px 7px rgb(0 0 0 / 24%);
+    transform: translate(-50%, -23%) scale(1.035);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .poster-fan__surface {
-    transition: none;
-  }
+  .poster-fan__panel, .poster-fan__surface { transition: none; }
 }

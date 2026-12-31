@@ -19,7 +19,7 @@ type Entry = CmsContent & {
   IsOptional?: boolean;
   Notes?: string;
 };
-export type TimelineHeader = CmsContent & { Description?: string; CreationDate?: string; SortOrder?: string | string[]; TimelineType?: string | string[] };
+export type TimelineHeader = CmsContent & { CoverImageUrl?: string; Description?: string; CreationDate?: string; SortOrder?: string | string[]; TimelineType?: string | string[] };
 
 export async function readTimeline(name: string, signal: AbortSignal): Promise<Timeline> {
   const path = `${timelinesPath}/${safeName(name)}`;
@@ -28,7 +28,7 @@ export async function readTimeline(name: string, signal: AbortSignal): Promise<T
     idOrPath: path,
     oDataOptions: {
       metadata: 'no',
-      select: ['Id', 'Name', 'Path', 'Type', 'DisplayName', 'Description', 'SortOrder', 'CreationDate', 'TimelineType'],
+      select: ['Id', 'Name', 'Path', 'Type', 'DisplayName', 'Description', 'CoverImageUrl', 'SortOrder', 'CreationDate', 'TimelineType'],
     },
     requestInit: { signal },
   });
@@ -41,6 +41,7 @@ export async function readTimeline(name: string, signal: AbortSignal): Promise<T
     name: d.Name,
     displayName: d.DisplayName || name,
     description: d.Description,
+    coverImageUrl: d.CoverImageUrl,
     sort_order: singleChoice(d.SortOrder)?.trim().toLowerCase() === 'release' ? 'release' : 'chronological',
     created_at: d.CreationDate,
     timelineType: singleChoice(d.TimelineType) || 'chronological',
@@ -59,7 +60,9 @@ function expandedMedia(value: Entry['MediaItem']): Media | null {
   return media;
 }
 
-export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortSignal): AsyncGenerator<TimelineEntry[]> {
+export async function* readTimelineEntryPages(
+  timeline: Timeline, signal: AbortSignal, onCover?: (image: Timeline['image']) => void,
+): AsyncGenerator<TimelineEntry[]> {
   const check = captureOperationContext();
   const path = `${timelinesPath}/${safeName(timeline.name)}`;
   // SortOrder labels the editorial sequence. Only publisher series override Position.
@@ -86,7 +89,6 @@ export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortS
     const total = d.__count == null ? undefined : Number(d.__count);
     if (!d.results.length) {
       if (total !== undefined && skip < total) throw new Error('Incomplete timeline entries.');
-      return;
     }
     const entries = d.results.map((row: Entry) => {
       if (row.Type !== TIMELINE_ENTRY_CONTENT_TYPE || row.Path !== path + '/' + row.Name || !Number.isSafeInteger(row.Id)) {
@@ -106,9 +108,13 @@ export async function* readTimelineEntryPages(timeline: Timeline, signal: AbortS
       };
     });
     const owners = entries.flatMap(entry => entry.mediaItem ? [entry.mediaItem] : []);
-    const images = await readPresentations(owners, 'media', signal).catch(() => null);
+    // Include the timeline in the first batch of image owners, even on an empty list.
+    const cover = !skip && onCover ? { Id: Number(timeline.id), Name: timeline.name, Path: path, Type: TIMELINE_CONTENT_TYPE } : undefined;
+    const images = await readPresentations(owners, 'media', signal, cover).catch(() => null);
     check();
     signal.throwIfAborted();
+    if (cover) onCover?.(images ? images.get(cover.Id) : { state: 'blocked' });
+    if (!entries.length) return;
     yield entries.map(({ mediaItem: media, ...entry }) => ({
       ...entry,
       mediaItem: media && {

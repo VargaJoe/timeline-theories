@@ -19,9 +19,7 @@ export function EditorModeProvider({ children }: { children: ReactNode }) {
 export function EditorModeButton() {
   const { enabled, toggle } = useContext(EditorMode);
   if (!toggle) return null;
-  return <button type="button" aria-pressed={enabled} onClick={toggle}
-    style={{ background: enabled ? '#fff' : 'transparent', color: enabled ? '#2a4d8f' : 'white',
-      border: '1px solid currentColor', padding: '6px 10px', cursor: 'pointer', borderRadius: 6 }}>
+  return <button type="button" aria-pressed={enabled} onClick={toggle} className="tt-button">
     {enabled ? 'View mode' : 'Edit mode'}
   </button>;
 }

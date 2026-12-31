@@ -423,7 +423,7 @@ export class MediaLibraryService {
   static async getMediaItems(characterFilter?: string, searchQuery?: string, skip?: number, top?: number): Promise<MediaItem[]> {
     try {
       // This is the editor's media picker. Selecting a reference doesn't edit the media.
-      let query = '+TypeIs:' + MEDIA_ITEM_CONTENT_TYPE + ' +Hidden:0';
+      let query = '+(TypeIs:' + MEDIA_ITEM_CONTENT_TYPE + ' OR TypeIs:' + BOOK_CONTENT_TYPE + ') +Hidden:0';
       if (characterFilter === '#') query += " +DisplayName:<'a'";
       else if (characterFilter) query += ' +DisplayName:' + JSON.stringify(characterFilter.toLowerCase() + '*');
       if (searchQuery?.trim()) query += ' +DisplayName:' + JSON.stringify('*' + searchQuery.toLowerCase() + '*');
@@ -431,7 +431,7 @@ export class MediaLibraryService {
         path: mediaLibraryPath,
         oDataOptions: {
           query, skip, top, metadata: 'no', orderby: ['DisplayName', 'Id'],
-          select: ['Id', 'Path', 'Name', 'DisplayName', 'MediaType', 'ReleaseDate', 'CoverImageUrl'],
+          select: ['Id', 'Type', 'Path', 'Name', 'DisplayName', 'MediaType', 'ReleaseDate', 'CoverImageUrl', 'CoverImageBin'],
         },
       });
       return response.d.results.map(item => this.mapMemoToMediaItem(item));

@@ -1,0 +1,31 @@
+.tt-catalog .tt-entry-page { max-width: 860px; margin-inline: auto; }
+.tt-entry-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.tt-entry-picker * { box-sizing: border-box; min-width: 0; }
+.tt-entry-picker :is(h3, p) { margin: 0; }
+.tt-entry-picker [role="alert"] { color: var(--tt-error); }
+.tt-entry-search h3 { margin-right: auto; }
+.tt-media-selector > input { margin-bottom: 12px; width: 100%; }
+.tt-entry-search ul { max-height: min(45dvh, 400px); overflow: auto; margin: 0; padding: 0; list-style: none; }
+.tt-entry-search li { padding: 6px; border-bottom: 1px solid var(--tt-line); }
+.tt-entry-search li span { flex: 1 1 10rem; }
+.tt-entry-search small { color: var(--tt-muted); }
+.tt-entry-search li button { margin-left: auto; }
+.tt-entry-search li:hover { background: var(--tt-hover); }
+
+/* The shared media form supplies inline light colors and fixed column counts. */
+.tt-entry-create > div, .tt-entry-create div:has(> h3) {
+  background: var(--tt-control) !important;
+  border-color: var(--tt-line) !important;
+  padding: clamp(10px, 2vw, 24px) !important;
+}
+.tt-entry-create :is(h2, h3, label) { color: var(--tt-ink) !important; }
+.tt-entry-create :is(input, select, textarea):focus-visible { outline: 3px solid var(--tt-accent) !important; }
+.tt-entry-create [style*="grid-template-columns"] {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)) !important;
+}
+.tt-entry-create form > div > div:last-child { flex-wrap: wrap; gap: 10px; }
+.tt-entry-create button { min-height: 44px; margin: 0 !important; }
+.tt-entry-create button[type="submit"]:enabled {
+  background: var(--tt-accent) !important;
+  color: var(--tt-on-accent) !important;
+}

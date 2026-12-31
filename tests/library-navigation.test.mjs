@@ -12,7 +12,7 @@ function compile(path, imports) {
     module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
   } }).outputText;
   for (const [name, target] of Object.entries(imports)) {
-    output = output.replaceAll(`from '${name}'`, `from '${target}'`).replaceAll(`from "${name}"`, `from '${target}'`);
+    output = output.replaceAll("import '" + name + "';", "import '" + target + "';").replaceAll(`from '${name}'`, `from '${target}'`).replaceAll(`from "${name}"`, `from '${target}'`);
   }
   return moduleUrl(output);
 }
@@ -38,7 +38,8 @@ const paths = moduleUrl("export const projectRoot='',timelinesPath='/Timelines',
 const types = compile('contentTypes.ts', {});
 const auth = moduleUrl('export const useSharedAuth=()=>globalThis.__libraryNavigationFixture.auth;');
 const router = moduleUrl(`export const Link='Link';
-export const useNavigate=()=>()=>{};
+export const useNavigate=()=>target=>{globalThis.__libraryNavigationFixture.navigation=target;};
+export const useLocation=()=>({state:globalThis.__libraryNavigationFixture.locationState});
 export const useParams=()=>({id:globalThis.__libraryNavigationFixture.name});
 export const useSearchParams=()=>{const state=globalThis.__libraryNavigationFixture;return [state.searchParams,value=>{state.searchParams=value;}];};`);
 const checked = moduleUrl(`
@@ -47,7 +48,6 @@ export const inspectDisplayOperations=(operations,options)=>globalThis.__library
 export const invalidatePermissions=()=>globalThis.__libraryNavigationFixture.invalidate();
 export const canOperations=()=>{throw Error('UI display must not invoke the fresh write guard');};
 export const captureOperationContext=()=>{const state=globalThis.__libraryNavigationFixture,epoch=state.epoch;return ()=>{if(epoch!==state.epoch)throw Error('identity or permissions changed');};};
-export const loadBackgroundImage=async()=>null;
 export const reader={loadCollection:options=>globalThis.__libraryNavigationFixture.loadCollection(options)};
 export const assertOperations=()=>{globalThis.__libraryNavigationFixture.editorCalls++;throw Error('Unexpected write guard');};
 export const repository={load:assertOperations,loadCollection:assertOperations};
@@ -77,13 +77,16 @@ const media = compile('services/mediaReader.ts', {
 });
 const timelines = compile('services/timelineReader.ts', { ...services, './cardReader': cardReader, './mediaReader': media });
 const common = {
+  '../hooks/useCatalogFilter': compile('hooks/useCatalogFilter.ts', { react, 'react-router-dom': router }),
+  '../components/Catalog': compile('components/Catalog.tsx', {
+    'react/jsx-runtime': jsx, './CollectionPlaceholder': widget('CollectionPlaceholder'),
+  }),
   '../hooks/useListReturn': compile('hooks/useListReturn.ts', { react }),
   '../context/EditorMode': moduleUrl('export const useEditorMode=()=>false;'),
   react, 'react/jsx-runtime': jsx, 'react-router-dom': router,
   '../routeSegment.mjs': moduleUrl(fs.readFileSync(new URL('../client/routeSegment.mjs', import.meta.url), 'utf8')),
   '../hooks/usePermissions': permissionUrl, '../services/displayRepository': checked,
   '../configuration': config, '../projectPaths': paths, '../contentTypes': types,
-  '../components/PageHeader': widget('PageHeader'),
   '../components/CollectionPlaceholder': widget('CollectionPlaceholder'),
   '../components/PermissionUnavailable': unavailableUrl,
   '../components/LazyImage': widget('LazyImage'),
@@ -96,7 +99,7 @@ const { MediaItemViewPage } = await import(compile('pages/MediaItemViewPage.tsx'
   ...common, '../services/mediaReader': media,
 }));
 const { TimelineListPage } = await import(compile('pages/TimelineListPage.tsx', {
-  ...common, dompurify: moduleUrl('export default {sanitize:value=>value};'),
+  ...common, dompurify: moduleUrl('export default {sanitize:value=>({textContent:value})};'),
   '../context/useSharedAuth': auth, '../services/timelineReader': timelines,
   '../components/MediaCoverMontage': widget('MediaCoverMontage'),
 }));
@@ -124,7 +127,7 @@ function fixture() {
         this.editorCalls++;
         throw Error('Unexpected editor data');
       }
-      if (!select.includes('DisplayName') && !expand?.includes('MediaItem')) {
+      if (!select.includes('DisplayName') && !expand?.includes('MediaItem') && !query.startsWith('+TypeIs:TimelineEntry ')) {
         assert.match(query, /TypeIs:File/);
         return Promise.resolve(response([]));
       }
@@ -211,9 +214,15 @@ async function allowRead(state, ui) {
   state.permissions.at(-1).resolve(true); return settle(ui);
 }
 function assertChrome(tree, kind) {
-  assert.ok(find(tree, node => node.type === 'PageHeader' && node.props.title === (kind === 'media' ? 'Media Library' : 'Timeline Library')));
-  assert.ok(button(tree, 'B')); assert.ok(button(tree, 'C'));
-  assert.ok(find(tree, node => kind === 'media' ? node.type === 'input' : node.type === 'select'));
+  assert.equal(text(find(tree, node => node.type === 'h1')), kind === 'media' ? 'Media Library' : 'Timeline Library');
+  assert.ok(find(tree, node => node.type === 'input' && node.props.type === 'search'));
+  const picker = find(tree, node => node.type === 'select' && node.props['aria-label'] === 'First letter');
+  assert.ok(picker);
+  assert.match(text(picker), /Starts with BStarts with C/);
+}
+function chooseLetter(tree, value) {
+  const picker = find(tree, node => node.type === 'select' && node.props['aria-label'] === 'First letter');
+  picker.props.onChange({ target: { value } });
 }
 let nextId = 0;
 function item(kind, title) {
@@ -229,6 +238,32 @@ function assertReadOnly(state) {
   assert.equal(state.gatewayCalls, 0, 'no native snapshots');
 }
 const pages = [['media', MediaLibraryPage], ['timeline', TimelineListPage]];
+
+test('media: search the full catalog, retain the CMS title and clear to all letters', async () => {
+  const state = fixture(), ui = host(MediaLibraryPage);
+  state.searchParams = new URLSearchParams('keep=1');
+  try {
+    let tree = ui.flush();
+    const picker = tree => find(tree, node => node.type === 'select' && node.props['aria-label'] === 'First letter');
+    assert.equal(picker(tree).props.value, '');
+    find(tree, node => node.type === 'input').props.onChange({ target: { value: '  Western  ' } });
+    tree = ui.flush();
+    assert.equal(state.requests.length, 1);
+    find(tree, node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+    tree = ui.flush();
+    assert.equal(state.searchParams.toString(), 'keep=1&q=Western');
+    assert.equal(picker(tree).props.value, 'search');
+    state.requests[1].resolve([{ ...item('media', 'Western archive'), Title: ':Western Brothers (1990)', Year: 1990, MediaType: ['TVSeason'] }]);
+    tree = await settle(ui);
+    assert.equal(text(find(tree, node => node.type === 'h2')), ':Western Brothers (1990)');
+    assert.equal(text(find(tree, node => node.props?.className === 'tt-meta')), 'TV Season');
+    assert.equal(text(find(tree, node => node.props?.className === 'tt-monogram')), 'WB');
+    chooseLetter(tree, '');
+    ui.flush();
+    assert.equal(state.searchParams.toString(), 'keep=1&filter=all');
+    assertReadOnly(state);
+  } finally { ui.unmount(); }
+});
 
 test('timeline: title search replaces the letter, pages across the library and returns from history', async () => {
   const state = fixture(), ui = host(TimelineListPage);
@@ -258,7 +293,7 @@ test('timeline: title search replaces the letter, pages across the library and r
     await pending;
     tree = ui.flush();
     assert.match(text(tree), /Boring.*Spring.*The Ring/s);
-    button(tree, 'C').props.onClick();
+    chooseLetter(tree, 'c');
     tree = ui.flush();
     assert.equal(state.searchParams.toString(), 'filter=c');
     assert.equal(search(tree).props.value, '');
@@ -271,7 +306,7 @@ test('timeline: title search replaces the letter, pages across the library and r
     assert.equal(state.requests[4].oDataOptions.query, first.oDataOptions.query);
     state.requests[4].resolve([]);
     tree = await settle(ui);
-    assert.match(text(tree), /Try another part of the title/);
+    assert.match(text(tree), /Try a different search/);
     button(tree, 'Clear').props.onClick();
     ui.flush();
     assert.equal(state.searchParams.toString(), 'filter=all');
@@ -449,12 +484,72 @@ test('media detail resolves a nested book and renders its fields from the name q
     assert.match(request.oDataOptions.query, /TypeIs:MediaItem/);
     assert.ok(request.oDataOptions.select.includes('Tags'));
     request.resolve([{ ...item('media', 'A book'), Type: 'BookMediaItem', Path: '/MediaLibrary/books/a book',
-      MediaType: ['book'], Description: 'Book description', Tags: 'adventure', Year: 2005 }]);
+      MediaType: ['book'], Genre: ['Fantasy'], Description: 'Book description', Tags: 'adventure', Year: 2005,
+      ReleaseDate: '2005-07-14', CoverImageUrl: 'https://covers.fixture.invalid/book.jpg',
+      ExternalLinks: JSON.stringify({ wiki: 'https://books.fixture.invalid/one', unknown: 12, bad: 'javascript:alert(1)' }) }]);
     const tree = await settle(ui);
-    assert.ok(find(tree, node => node.type === 'PageHeader' && node.props.title === 'A book (2005)'));
+    assert.equal(text(find(tree, node => node.type === 'h1')), 'A book');
+    assert.match(text(tree), /2005/);
+    assert.match(text(tree), /Fantasy/);
+    assert.match(text(tree), /Released /);
     assert.match(text(tree), /Book description/);
     assert.match(text(tree), /#adventure/);
+    assert.equal(find(tree, node => node.type === 'LazyImage').props.src, 'https://covers.fixture.invalid/book.jpg');
+    const source = find(tree, node => node.type === 'a');
+    assert.equal(source.props.href, 'https://books.fixture.invalid/one');
+    assert.equal(source.props.rel, 'noopener noreferrer');
+    assert.equal(find(tree, node => node.type === 'a' && node !== source), undefined);
     assert.equal(state.requests.length, 1);
+    assertReadOnly(state);
+  } finally { ui.unmount(); }
+});
+
+test('media detail returns to the originating history entry only when one exists', async () => {
+  for (const [origin, idx, label] of [
+    ['timeline', 1, 'Back to Timeline'], ['combined', 2, 'Back to Combined Timelines'],
+    ['library', 3, 'Back to Media Library'], ['timeline', 0], [undefined, 4], ['unknown', 1],
+  ]) {
+    const state = fixture(), ui = host(MediaItemViewPage);
+    state.name = 'a movie';
+    state.locationState = origin && { readerOrigin: origin };
+    window.history = { state: { idx } };
+    try {
+      ui.flush();
+      state.requests[0].resolve([{ ...item('media', 'A movie'), ExternalLinks: '{"imdb":"tt1234567"}' }]);
+      const tree = await settle(ui);
+      assert.equal(find(tree, node => node.type === 'a').props.href, 'https://www.imdb.com/title/tt1234567/');
+      if (label) {
+        button(tree, label).props.onClick();
+        assert.equal(state.navigation, -1);
+      } else {
+        const fallback = find(tree, node => node.type === 'Link');
+        assert.equal(fallback.props.to, '/media-library');
+        assert.equal(text(fallback), 'Back to Media Library');
+      }
+      assert.equal(state.requests.length, 1);
+      assertReadOnly(state);
+    } finally { ui.unmount(); }
+  }
+});
+
+test('media detail clears the item on permission changes and ignores superseded reads', async () => {
+  const state = fixture(), ui = host(MediaItemViewPage);
+  const row = item('media', 'A movie');
+  state.name = row.Name;
+  try {
+    ui.flush();
+    state.requests[0].resolve([row]);
+    assert.match(text(await settle(ui)), /A movie/);
+    state.invalidate();
+    assert.doesNotMatch(text(ui.flush()), /A movie/);
+    state.invalidate();
+    ui.flush();
+    assert.equal(state.requests[1].signal.aborted, true);
+    state.requests[1].resolve([row]);
+    state.requests[2].reject(new Error('Unavailable'));
+    const tree = await settle(ui);
+    assert.match(text(tree), /Media Item Unavailable/);
+    assert.doesNotMatch(text(tree), /A movie/);
     assertReadOnly(state);
   } finally { ui.unmount(); }
 });
@@ -470,7 +565,7 @@ test('media detail does not reveal missing, ambiguous, wrong-name or out-of-libr
       state.requests[0].resolve(rows);
       const tree = await settle(ui);
       assert.match(text(tree), /Media Item Unavailable/);
-      assert.equal(find(tree, node => node.type === 'PageHeader'), undefined);
+      assert.equal(find(tree, node => node.type === 'article'), undefined);
       assert.equal(state.requests.length, 1);
       assertReadOnly(state);
     } finally { ui.unmount(); }
@@ -491,7 +586,7 @@ for (const [kind, Component] of pages) {
       assert.equal(find(tree, node => node.type === 'CollectionPlaceholder'), undefined);
       for (let pass = 0; pass < 3; pass++) await settle(ui);
       assert.equal(state.requests.length, 1, 'An outage does not install a retry loop');
-      button(tree, kind === 'timeline' ? 'Try Again' : 'B').props.onClick(); tree = ui.flush();
+      button(tree, 'Try Again').props.onClick(); tree = ui.flush();
       assert.equal(state.requests.length, 2);
       assert.ok(find(tree, node => node.props?.['aria-busy'] === true));
       state.requests[1].resolve([item(kind, 'Recovered card')]); tree = await settle(ui);
@@ -558,10 +653,10 @@ for (const [kind, Component] of pages) {
       ui.flush();
       state.requests[0].resolve([item(kind, 'Original approved card')]); await settle(ui);
       assert.match(text(ui.render()), /Original approved card/);
-      button(ui.render(), 'B').props.onClick(); let tree = ui.flush();
+      chooseLetter(ui.render(), 'b'); let tree = ui.flush();
       assertChrome(tree, kind); assert.match(text(tree), /Original approved card/);
       assert.ok(find(tree, node => node.props?.['aria-busy'] === true));
-      button(tree, 'C').props.onClick(); tree = ui.flush();
+      chooseLetter(tree, 'c'); tree = ui.flush();
       assert.match(text(tree), /Original approved card/);
       assert.equal(state.requests.length, 3);
       assert.equal(state.requests[1].signal.aborted, true);
@@ -582,7 +677,7 @@ for (const [kind, Component] of pages) {
       ui.flush();
       state.requests[0].resolve([item(kind, 'Private previous identity')]); await settle(ui);
       assert.match(text(ui.render()), /Private previous identity/);
-      button(ui.render(), 'B').props.onClick(); ui.flush();
+      chooseLetter(ui.render(), 'b'); ui.flush();
       state.auth = { ...state.auth, accessToken: 'different-user', user: { sub: 'different-user' } };
       state.invalidate();
       let tree = ui.render(); assertChrome(tree, kind);
@@ -612,7 +707,7 @@ for (const [kind, Component] of pages) {
     try {
       ui.flush();
       state.requests[0].resolve([item(kind, 'Previous card one'), item(kind, 'Previous card two')]); await settle(ui);
-      button(ui.render(), 'B').props.onClick(); ui.flush();
+      chooseLetter(ui.render(), 'b'); ui.flush();
       console.error = () => {};
       state.requests[1].reject(Error('filter unavailable'));
       const tree = await settle(ui); assertChrome(tree, kind);
@@ -625,3 +720,76 @@ for (const [kind, Component] of pages) {
     } finally { console.error = originalError; ui.unmount(); }
   });
 }
+
+test('media detail requests only listed readable parents on demand and deduplicates occurrences', async () => {
+  const state = fixture(), ui = host(MediaItemViewPage);
+  const work = item('media', 'A movie'), parent = item('timeline', 'One timeline');
+  state.name = work.Name;
+  try {
+    ui.flush();
+    state.requests[0].resolve([work]);
+    const tree = await settle(ui);
+    assert.equal(state.requests.length, 1);
+    button(tree, 'Find timelines with this title').props.onClick();
+    ui.flush();
+    const request = state.requests[1];
+    assert.equal(request.path, '/Timelines');
+    assert.ok(request.oDataOptions.query.includes('+MediaItem:' + work.Id));
+    request.resolve([{ ParentId: parent.Id }, { ParentId: parent.Id }, { ParentId: 909 }, {}]);
+    await settle(ui);
+    const parents = state.requests[2];
+    assert.ok(parents.oDataOptions.query.endsWith('+Id:(' + parent.Id + ' 909)'));
+    assert.match(parents.oDataOptions.query, /IsVisible:true/);
+    parents.resolve([parent, { ...parent, Id: 909, IsVisible: false }, { ...parent, Id: 999 }]);
+    const loaded = await settle(ui);
+    assert.equal(text(loaded).split(parent.DisplayName).length, 2);
+    assert.ok(find(loaded, node => node.props.to === '/timelines/one%20timeline'));
+    assert.equal(state.requests.length, 3);
+    assertReadOnly(state);
+  } finally { ui.unmount(); }
+});
+
+test('progress follows the current occurrence order and saves only the chosen occurrence of a repeated work', async () => {
+  const state = fixture();
+  const work = item('media', 'Same work');
+  const entries = [17, 18, 19].map(id => ({ id: String(id), mediaItem: work, timelineId: 80 }));
+  const requests = [];
+  state.progress = async (path, options) => {
+    requests.push({ path, ...options });
+    const items = [{ entryId: 17, status: 'read' }];
+    if (options.body) items.push(...JSON.parse(options.body).changes);
+    return { timelineId: 80, items, total: 3, completed: items.length, version: items.length };
+  };
+  const { default: PersonalProgress } = await import(compile('components/PersonalProgress.tsx', {
+    react, 'react/jsx-runtime': jsx, '../context/useSharedAuth': auth,
+    '../configuration': moduleUrl('export const environment={writable:true};'),
+    '../services/sensenet': moduleUrl('export {};'),
+    '../services/displayRepository': moduleUrl("export const sessionToken=()=> 'owner-one';"),
+    '../services/nativeApi': moduleUrl('export const nativeRequest=(...args)=>globalThis.__libraryNavigationFixture.progress(...args);'),
+    '../pages/Reader': widget('OccurrenceList'),
+    '../pages/timelineOrder': moduleUrl('export const occurrenceId=row=>row.id;'),
+  }));
+  const ui = host(() => PersonalProgress({ timelineId: 80, entries }));
+  const formData = globalThis.FormData;
+  try {
+    ui.flush();
+    const list = tree => find(tree, node => node.type === 'OccurrenceList');
+    const initial = await settle(ui);
+    const marks = list(initial).props.progress;
+    assert.match(text(marks(entries[0], 0)), /✓ Read/);
+    assert.ok(find(marks(entries[1], 1), node => node.type === 'form'));
+    entries.reverse();
+    const sorted = ui.flush();
+    assert.match(text(sorted), /Up next in this order: 1/);
+    const form = find(list(sorted).props.progress(entries[0], 0), node => node.type === 'form');
+    globalThis.FormData = class { get(key) { return key === 'status' ? 'watched' : '5'; } };
+    await form.props.onSubmit({ preventDefault() {} });
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].path, '/progress/80');
+    assert.equal(requests[1].method, 'POST');
+    assert.deepEqual(JSON.parse(requests[1].body), { expectedVersion: 1, changes: [{ entryId: 19, status: 'watched', rating: 5 }] });
+    assert.match(text(ui.flush()), /2 of 3 completed.*Up next in this order: 2/);
+    state.auth = { isAuthenticated: false };
+    assert.equal(list(ui.render()).props.progress, undefined);
+  } finally { globalThis.FormData = formData; ui.unmount(); }
+});

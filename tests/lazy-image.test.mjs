@@ -32,6 +32,7 @@ const { imageRequestQueue } = await import(loading), queueRun = imageRequestQueu
 imageRequestQueue.run = (work, signal) => { globalThis.__lazyState.queueSignals.push(signal); return queueRun(work, signal); };
 const variants = compile('utils/imageVariants.ts', { './posterStripLayout.mjs': new URL('../client/utils/posterStripLayout.mjs', import.meta.url).href });
 const { LazyImage } = await import(compile('components/LazyImage.tsx', {
+  'react-dom': moduleUrl('export const createPortal=(button,target)=>({button,target});'),
   react, 'react/jsx-runtime': jsx, '../services/displayRepository': sensenet,
   '../context/useSharedAuth': moduleUrl('export const useSharedAuth=()=>globalThis.__lazyState.auth;'),
   '../utils/imageLoading': loading, '../utils/imageVariants': variants,
@@ -344,6 +345,24 @@ test('a failed image GET offers one explicit retry without navigating its card o
     assert.equal(tree.props['data-image-state'], 'loaded'); assert.equal(find(tree, 'button'), undefined);
     state.focus(); state.poll(); await settle(ui); assert.equal(state.requests.length, 2); assert.equal(state.timers.size, 0);
     ui.unmount(); assert.deepEqual(state.revoked, state.created);
+  } finally { ui.unmount(); state.restore(); }
+});
+
+test('linked covers place image retry outside the navigation link', async () => {
+  const state = fixture(), article = {};
+  state.target.closest = selector => selector === '[data-image-retries]' ? article : null;
+  const ui = host(() => LazyImage({ image: descriptor, alt: 'Western cover' }), state.target);
+  try {
+    ui.flush(); state.visible(); await settle(ui);
+    state.requests[0].resolve(new Response('undecodable raster'));
+    find(await settle(ui), 'img').props.onError({});
+    const tree = ui.flush();
+    const portal = tree.props.children.find(child => child?.target === article);
+    assert.equal(find(tree, 'button'), undefined);
+    assert.equal(portal.button.props['aria-label'], 'Retry image for Western cover');
+    portal.button.props.onClick();
+    await settle(ui);
+    assert.equal(state.requests.length, 2);
   } finally { ui.unmount(); state.restore(); }
 });
 

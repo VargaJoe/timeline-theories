@@ -1,8 +1,9 @@
 import { routeSegment } from '../routeSegment.mjs';
-import { useState, useRef } from 'react';
+import { useState } from 'react';
 import { NativeCreationIntent } from '../services/nativeApi';
 import { useParams, useNavigate } from 'react-router-dom';
 import { MediaLibrarySelector } from '../components/MediaLibrarySelector';
+import { getCoverImageUrl } from './timelineDetailDisplay';
 import { LazyImage } from '../components/LazyImage';
 import { MediaItemCreateForm } from '../components/MediaItemCreateForm';
 import { TimelineEntryService } from '../services/timelineEntryService';
@@ -12,16 +13,37 @@ import { assertOperations, captureOperationContext, type Operation } from '../se
 import { usePermissions } from '../hooks/usePermissions';
 import { MEDIA_ITEM_CONTENT_TYPE, TIMELINE_ENTRY_CONTENT_TYPE } from '../contentTypes';
 import { addEntry, directEditor, UnconfirmedWrite } from '../services/snEditor';
-
-type MediaSelectionMode = 'select' | 'create';
+import './editor.css';
+import './entryPicker.css';
 
 export default function TimelineEntryCreatePage() {
   const { timelineId: timelineName } = useParams<{ timelineId: string }>();
   const navigate = useNavigate();
+  if (!timelineName) return <p role="alert">Timeline unavailable.</p>;
+  const returnToTimeline = () => navigate(`/timelines/${routeSegment(timelineName)}`);
+  return (
+    <div className="tt-catalog tt-editor">
+      <section className="tt-panel tt-entry-page">
+        <h1>Add Media to Timeline</h1>
+        <EntryPicker key={timelineName} timelineName={timelineName} onAdded={returnToTimeline} onCancel={returnToTimeline} />
+      </section>
+    </div>
+  );
+}
+
+type MediaSelectionMode = 'select' | 'create';
+interface EntryPickerProps {
+  timelineName: string;
+  initialPosition?: number;
+  onAdded: () => void;
+  onCancel: () => void;
+}
+
+export function EntryPicker({ timelineName, initialPosition = 1, onAdded, onCancel }: EntryPickerProps) {
   const [selectionMode, setSelectionMode] = useState<MediaSelectionMode>('select');
-  const creation = useRef(new NativeCreationIntent('entry-'));
+  const [creation] = useState(() => new NativeCreationIntent('entry-'));
   const [selectedMedia, setSelectedMedia] = useState<MediaItem | null>(null);
-  const [position, setPosition] = useState<number>(1);
+  const [position, setPosition] = useState(String(initialPosition));
   const [chronologicalDate, setChronologicalDate] = useState('');
   const [chronologicalDescription, setChronologicalDescription] = useState('');
   const [notes, setNotes] = useState('');
@@ -36,11 +58,9 @@ export default function TimelineEntryCreatePage() {
   const mediaOperations: Operation[] = [...entryOperations, { target: mediaLibraryPath, action: 'create', contentType: MEDIA_ITEM_CONTENT_TYPE }];
   const canCreateMedia = usePermissions(mediaOperations);
 
-  const handleSelect = (media: MediaItem) => setSelectedMedia(media);
-
-  const handleMediaCreated = (media: MediaItem) => {
+  const handleSelect = (media: MediaItem) => {
     setSelectedMedia(media);
-    setSelectionMode('select'); // Switch back to the timeline entry form after creating media
+    setSelectionMode('select');
   };
 
   const handleSave = async () => {
@@ -50,7 +70,7 @@ export default function TimelineEntryCreatePage() {
     setError('');
     try {
       if (directEditor() && selectedMedia.Path) {
-        await addEntry(timelineName, selectedMedia, { position, chronologicalDate, chronologicalDescription, notes, entryLabel, importance });
+        await addEntry(timelineName, selectedMedia, { position: Number(position), chronologicalDate, chronologicalDescription, notes, entryLabel, importance });
       } else {
         await assertOperations([...entryOperations, { target: selectedMedia.Id, action: 'read' }]);
         checkContext();
@@ -63,16 +83,16 @@ export default function TimelineEntryCreatePage() {
             CoverImageUrl: selectedMedia.CoverImageUrl,
           },
           timelineId: 0, // Not used in backend, but required by type
-          position,
+          position: Number(position),
           chronologicalDate: chronologicalDate || undefined,
           chronologicalDescription: chronologicalDescription || undefined,
           notes,
           entryLabel,
           importance,
-        }, parentPath, creation.current);
+        }, parentPath, creation);
       }
       checkContext();
-      navigate(`/timelines/${routeSegment(timelineName)}`);
+      onAdded();
     } catch (error) {
       if (error instanceof UnconfirmedWrite) setUnconfirmed(true);
       setError(error instanceof Error ? error.message : 'Failed to create timeline entry.');
@@ -81,328 +101,87 @@ export default function TimelineEntryCreatePage() {
     }
   };
 
-  const renderMediaSelection = () => {
-    if (selectionMode === 'create') {
-      return (
-        <div>
-          <div style={{ marginBottom: 24, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <h3 style={{ margin: 0, fontSize: 18, fontWeight: 600, color: '#495057' }}>Create New Media Item</h3>
-            <button 
-              onClick={() => setSelectionMode('select')} 
-              style={{ 
-                background: '#6c757d', 
-                color: '#fff', 
-                border: 'none', 
-                borderRadius: 6, 
-                padding: '8px 16px', 
-                cursor: 'pointer',
-                fontSize: 14
-              }}
-            >
-              ← Back to Selection
-            </button>
-          </div>
-          <MediaItemCreateForm 
-            requiredOperations={entryOperations}
-            onSuccess={handleMediaCreated}
-            onCancel={() => setSelectionMode('select')}
-          />
-        </div>
-      );
-    }
+  if (!canCreateEntry) return <p role="status">Adding an entry is unavailable with your current permissions.</p>;
 
+  if (!selectedMedia && selectionMode === 'create') {
     return (
-      <div>
-        <div style={{ 
-          display: 'flex', 
-          alignItems: 'center', 
-          justifyContent: 'space-between', 
-          marginBottom: 24,
-          padding: 16,
-          background: '#f8f9fa',
-          borderRadius: 8,
-          border: '1px solid #e9ecef'
-        }}>
-          <h3 style={{ margin: 0, fontSize: 18, fontWeight: 600, color: '#495057' }}>
-            Choose Media Item
-          </h3>
-          <button 
-            disabled={!canCreateMedia}
-            onClick={() => setSelectionMode('create')} 
-            style={{ 
-              background: '#28a745', 
-              color: '#fff', 
-              border: 'none', 
-              borderRadius: 6, 
-              padding: '10px 16px', 
-              cursor: 'pointer',
-              fontSize: 14,
-              fontWeight: 500,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8
-            }}
-          >
-            <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 6v6m0 0v6m0-6h6m-6 0H6" />
-            </svg>
+      <div className="tt-entry-picker tt-entry-create">
+        <p>Saving creates a shared library item. You can then add it to this timeline.</p>
+        <MediaItemCreateForm requiredOperations={entryOperations} onSuccess={handleSelect} onCancel={() => setSelectionMode('select')} />
+      </div>
+    );
+  }
+
+  if (!selectedMedia) {
+    return (
+      <div className="tt-entry-picker tt-entry-search">
+        <div className="tt-row">
+          <h3>Choose Media Item</h3>
+          <button type="button" className="tt-button tt-primary" disabled={!canCreateMedia} onClick={() => setSelectionMode('create')}>
             Create New Media
           </button>
+          <button type="button" className="tt-button" onClick={onCancel}>Cancel</button>
         </div>
         <MediaLibrarySelector onSelect={handleSelect} />
       </div>
     );
-  };
+  }
 
-  if (!canCreateEntry) return <div role="status" style={{ padding: 24 }}>Adding an entry is unavailable with your current permissions.</div>;
-
+  const cover = getCoverImageUrl(selectedMedia);
+  const locked = saving || unconfirmed;
   return (
-    <div style={{ maxWidth: 800, margin: '0 auto', padding: 24 }}>
-      <div style={{ marginBottom: 32 }}>
-        <h2 style={{ fontSize: 24, fontWeight: 700, color: '#495057', marginBottom: 8 }}>
-          Add Media to Timeline
-        </h2>
-        <p style={{ color: '#6c757d', margin: 0 }}>
-          Select an existing media item from your library or create a new one
-        </p>
+    <form className="tt-entry-picker" onSubmit={event => { event.preventDefault(); void handleSave(); }}>
+      <h3>Configure Timeline Entry</h3>
+      <div className="tt-row">
+        {(selectedMedia.image?.state === 'active' || cover) && (
+          <LazyImage src={cover || ''} image={selectedMedia.image} alt={selectedMedia.DisplayName}
+            style={{ width: 60, height: 90, objectFit: 'cover', borderRadius: 4 }} />
+        )}
+        <strong>{selectedMedia.DisplayName}</strong>
+        <small>{[selectedMedia.MediaType, selectedMedia.ReleaseDate?.slice(0, 10)].filter(Boolean).join(' · ')}</small>
+        <button type="button" className="tt-button" disabled={locked} onClick={() => { setSelectedMedia(null); setError(''); }}>
+          Change
+        </button>
       </div>
-
-      {!selectedMedia ? (
-        renderMediaSelection()
-      ) : (
-        <div style={{
-          background: '#fff',
-          border: '1px solid #e9ecef',
-          borderRadius: 12,
-          padding: 24,
-          boxShadow: '0 2px 4px rgba(0,0,0,0.05)'
-        }}>
-          <div style={{ marginBottom: 24 }}>
-            <h3 style={{ fontSize: 18, fontWeight: 600, color: '#495057', marginBottom: 16 }}>
-              Configure Timeline Entry
-            </h3>
-            <div style={{ 
-              display: 'flex', 
-              alignItems: 'center', 
-              gap: 16,
-              padding: 16,
-              background: '#f8f9fa',
-              borderRadius: 8,
-              border: '1px solid #e9ecef'
-            }}>
-              {selectedMedia.image && selectedMedia.image.state !== 'legacy' ? (
-                <LazyImage
-                  src=""
-                  image={selectedMedia.image}
-                  alt={selectedMedia.DisplayName}
-                  style={{ width: 60, height: 90, objectFit: 'cover', borderRadius: 4 }}
-                />
-              ) : selectedMedia.CoverImageUrl && (
-                <img 
-                  src={selectedMedia.CoverImageUrl} 
-                  alt={selectedMedia.DisplayName}
-                  style={{ width: 60, height: 90, objectFit: 'cover', borderRadius: 4 }}
-                />
-              )}
-              <div style={{ flex: 1 }}>
-                <div style={{ fontWeight: 600, color: '#495057', marginBottom: 4 }}>
-                  {selectedMedia.DisplayName}
-                </div>
-                <div style={{ fontSize: 14, color: '#6c757d' }}>
-                  {selectedMedia.MediaType} • {selectedMedia.ReleaseDate}
-                </div>
-              </div>
-              <button 
-                onClick={() => setSelectedMedia(null)} 
-                style={{ 
-                  background: '#6c757d', 
-                  color: '#fff', 
-                  border: 'none', 
-                  borderRadius: 6, 
-                  padding: '8px 16px', 
-                  cursor: 'pointer',
-                  fontSize: 14
-                }}
-              >
-                Change
-              </button>
-            </div>
-          </div>
-
-          <div style={{ display: 'grid', gap: 20 }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-              <div>
-                <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#495057', marginBottom: 8 }}>
-                  Position
-                </label>
-                <input 
-                  type="number" 
-                  value={position} 
-                  min={1} 
-                  onChange={e => setPosition(Number(e.target.value))}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    border: '1px solid #ced4da',
-                    borderRadius: 6,
-                    fontSize: 14
-                  }}
-                />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#495057', marginBottom: 8 }}>
-                  Entry Label
-                </label>
-                <select 
-                  value={entryLabel} 
-                  onChange={e => setEntryLabel(e.target.value)}
-                  style={{
-                    width: '100%',
-                    padding: '8px 12px',
-                    border: '1px solid #ced4da',
-                    borderRadius: 6,
-                    fontSize: 14
-                  }}
-                >
-                  <option value="mainstory">Main story</option>
-                  <option value="firstappearance">First appearance</option>
-                  <option value="flashback">Flashback</option>
-                  <option value="cameo">Cameo</option>
-                  <option value="reference">Reference</option>
-                  <option value="other">Other</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#495057', marginBottom: 8 }}>
-                Importance
-              </label>
-              <select 
-                value={importance} 
-                onChange={e => setImportance(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #ced4da',
-                  borderRadius: 6,
-                  fontSize: 14
-                }}
-              >
-                <option value="essential">Essential</option>
-                <option value="important">Important</option>
-                <option value="optional">Optional</option>
-                <option value="skipok">SkipOk</option>
-              </select>
-            </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#495057', marginBottom: 8 }}>
-                Notes
-              </label>
-              <textarea 
-                value={notes} 
-                onChange={e => setNotes(e.target.value)} 
-                rows={3} 
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #ced4da',
-                  borderRadius: 6,
-                  fontSize: 14,
-                  resize: 'vertical'
-                }}
-                placeholder="Optional notes about this entry..."
-              />
-            </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#495057', marginBottom: 8 }}>
-                Chronological Date (Optional)
-              </label>
-              <input 
-                type="datetime-local" 
-                value={chronologicalDate} 
-                onChange={e => setChronologicalDate(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #ced4da',
-                  borderRadius: 6,
-                  fontSize: 14
-                }}
-                placeholder="In-universe date for chronological sorting"
-              />
-            </div>
-
-            <div>
-              <label style={{ display: 'block', fontSize: 14, fontWeight: 500, color: '#495057', marginBottom: 8 }}>
-                Chronological Description (Optional)
-              </label>
-              <input 
-                type="text" 
-                value={chronologicalDescription} 
-                onChange={e => setChronologicalDescription(e.target.value)}
-                maxLength={200}
-                style={{
-                  width: '100%',
-                  padding: '8px 12px',
-                  border: '1px solid #ced4da',
-                  borderRadius: 6,
-                  fontSize: 14
-                }}
-                placeholder="e.g., 'During the Clone Wars', 'Before Episode IV'"
-              />
-            </div>
-
-            {error && (
-              <div style={{
-                background: '#fef2f2',
-                border: '1px solid #fecaca',
-                borderRadius: 6,
-                padding: 16,
-                color: '#dc2626'
-              }}>
-                {error}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
-              <button 
-                onClick={() => setSelectedMedia(null)}
-                style={{ 
-                  background: '#f8f9fa', 
-                  color: '#495057', 
-                  border: '1px solid #e9ecef', 
-                  borderRadius: 6, 
-                  padding: '10px 20px', 
-                  cursor: 'pointer',
-                  fontSize: 14
-                }}
-              >
-                Back
-              </button>
-              <button 
-                onClick={handleSave} 
-                disabled={saving || unconfirmed || !canCreateEntry}
-                style={{ 
-                  background: saving ? '#94a3b8' : '#2a4d8f', 
-                  color: '#fff', 
-                  border: 'none', 
-                  borderRadius: 6, 
-                  padding: '10px 20px', 
-                  cursor: saving ? 'not-allowed' : 'pointer',
-                  fontSize: 14,
-                  fontWeight: 500
-                }}
-              >
-                {saving ? 'Adding to Timeline...' : 'Add to Timeline'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+      <div className="tt-fields">
+        <label className="tt-field">Position
+          <input type="number" min={1} required value={position} onChange={event => setPosition(event.target.value)} />
+        </label>
+        <label className="tt-field">Entry Label
+          <select value={entryLabel} onChange={event => setEntryLabel(event.target.value)}>
+            <option value="mainstory">Main story</option>
+            <option value="firstappearance">First appearance</option>
+            <option value="flashback">Flashback</option>
+            <option value="cameo">Cameo</option>
+            <option value="reference">Reference</option>
+            <option value="other">Other</option>
+          </select>
+        </label>
+        <label className="tt-field">Importance
+          <select value={importance} onChange={event => setImportance(event.target.value)}>
+            <option value="essential">Essential</option>
+            <option value="important">Important</option>
+            <option value="optional">Optional</option>
+            <option value="skipok">OK to skip</option>
+          </select>
+        </label>
+      </div>
+      <div className="tt-fields">
+        <label className="tt-field">Chronological Date (UTC)
+          <input type="datetime-local" value={chronologicalDate} onChange={event => setChronologicalDate(event.target.value)} />
+        </label>
+        <label className="tt-field">Chronological Description
+          <input type="text" value={chronologicalDescription} maxLength={200} onChange={event => setChronologicalDescription(event.target.value)} />
+        </label>
+      </div>
+      <label className="tt-field">Notes
+        <textarea value={notes} onChange={event => setNotes(event.target.value)} rows={3} placeholder="Optional notes about this entry..." />
+      </label>
+      {error && <p role="alert">{error}</p>}
+      <div className="tt-row">
+        <button type="submit" className="tt-button tt-primary" disabled={locked}>{saving ? 'Adding to Timeline...' : 'Add to Timeline'}</button>
+        <button type="button" className="tt-button" disabled={saving} onClick={onCancel}>Cancel</button>
+      </div>
+    </form>
   );
 }

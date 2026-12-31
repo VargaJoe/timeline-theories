@@ -1,7 +1,8 @@
 import { repositoryUrl } from '../configuration';
-import { BOOK_CONTENT_TYPE, MEDIA_ITEM_CONTENT_TYPE } from '../contentTypes';
+import { TIMELINE_CONTENT_TYPE, TIMELINE_ENTRY_CONTENT_TYPE, BOOK_CONTENT_TYPE, MEDIA_ITEM_CONTENT_TYPE } from '../contentTypes';
 import { safeName } from '../domain/content.mjs';
-import { mediaLibraryPath } from '../projectPaths';
+import { captureOperationContext, reader } from './displayRepository';
+import { mediaLibraryPath, timelinesPath } from '../projectPaths';
 import { readCardPage } from './cardReader';
 import { readEntryDate, singleChoice } from './contentValues';
 import type { MediaItem } from './mediaLibraryService';
@@ -83,4 +84,49 @@ export function getMediaCoverUrl(item: MediaCard): string {
     }
   }
   return item.CoverImageUrl || '';
+}
+
+type RelatedRow = Record<string, unknown> & { Id: number; Name: string; Path: string; Type: string };
+
+// The cloud repository returns ParentId even when expanding Parent yields null.
+// Resolve those IDs in batches and only show catalog-listed timelines.
+export async function readRelatedTimelines(mediaId: number, signal: AbortSignal) {
+  const check = captureOperationContext();
+  const ids = new Set<number>();
+  const top = 100;
+  for (let skip = 0; ; ) {
+    signal.throwIfAborted();
+    const { d } = await reader.loadCollection<RelatedRow & { ParentId: number }>({
+      path: timelinesPath, requestInit: { signal },
+      oDataOptions: {
+        metadata: 'no', query: '+TypeIs:' + TIMELINE_ENTRY_CONTENT_TYPE + ' +Hidden:0 +MediaItem:' + mediaId,
+        select: ['Id', 'ParentId'], orderby: ['Id'], top, skip,
+      },
+    });
+    check();
+    signal.throwIfAborted();
+    for (const { ParentId } of d.results) {
+      if (Number.isSafeInteger(ParentId) && ParentId > 0) ids.add(ParentId);
+    }
+    skip += d.results.length;
+    if (!d.results.length || (d.__count == null ? d.results.length < top : skip >= Number(d.__count))) break;
+  }
+
+  const parents = [...ids];
+  const results: Array<RelatedRow & { DisplayName: string }> = [];
+  for (let start = 0; start < parents.length; start += top) {
+    const batch = parents.slice(start, start + top);
+    const { d } = await reader.loadCollection<RelatedRow & { DisplayName: string; IsVisible: boolean }>({
+      path: timelinesPath, requestInit: { signal },
+      oDataOptions: {
+        metadata: 'no', query: '+TypeIs:' + TIMELINE_CONTENT_TYPE + ' +Hidden:0 +IsVisible:true +Id:(' + batch.join(' ') + ')',
+        select: ['Id', 'Name', 'Path', 'Type', 'DisplayName', 'IsVisible'], orderby: ['DisplayName', 'Id'], top,
+      },
+    });
+    check();
+    signal.throwIfAborted();
+    results.push(...d.results.filter(row => row.Type === TIMELINE_CONTENT_TYPE && row.IsVisible === true &&
+      batch.includes(row.Id) && row.Path === timelinesPath + '/' + row.Name));
+  }
+  return results;
 }

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { captureOperationContext, subscribePermissions } from '../services/displayRepository';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { fetchImageBlob, imageRequestQueue } from '../utils/imageLoading';
@@ -48,7 +49,7 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
   useEffect(() => subscribePermissions(() => setRevision(value => value + 1)), []);
   const requestKey = JSON.stringify([src, descriptor, accessToken, user?.Id, user?.sub, isLoading, revision]);
   const [slot, setSlot] = useState<{ key: string; width: number; dpr: number; visible: boolean }>();
-  const [image, setImage] = useState<{ key: string; source?: string; loaded: boolean; error: boolean; retry?: () => void }>();
+  const [image, setImage] = useState<{ key: string; source?: string; loaded: boolean; error: boolean; retryHost?: Element | null; retry?: () => void }>();
   const [attempt, setAttempt] = useState(0);
   const retryImage = useRef<(() => void) | undefined>(undefined);
   const currentSource = useRef<string | undefined>(undefined);
@@ -125,6 +126,8 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
       if (disposed) return false;
       try { checkContext(); return true; } catch { return false; }
     };
+    // Linked cards provide a sibling location for the retry control.
+    const retryHost = element.current?.closest?.('[data-image-retries]');
     const retry = () => {
       if (retryImage.current !== retry || !active()) return;
       retryImage.current = undefined;
@@ -134,9 +137,9 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
       if (!active()) return;
       objectUrl = URL.createObjectURL(blob);
       currentSource.current = objectUrl;
-      setImage({ key: requestKey, source: objectUrl, loaded: false, error: false, retry });
+      setImage({ key: requestKey, source: objectUrl, loaded: false, error: false, retry, retryHost });
     }).catch(() => {
-      if (active()) { retryImage.current = retry; setImage({ key: requestKey, loaded: false, error: true, retry }); }
+      if (active()) { retryImage.current = retry; setImage({ key: requestKey, loaded: false, error: true, retry, retryHost }); }
     });
     return release;
   }, [selection, requestKey, isLoading, blocked, accessToken, attempt]);
@@ -162,9 +165,11 @@ export const LazyImage: React.FC<LazyImageProps> = ({ src = '', image: descripto
         setImage(previous => previous?.key === requestKey && previous.source === current.source ? { ...previous, error: true, loaded: false } : previous);
         onError?.(event);
       }} />}
-    {current?.error && current.retry && !blocked && !isLoading && <button type="button"
+    {current?.error && current.retry && !blocked && !isLoading && (current.retryHost
+      ? createPortal(<button type="button" aria-label={'Retry image for ' + alt} onClick={current.retry}>Retry image</button>, current.retryHost)
+      : <button type="button"
       style={{ position: 'absolute', left: '50%', top: '50%', transform: 'translate(-50%, -50%)', zIndex: 1, padding: '6px 10px', border: '1px solid #999', borderRadius: 4, background: '#fff', color: '#333', cursor: 'pointer' }}
-      onClick={event => { event.preventDefault(); event.stopPropagation(); current.retry?.(); }}>Retry image</button>}
+      onClick={event => { event.preventDefault(); event.stopPropagation(); current.retry?.(); }}>Retry image</button>)}
     {isLoaded && current?.source && renderImage?.(current.source)}
   </div>;
 };

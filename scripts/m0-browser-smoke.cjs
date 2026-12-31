@@ -207,6 +207,11 @@ async function smoke() {
   const editorGoto = async (session, suffix) => {
     await gotoStable(session.page,FRONTEND + suffix);
     await session.page.getByRole('button', {name:/Logout/}).waitFor();
+    await session.page.getByRole('button',{name:'Edit mode',exact:true}).click();
+  };
+  const openZip = async page => {
+    await page.getByRole('button',{name:'More actions',exact:true}).click();
+    await page.getByText('ZIP import and export',{exact:true}).click();
   };
   const editModal = page => page.getByRole('heading', {name:'Edit Timeline Entry',exact:true}).locator('..').locator('..');
   const appModules = async (page,paths) => {
@@ -307,11 +312,13 @@ async function smoke() {
     await checked('Authenticated reader has no write controls and direct routes deny', async () => {
       await editorGoto(reader,'/timelines/'+publicTimeline.Name);
       await reader.page.getByText(publicTimeline.DisplayName,{exact:true}).waitFor();
-      await reader.page.getByRole('button',{name:'Export Timeline',exact:true}).waitFor();
       assert.equal(await reader.page.getByTitle('Import from Trakt List',{exact:true}).count(),0);
       assert.equal(await reader.page.getByTitle('Edit Timeline',{exact:true}).count(),0);
       assert.equal(await reader.page.getByTitle('Add Timeline Entry',{exact:true}).count(),0);
       assert.equal(await reader.page.getByTitle('Delete Entry',{exact:true}).count(),0);
+      await openZip(reader.page);
+      await reader.page.getByRole('button',{name:'Export Timeline',exact:true}).waitFor();
+      assert.equal(await reader.page.locator('input[accept=".zip"]').count(),0);
       for (const route of ['/create','/media-library/create','/timelines/'+publicTimeline.Name+'/add-entry']) {await gotoStable(reader.page,FRONTEND+route);await expectDeniedPage(reader.page);}
       expectNoWrites(reader);
       await reader.page.screenshot({path:path.join(output,'reader-denied.png')});
@@ -354,7 +361,7 @@ async function smoke() {
       await editor.page.getByRole('button',{name:'Create Media Item',exact:true}).click();
       await editor.page.getByRole('button',{name:'Add to Timeline',exact:true}).waitFor();
       await editor.page.getByRole('button',{name:'Add to Timeline',exact:true}).click();
-      await editor.page.waitForURL(FRONTEND+'/timelines/'+uiSlug);
+      await editor.page.getByText('Entry added.',{exact:true}).waitFor();
       const entries = await getEntries(uiTimeline.Path); assert.equal(entries.results.length,1);
       const reference=entries.results[0].MediaItem;
       const mediaId = Array.isArray(reference)?reference[0].Id:reference.Id;
@@ -368,7 +375,7 @@ async function smoke() {
       await editor.page.getByRole('listitem').filter({hasText:mediaTitle}).getByRole('button',{name:'Select',exact:true}).click();
       await editor.page.locator('input[type="number"]').fill('2');
       await editor.page.getByRole('button',{name:'Add to Timeline',exact:true}).click();
-      await editor.page.waitForURL(FRONTEND+'/timelines/'+uiSlug);
+      await editor.page.getByText('Entry added.',{exact:true}).waitFor();
       const entries = (await getEntries(uiTimeline.Path)).results;
       assert.equal(entries.length,2); assert.notEqual(entries[0].Id,entries[1].Id); assert.notEqual(entries[0].Name,entries[1].Name);
     });
@@ -427,12 +434,14 @@ async function smoke() {
     });
     await checked('ZIP export and import preserve both occurrence identities', async () => {
       const before=(await getEntries(uiTimeline.Path)).results;
+      await openZip(editor.page);
       const [download]=await Promise.all([editor.page.waitForEvent('download'),editor.page.getByRole('button',{name:'Export Timeline',exact:true}).click()]);
       archive=path.join(output,'fixture-timeline.zip');await download.saveAs(archive);
       const mark=editor.writes.length;
       await editor.page.locator('input[type="file"][accept=".zip"]').setInputFiles(archive);
+      await editor.page.getByRole('button',{name:'Import into this timeline',exact:true}).click();
       await waitForWrites(editor,mark+1);
-      await editor.page.getByText('Importing...',{exact:true}).waitFor({state:'hidden'});
+      await editor.page.getByText(/ZIP imported/).waitFor();
       const after=(await getEntries(uiTimeline.Path)).results;assert.deepEqual(after.map(entry=>entry.Id),before.map(entry=>entry.Id));
       assert.equal(after.length,2);
       assert.equal(editor.writes.length,mark+1,'ZIP import must use one explicit native plan apply.');
@@ -445,12 +454,14 @@ async function smoke() {
       await editor.page.getByTitle('Reorder Entries',{exact:true}).click();
       await permissions(deniedEntry.Id,[{identity:accounts.editor.path,...READ_PERMISSIONS}]);
       let mark=editor.writes.length;
+      await editor.page.getByRole('button',{name:'Move entry 1 down',exact:true}).click();
       await editor.page.getByTitle('Save New Order',{exact:true}).click();
       await editor.page.getByText('Permission denied or unavailable',{exact:true}).waitFor();expectNoWrites(editor,mark);
       assert.deepEqual((await getEntries(uiTimeline.Path)).results.map(entry=>[entry.Id,entry.Position]),before.map(entry=>[entry.Id,entry.Position]));
       await permissions(deniedEntry.Id,[{identity:accounts.editor.path,...WRITE_PERMISSIONS}]);
       await editorGoto(editor,'/timelines/'+uiSlug);await editor.page.getByTitle('Edit Entry',{exact:true}).first().waitFor();
       await permissions(deniedEntry.Id,[{identity:accounts.editor.path,...READ_PERMISSIONS}]);
+      await openZip(editor.page);
       mark=editor.writes.length;await editor.page.locator('input[type="file"][accept=".zip"]').setInputFiles(archive);
       await editor.page.getByText('Permission denied or unavailable',{exact:true}).waitFor();expectNoWrites(editor,mark);
       assert.deepEqual((await getEntries(uiTimeline.Path)).results.map(entry=>[entry.Id,entry.Position]),before.map(entry=>[entry.Id,entry.Position]));
@@ -650,6 +661,7 @@ async function smoke() {
     await checked('Timeline and media Delete UI remove isolated fixtures', async () => {
       await permissions(uiMedia.Id,[{identity:accounts.editor.path,...WRITE_PERMISSIONS}]);
       await login(editor,'editor',true);await editorGoto(editor,'/timelines/'+uiSlug);
+      await editor.page.getByRole('button',{name:'More actions',exact:true}).click();
       await editor.page.getByTitle('Delete Timeline',{exact:true}).click();
       await editor.page.waitForURL(FRONTEND+'/timelines');
       await assert.rejects(local.api(uiTimeline.Path,{account:accounts.admin}),error=>error.status===404);

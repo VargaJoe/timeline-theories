@@ -210,7 +210,9 @@ async function smoke() {
     await editor.page.waitForURL(url => url.origin === FRONTEND); await editor.page.getByRole('button', { name: /Logout/ }).waitFor();
   }
   async function timelinePanel() {
-    await goto(editor.page, '/timelines/' + timeline.Name); await editor.page.getByTitle('Edit Timeline', { exact: true }).click();
+    await goto(editor.page, '/timelines/' + timeline.Name); await editor.page.getByRole('button', { name: 'Edit mode', exact: true }).click();
+    await editor.page.getByTitle('Edit Timeline', { exact: true }).click();
+    await editor.page.getByRole('button', { name: 'Edit images', exact: true }).click();
     const panel = editor.page.locator('section.image-editor').filter({ has: editor.page.getByRole('heading', { name: 'List cover', exact: true }) });
     await panel.getByRole('button', { name: 'Generate preview', exact: true }).waitFor(); await panel.locator('input[type="checkbox"]').nth(9).waitFor(); return panel;
   }
@@ -335,8 +337,14 @@ async function smoke() {
     await checked('Real mobile Visitor list contains all twelve poster faces', async () => {
       const mobile = await session({ width: 390, height: 844 }, true); const { image, fan, atlas } = await visitorCard(mobile, 'visitor-twelve-mobile.png');
       const bounds = await fan.boundingBox(); assert(bounds && bounds.x >= -0.5 && bounds.x + bounds.width <= 390.5);
-      const faces = await fan.locator('.poster-fan__surface').evaluateAll(nodes => nodes.map(node => { const box = node.getBoundingClientRect(); return { left: box.left, right: box.right }; }));
-      assert(faces.every(box => box.left >= -0.5 && box.right <= 390.5), 'Every rotated mobile face stays within the viewport.');
+      const faces = await fan.locator('.poster-fan__panel').evaluateAll(nodes => nodes.map(node => {
+        const box = node.getBoundingClientRect();
+        return { center: box.left + box.width / 2, clipped: getComputedStyle(node).clipPath !== 'none' };
+      }));
+      assert.equal(faces.length, 12);
+      assert.equal(await fan.evaluate(node => getComputedStyle(node).overflow), 'hidden');
+      assert(faces.every(face => face.clipped && face.center > bounds.x && face.center < bounds.x + bounds.width),
+        'All twelve cutouts must be present in the visible cover, with excess poster pixels clipped.');
       assert.equal(await image.locator('img').evaluate(node => getComputedStyle(node).objectFit), 'contain');
       assert(await mobile.page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)); return { viewport: 390, atlas, containedFaces: faces.length, fanWidth: bounds.width };
     });

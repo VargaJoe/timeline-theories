@@ -4,7 +4,7 @@
 
 Timeline Theories is a personal web application I created to organize complex multi-media storylines into coherent, chronological timelines. Perfect for franchises like Star Wars, Marvel, Doctor Who, and more. The timeline lists reflect my research and personal opinions about chronological order.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Code: MIT](https://img.shields.io/badge/Code-MIT-yellow.svg)](LICENSE) · [Brand and artwork](BRANDING.md)
 [![TypeScript](https://img.shields.io/badge/TypeScript-007ACC?logo=typescript&logoColor=white)](#)
 [![React](https://img.shields.io/badge/React-20232A?logo=react&logoColor=61DAFB)](#)
 [![Vite](https://img.shields.io/badge/Vite-646CFF?logo=vite&logoColor=white)](#)
@@ -185,7 +185,9 @@ While the code is open source and others may find it useful, please understand t
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+The software, including the SenseNet client integration and server logic, is available under the [MIT License](LICENSE).
+
+The **Timeline Theories** name, logo and original visual identity are covered separately in [Brand and artwork](BRANDING.md). Use your own identity and artwork when publishing an independent version. Media and third-party assets belong to their respective rights holders.
 
 ---
 

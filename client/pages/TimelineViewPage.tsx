@@ -1,15 +1,13 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { PageHeader } from '../components/PageHeader';
-import { siteConfig } from '../configuration';
 import { useEditorMode } from '../context/EditorMode';
 import { useSharedAuth } from '../context/useSharedAuth';
 import { subscribePermissions } from '../services/displayRepository';
 import { readTimeline, readTimelineEntryPages } from '../services/timelineDetailReader';
 import type { TimelineEntry } from '../services/timelineEntryService';
 import type { Timeline } from '../services/timelineService';
-import { TimelineEntryCard, TimelineEntryGrid, TimelineIntro, TimelineMetadata } from './TimelineDetail';
-import { useTimelineBackground } from './timelineDetailDisplay';
+import { Description } from './TimelineDetail';
+import { OccurrenceList, ReaderCover } from './Reader';
 import { BackToTimelines, TimelineOrderControls } from './TimelineNavigation';
 import { resolveOrder, visibleEntries } from './timelineOrder';
 import { CombinedTimelines } from './CombinedTimelines';
@@ -50,7 +48,7 @@ function TimelineUnavailable() {
 }
 
 function TimelineReader({ name }: { name: string }) {
-  const background = useTimelineBackground();
+  const [cover, setCover] = useState<Timeline['image']>();
   const { isAuthenticated, accessToken } = useSharedAuth();
   const [showProgress, setShowProgress] = useState(false);
   const [timeline, setTimeline] = useState<Timeline>();
@@ -70,7 +68,7 @@ function TimelineReader({ name }: { name: string }) {
       const header = await readTimeline(name, signal);
       if (signal.aborted) return;
       setTimeline(header);
-      for await (const page of readTimelineEntryPages(header, signal)) {
+      for await (const page of readTimelineEntryPages(header, signal, setCover)) {
         if (signal.aborted) return;
         setEntries(previous => previous.concat(page));
       }
@@ -84,40 +82,40 @@ function TimelineReader({ name }: { name: string }) {
     return status === 'error' ? <TimelineUnavailable /> : <p role="status">Loading timeline…</p>;
   }
   if (combined) {
-    return <CombinedTimelines timeline={timeline} entries={entries} status={status} background={background} />;
+    return <CombinedTimelines timeline={timeline} entries={entries} status={status} />;
   }
+  const list = <OccurrenceList entries={ordered} />;
+  const progressAvailable = isAuthenticated && !!accessToken && status === 'done' && ordered.length > 0;
   return (
-    <>
-      <PageHeader title={timeline.displayName} subtitle="Timeline Entries" backgroundImage={background}
-        overlayOpacity={siteConfig.headerOverlayOpacity}>
-        <TimelineMetadata timeline={timeline} order={order} />
-      </PageHeader>
-      <div className="main-content" style={{ maxWidth: 1200, margin: '0 auto', padding: '0 20px 24px' }}>
-        <TimelineIntro description={timeline.description} />
-        <TimelineOrderControls order={order} publisherSeries={publisherSeries} />
-        <CombineTimelinePicker timeline={timeline} />
-        {isAuthenticated && accessToken && status === 'done' && ordered.length > 0 && (
-          <div style={{ marginBottom: 16 }}>
-            <button type="button" aria-expanded={showProgress} onClick={() => setShowProgress(value => !value)}
-              style={{ minHeight: 44, padding: '8px 16px', background: '#2a4d8f', color: '#fff', fontSize: 16, border: 0, borderRadius: 6 }}>
-              {showProgress ? 'Hide my progress' : 'My progress'}
-            </button>
-            {showProgress && (
-              <Suspense fallback={<p role="status">Loading your progress…</p>}>
-                <PersonalProgress timelineId={Number(timeline.id)} entries={ordered} />
-              </Suspense>
-            )}
+    <div className="tt-catalog tt-reader">
+      <div className="tt-reading">
+        <BackToTimelines />
+        <header className="tt-intro">
+          <ReaderCover timeline={{ ...timeline, image: cover }} entries={entries} />
+          <div>
+            <div className="tt-meta">
+              {publisherSeries ? 'Publisher series' : 'Timeline'}
+              {status === 'done' && <span>{entries.length} {entries.length === 1 ? 'entry' : 'entries'}</span>}
+            </div>
+            <h1>{timeline.displayName}</h1>
+            {timeline.description && <Description text={timeline.description} compact />}
           </div>
-        )}
-        {ordered.length > 0 && (
-          <TimelineEntryGrid>
-            {ordered.map((entry, index) => <TimelineEntryCard key={entry.id} entry={entry} rank={index + 1} />)}
-          </TimelineEntryGrid>
-        )}
+        </header>
+        <div className="tt-view">
+          <TimelineOrderControls order={order} publisherSeries={publisherSeries} />
+          {progressAvailable && <button className="tt-button tt-primary" type="button" aria-expanded={showProgress}
+            onClick={() => setShowProgress(value => !value)}>
+            {showProgress ? 'Hide my progress' : 'My progress'}
+          </button>}
+          <CombineTimelinePicker timeline={timeline} />
+        </div>
+        {progressAvailable && showProgress
+          ? <Suspense fallback={list}><PersonalProgress timelineId={Number(timeline.id)} entries={ordered} /></Suspense>
+          : list}
         {status === 'loading' && <p role="status">Loading timeline entries…</p>}
         {status === 'error' && <p role="alert">Unable to load all timeline entries.</p>}
         {status === 'done' && !entries.length && <p>No entries in this timeline yet.</p>}
       </div>
-    </>
+    </div>
   );
 }

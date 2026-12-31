@@ -42,3 +42,7 @@ export function visibleEntries(entries: TimelineEntry[], order: TimelineOrder, p
   if (!complete) return [];
   return orderEntries(entries, order);
 }
+
+export function occurrenceId(entry: TimelineEntry) {
+  return 'occurrence-' + entry.timelineId + '-' + entry.id;
+}

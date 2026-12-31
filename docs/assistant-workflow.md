@@ -43,7 +43,7 @@ Open the timeline link and choose a view to share its order without saving chang
 
 Use `clone` with link, title and optional skipOptional. New entries share the original media, with independent positions and notes. The new copy starts unlisted under the target folder's permissions. It can reuse a URL cover. A binary timeline cover needs a separate artwork request. Inspect a partial copy before retrying.
 
-Use `group` with link, entryIds and fields, for example `{"ArcGroup":"Origins","IsOptional":true}`. Use `organize` with link, tags (an array of strings) and related (an array of timeline links). Omit a collection to preserve it. Send an empty array to clear it. Existing unstructured tags are retained. The editor exposes these actions under **Copy, group and link timelines**.
+Use `group` with link, entryIds and fields, for example `{"ArcGroup":"Origins","IsOptional":true}`. Use `organize` with link, tags (an array of strings) and related (an array of timeline links). Omit a collection to preserve it. Send an empty array to clear it. Existing unstructured tags are retained. Select rows in the editor to group entries. Use **Timeline details** to manage tags, links and covers. **More actions** includes independent copies, quality checks, portable JSON and ZIP transfers. Restoring JSON creates a new timeline. Preview ZIP changes before applying them to the current timeline.
 
 The `catalog` action reports tags, inaccessible timeline references and missing custom covers across the caller's readable catalog. Inaccessible links can represent restricted content. Never remove them automatically. For an explicit `fill-covers` task provide only the selected lists with link, bytesBase64 and mimeType. Existing custom covers are skipped.
 
@@ -68,3 +68,9 @@ A delegated assistant needs content:read and progress:read. To save, also grant 
 Run `node scripts/m2-assistant-smoke.mjs --local-handlers --extended` after rebuilding the local Docker app. The extended smoke adds grouping, a shortened copy, cross-list links, a combined reader, a portable restore to new IDs and personal progress. The browser and the isolated handler harness intentionally use separate local blob stores. Each checks account continuity within its own store.
 
 The local HTTP counter includes plan previews, applies, job reads and verification. The repository counter groups HTTP requests dispatched to the local repository by method. See the [request breakdown and trace instructions](assistant-snclient.md). Read each line as cumulative. The fixture creation and cleanup phases are not normal editing work. Use the same input and isolate the stage when comparing runs. Mobile browser requests and fixture-only permission setup bypass these counters.
+
+### Local timeline editor check
+
+With the stock local SNAuth stack running, put a three-film example in the ignored file `temp/m7c-sample.json`. Use a JSON object with a `title` and a `films` array. Each film needs a `title`, an ISO `releaseDate` and a `jpeg` containing raw base64 JPEG data.
+
+Run `node scripts/m2-assistant-smoke.mjs --local-handlers --editor-sample`. This creates local test copies, signs in with the local editor account and checks the saved title, order, notes and repeated entry through the CMS. The ZIP preview is cancelled before import. The test removes its fixtures and leaves screenshots under `temp/m7c-screenshots/`. Keep sample content and captures out of Git.

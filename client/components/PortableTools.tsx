@@ -8,10 +8,9 @@ import {
   type PortableArchive, type PortableImportResult, type PortableScan,
 } from '../domain/portable.mjs';
 
-const button = {
-  padding: '9px 14px', minHeight: 44, borderRadius: 8, font: 'inherit', fontWeight: 600,
-  border: '1px solid #9ab0cb', background: 'white', color: '#234d85', cursor: 'pointer',
-};
+import './catalog.css';
+import './editorTools.css';
+
 const labels: Record<string, string> = {
   Description: 'description', CoverImage: 'cover', MediaType: 'media type',
   ReleaseDate: 'release date or year', ISBN: 'ISBN', Author: 'author',
@@ -25,7 +24,7 @@ function QualityReport({ report }: { report: PortableScan }) {
       : <span>{label} (#{id})</span>;
   }
   return (
-    <div style={{ maxHeight: '50vh', overflowY: 'auto', marginTop: 12 }}>
+    <div className="tt-tool-report" role="region" aria-label="Data quality report" tabIndex={0}>
       <p>Checked this list, {report.mediaCount} distinct works and {report.occurrences} entries.
         Cover checks use saved references without downloading images.</p>
       <details open={report.missing.length > 0}>
@@ -56,13 +55,10 @@ function summary(archive: PortableArchive) {
   return counts(archive.media.length, archive.entries.length, [archive.timeline, ...archive.media].filter(row => row.cover).length);
 }
 
-export function PortableTools({ timelineId }: { timelineId?: number }) {
+function useOperation() {
   const [busy, setBusy] = useState('');
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
-  const [report, setReport] = useState<PortableScan>();
-  const [preview, setPreview] = useState<PortableArchive>();
-  const [created, setCreated] = useState<PortableImportResult>();
 
   async function run(label: string, operation: () => Promise<void>) {
     if (busy) return;
@@ -78,13 +74,39 @@ export function PortableTools({ timelineId }: { timelineId?: number }) {
     }
   }
 
+  return {
+    busy: !!busy, run, setStatus, setError,
+    feedback: <>
+      <div role="status">{busy || status}</div>
+      {error && <div role="alert">{error}</div>}
+    </>,
+  };
+}
+
+function QualityTools({ timelineId }: { timelineId: number }) {
+  const [report, setReport] = useState<PortableScan>();
+  const { busy, run, setStatus, feedback } = useOperation();
+
   async function scan() {
     setReport(undefined);
-    if (!timelineId) return;
     const result = await scanPortableQuality(listAdapter(), timelineId);
     setReport(result);
     setStatus(result.missing.length + ' records with gaps · ' + result.duplicates.length + ' possible duplicate groups');
   }
+
+  return <details className="tt-panel tt-tool">
+    <summary>Data quality</summary>
+    <p>Find missing details and possible duplicates in the saved timeline.</p>
+    <button type="button" className="tt-button" disabled={busy} onClick={() => void run('Checking saved records…', scan)}>Check data quality</button>
+    {feedback}
+    {report && <QualityReport report={report} />}
+  </details>;
+}
+
+function JsonTools({ timelineId }: { timelineId?: number }) {
+  const [preview, setPreview] = useState<PortableArchive>();
+  const [created, setCreated] = useState<PortableImportResult>();
+  const { busy, run, setStatus, setError, feedback } = useOperation();
 
   async function download() {
     if (!timelineId) return;
@@ -131,23 +153,17 @@ export function PortableTools({ timelineId }: { timelineId?: number }) {
   }
 
   return (
-    <details style={{ width: '100%', boxSizing: 'border-box', margin: '12px 0', padding: '12px 16px',
-      background: '#f1f5fb', color: '#243c56', borderRadius: 10, overflowWrap: 'anywhere' }}>
-      <summary style={{ cursor: 'pointer', fontWeight: 600, lineHeight: 2 }}>{timelineId ? 'Data quality and portable copies' : 'Restore a portable timeline'}</summary>
+    <details className="tt-panel tt-tool">
+      <summary>{timelineId ? 'Portable JSON' : 'Restore a portable timeline'}</summary>
       {timelineId && <>
-      <p>Check the saved list or download a JSON copy with its readable entries, media and covers.
-        Links to other lists and custom image layouts cannot be transferred.</p>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-        <button type="button" style={button} disabled={!!busy} onClick={() => void run('Checking saved records…', scan)}>Check data quality</button>
-        <button type="button" style={button} disabled={!!busy} onClick={() => void run('Preparing portable copy…', download)}>Download portable JSON</button>
-      </div>
-      {report && <QualityReport report={report} />}
+        <p>Download the saved timeline with its readable entries, media and covers.
+          Links to other lists and custom image layouts cannot be transferred.</p>
+        <button type="button" className="tt-button" disabled={busy} onClick={() => void run('Preparing portable copy…', download)}>Download portable JSON</button>
       </>}
       {environment.writable && (
-        <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid #c3d1e2' }}>
-          <label style={{ fontWeight: 600 }}>Restore a portable JSON file
-            <input type="file" accept=".json,application/json" disabled={!!busy}
-              style={{ display: 'block', maxWidth: '100%', minHeight: 44, paddingTop: 10, font: 'inherit' }}
+        <div className="tt-tool-restore">
+          <label className="tt-field">Restore a portable JSON file (up to 64 MiB)
+            <input type="file" accept=".json,application/json" disabled={busy}
               onChange={event => {
                 const file = event.currentTarget.files?.[0];
                 event.currentTarget.value = '';
@@ -155,22 +171,30 @@ export function PortableTools({ timelineId }: { timelineId?: number }) {
               }} />
           </label>
           {preview && (
-            <div>
+            <div aria-live="polite">
               <strong>{preview.timeline.fields.DisplayName}</strong> · {summary(preview)}
               <p>This creates a separate timeline and new media records. The timeline starts hidden in the catalog.
                 Repository permissions control direct access. An interrupted import can leave partial records.</p>
-              <button type="button" style={{ ...button, background: '#234d85', color: 'white' }} disabled={!!busy}
+              <button type="button" className="tt-button tt-primary" disabled={busy}
                 onClick={() => void run('Creating a new copy…', restore)}>Create a new copy</button>{' '}
-              <button type="button" style={button} disabled={!!busy} onClick={() => { setPreview(undefined); setError(''); }}>Cancel</button>
+              <button type="button" className="tt-button" disabled={busy} onClick={() => { setPreview(undefined); setError(''); }}>Cancel</button>
             </div>
           )}
         </div>
       )}
-      <div role="status">{busy || status}</div>
+      {feedback}
       {created && <Link to={'/timelines/' + routeSegment(created.timelineName)}>Open the new timeline</Link>}
-      {error && <p role="alert" style={{ color: '#922727' }}>{error}</p>}
     </details>
   );
+}
+
+type Props = { timelineId?: number; section?: 'quality' | 'json' };
+
+export function PortableTools({ timelineId, section }: Props) {
+  return <>
+    {timelineId && section !== 'json' && <QualityTools key={'quality-' + timelineId} timelineId={timelineId} />}
+    {section !== 'quality' && (timelineId || environment.writable) && <JsonTools key={'json-' + timelineId} timelineId={timelineId} />}
+  </>;
 }
 
 export default PortableTools;
