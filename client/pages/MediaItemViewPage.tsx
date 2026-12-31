@@ -135,6 +135,9 @@ function MediaArticle({ item }: { item: MediaDetail }) {
       <RelatedTimelines key={item.Id} mediaId={item.Id} />
       <footer>
         {item.CreationDate && <span>Created {formatDate(item.CreationDate)}</span>}
+        {['tvseries', 'show'].includes(item.MediaType.toLowerCase()) && <span>
+          Series data may include <a href="https://www.tvmaze.com/">TVmaze</a> (<a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA</a>)
+        </span>}
         <span>ID {item.Id}</span>
       </footer>
     </div>

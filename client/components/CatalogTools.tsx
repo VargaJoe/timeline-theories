@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { bulkUpdateEntries, cloneTimeline, readCatalogTags, updateCatalogTags } from '../domain/catalog.mjs';
+import { useMaintenance } from './MaintenanceReview';
+import { cloneTimeline, readCatalogTags, updateCatalogTags } from '../domain/catalog.mjs';
 import { listAdapter } from '../services/listAdapter';
 import { nativeSnapshot } from '../services/nativeApi';
 import type { TimelineEntry } from '../services/timelineEntryService';
@@ -146,20 +147,15 @@ function TagsAndLinks({ timelineId, refresh }: Props) {
 function BulkActions({ timelineId, selection = [], refresh }: Props) {
   const [arc, setArc] = useState('');
   const [optional, setOptional] = useState('');
-  const { busy, run, feedback } = useAction();
-
-  async function apply() {
-    const ids = await bulkUpdateEntries(listAdapter(), timelineId, selection, {
-      ...(arc.trim() && { ArcGroup: arc.trim() }), ...(optional && { IsOptional: optional === 'yes' }),
-    });
-    setArc('');
-    setOptional('');
-    if (ids.length) refresh('Updated ' + ids.length + ' entries.');
-    return ids.length ? 'Updated ' + ids.length + ' entries.' : 'The selected entries already match.';
-  }
-
+  const [importance, setImportance] = useState('');
+  const [label, setLabel] = useState('');
+  const { preview, panel, locked } = useMaintenance(timelineId, refresh);
+  const fields = {
+    ...(arc.trim() && { ArcGroup: arc.trim() }), ...(optional && { IsOptional: optional === 'yes' }),
+    ...(importance && { Importance: importance }), ...(label && { EntryLabel: label }),
+  };
   return <div className="tt-tool">
-    <fieldset disabled={busy || !selection.length} className="tt-row tt-tool-fields" aria-label="Group selected entries">
+    <fieldset disabled={locked || !selection.length} className="tt-row tt-tool-fields" aria-label="Group selected entries">
       <label className="tt-field">Story arc
         <input placeholder="Keep current arc" value={arc} onChange={event => setArc(event.target.value)} />
       </label>
@@ -168,10 +164,25 @@ function BulkActions({ timelineId, selection = [], refresh }: Props) {
           <option value="">Keep optional setting</option><option value="yes">Optional</option><option value="no">Required</option>
         </select>
       </label>
-      <button type="button" className="tt-button tt-primary" disabled={!optional && !arc.trim()}
-        onClick={() => void run('Updating entries…', apply)}>Update selected ({selection.length})</button>
+      <label className="tt-field">Importance
+        <select value={importance} onChange={event => setImportance(event.target.value)}>
+          <option value="">Keep importance</option>
+          <option value="essential">Essential</option><option value="important">Important</option>
+          <option value="optional">Optional</option><option value="skipok">OK to skip</option>
+        </select>
+      </label>
+      <label className="tt-field">Entry label
+        <select value={label} onChange={event => setLabel(event.target.value)}>
+          <option value="">Keep label</option>
+          <option value="mainstory">Main story</option><option value="firstappearance">First appearance</option>
+          <option value="flashback">Flashback</option><option value="cameo">Cameo</option>
+          <option value="reference">Reference</option><option value="other">Other</option>
+        </select>
+      </label>
+      <button type="button" className="tt-button tt-primary" disabled={!Object.keys(fields).length}
+        onClick={() => void preview({ kind: 'bulk', entryIds: selection, fields })}>Preview changes ({selection.length})</button>
     </fieldset>
-    {feedback}
+    {panel}
   </div>;
 }
 
@@ -180,6 +191,6 @@ export function CatalogTools(props: Props) {
   return <>
     {(!section || section === 'links') && <TagsAndLinks key={'links-' + timelineId} {...props} />}
     {(!section || section === 'copy') && <IndependentCopy key={'copy-' + timelineId} {...props} />}
-    {(!section || section === 'bulk') && entries.length > 0 && <BulkActions key={'bulk-' + timelineId} {...props} />}
+    {(!section || section === 'bulk') && entries.length > 0 && <BulkActions key={'bulk-' + timelineId + '-' + props.selection?.join(',')} {...props} />}
   </>;
 }

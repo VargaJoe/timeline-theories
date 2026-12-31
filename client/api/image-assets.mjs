@@ -74,7 +74,7 @@ function description(value, limit = 20000) {
   if (typeof value !== 'string' || Buffer.byteLength(value) > limit) fail('image_storage_collision', 'Managed image metadata is invalid or foreign.', 409);
   try { return JSON.parse(value); } catch { fail('image_storage_collision', 'Managed image metadata is invalid or foreign.', 409); }
 }
-const ownerData = owner => Object.fromEntries(Object.entries(owner).filter(([key]) => !['revision', 'image', 'ImageStorageEnabled', 'ImageSelectionStamp', 'ModificationDate', 'ModifiedById', 'Version', 'VersionId'].includes(key)));
+const ownerData = owner => Object.fromEntries(Object.entries(owner).filter(([key]) => !['revision', 'image', 'ImageStorageEnabled', 'HasSelectedCover', 'ImageSelectionStamp', 'ModificationDate', 'ModifiedById', 'Version', 'VersionId'].includes(key)));
 
 /** Signature/dimension checks only. The browser decodes originals and produces
  * raster outputs. Stock Files remain editable through native author tools. */

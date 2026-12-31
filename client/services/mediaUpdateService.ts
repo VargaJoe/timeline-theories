@@ -1,7 +1,7 @@
 import { acknowledgeNativeCommands, applyNativeCommands, nativeCoverPayload, nativeRequest, nativeSnapshots } from './nativeApi';
 import type { NativeApplyResult, NativeCommand, NativeCoverPayload } from './nativeApi';
 import { singleChoice } from './contentValues';
-import { metadataDiff } from '../domain/content.mjs';
+import { metadataDiff, suggestedMetadata } from '../domain/content.mjs';
 import { assertOperations, captureOperationContext } from './sensenet';
 import { resizeImageToDefault } from './mediaLibraryService';
 import type { MediaItem } from './mediaLibraryService';
@@ -29,6 +29,8 @@ export interface MediaUpdateData {
   description?: string;
   coverImageUrl?: string;
   releaseDate?: string;
+  author?: string;
+  publisher?: string;
   runtime?: number;
   genres?: string[];
   source?: string; // Which source was used for the data
@@ -36,7 +38,7 @@ export interface MediaUpdateData {
   _binaryCoverImageUploaded?: boolean; // Internal flag for binary upload
 }
 
-type PreviewMedia = Pick<MediaItem, 'Id' | 'Type' | 'DisplayName' | 'Description' | 'Title' | 'Subtitle' | 'Year' | 'MediaType' | 'ExternalLinks' | 'CoverImageUrl'>;
+type PreviewMedia = Pick<MediaItem, 'Id' | 'Type' | 'DisplayName' | 'Description' | 'Title' | 'Subtitle' | 'Year' | 'MediaType' | 'ExternalLinks' | 'CoverImageUrl' | 'Author' | 'Publisher' | 'PublicationYear' | 'ReleaseDate'> & { CoverImageBin?: unknown; HasSelectedCover?: boolean };
 
 export interface MediaUpdateResult {
   mediaItem: PreviewMedia;
@@ -55,6 +57,7 @@ export interface UpdateOptions {
   updateDescriptions: boolean;
   updateCoverImages: boolean;
   onlyMissing: boolean; // true = only update empty fields, false = overwrite all
+  bookSources?: ('openlibrary' | 'googlebooks')[];
   preferredSources: DataSourceType[]; // Order of preferred sources
 }
 
@@ -62,6 +65,8 @@ export interface UpdateOptions {
 export const DataSource = {
   IMDB: 'imdb',
   TVDB: 'tvdb', 
+  WIKIDATA: 'wikidata',
+  TVMAZE: 'tvmaze',
   TMDB: 'tmdb',
   TRAKT: 'trakt',
   OMDB: 'omdb'
@@ -98,7 +103,7 @@ export class MediaUpdateService {
             Id: mediaItem.Id, DisplayName: mediaItem.DisplayName, Title: mediaItem.Title,
             Subtitle: mediaItem.Subtitle, MediaType: mediaItem.MediaType, ExternalLinks: mediaItem.ExternalLinks,
           },
-          preferredSources: options?.preferredSources,
+          preferredSources: options?.preferredSources, bookSources: options?.bookSources,
         }),
       });
       if (data?.source) this.rateLimitState.delete(data.source.toLowerCase().split(' ')[0] as DataSourceType);
@@ -128,22 +133,9 @@ export class MediaUpdateService {
     return [{ url: legacyUrls[source], confidence: 0.5, note: 'Legacy provider result. The adapter did not include a target URL and this metadata has not been independently verified.' }];
   }
 
-  private static fieldsFromChanges(data: MediaUpdateData): Record<string, unknown> {
-    const fields: Record<string, unknown> = {};
-    if (data.title) fields.DisplayName = data.title;
-    if (data.description) fields.Description = data.description;
-    if (data.year !== undefined) fields.Year = data.year;
-    if (data.coverImageUrl) fields.CoverImageUrl = data.coverImageUrl;
-    return fields;
-  }
-
   /** The browser and gateway use the same missing-only and protected-field rules. */
   static analyzeChanges(mediaItem: PreviewMedia, updateData: MediaUpdateData, options: UpdateOptions & { coverImageMode?: 'url' | 'binary' }): MediaUpdateData | null {
-    const selected: Record<string, unknown> = {};
-    if (options.updateTitles && updateData.title) selected.DisplayName = updateData.title;
-    if (options.updateTitles && updateData.year !== undefined) selected.Year = updateData.year;
-    if (options.updateDescriptions && updateData.description) selected.Description = updateData.description;
-    if (options.updateCoverImages && updateData.coverImageUrl) selected.CoverImageUrl = updateData.coverImageUrl;
+    const selected = suggestedMetadata(mediaItem, updateData, options);
     if (!Object.keys(selected).length) return null;
     const type = mediaItem.Type || (mediaItem.MediaType === 'book' ? 'BookMediaItem' : 'MediaItem');
     const result = metadataDiff({ ...mediaItem, Type: type }, { fields: selected, sources: this.metadataSources(updateData) }, { overwrite: !options.onlyMissing });
@@ -154,6 +146,10 @@ export class MediaUpdateService {
       ...(typeof fields.DisplayName === 'string' ? { title: fields.DisplayName } : {}),
       ...(typeof fields.Description === 'string' ? { description: fields.Description } : {}),
       ...(typeof fields.Year === 'number' ? { year: fields.Year } : {}),
+      ...(typeof fields.PublicationYear === 'number' ? { year: fields.PublicationYear } : {}),
+      ...(typeof fields.Author === 'string' ? { author: fields.Author } : {}),
+      ...(typeof fields.Publisher === 'string' ? { publisher: fields.Publisher } : {}),
+      ...(typeof fields.ReleaseDate === 'string' ? { releaseDate: fields.ReleaseDate.slice(0, 10) } : {}),
       ...(typeof fields.CoverImageUrl === 'string' || binaryConversion ? { coverImageUrl: updateData.coverImageUrl } : {}),
       source: updateData.source,
       sources: result.sources as MetadataSource[],
@@ -185,10 +181,15 @@ export class MediaUpdateService {
       if (snapshot.Type !== 'MediaItem' && snapshot.Type !== 'BookMediaItem') throw new Error('Expected a media item for the preview.');
       const mediaItem: PreviewMedia = {
         Id: snapshot.Id, Type: snapshot.Type, DisplayName: String(snapshot.DisplayName ?? snapshot.Name),
-        Description: String(snapshot.Description ?? ''), Year: typeof snapshot.Year === 'number' ? snapshot.Year : undefined,
+        Description: String(snapshot.Description ?? ''), Year: typeof snapshot.Year === 'number' ? snapshot.Year : snapshot.Year === null ? 0 : undefined,
         Title: typeof snapshot.Title === 'string' ? snapshot.Title : undefined,
         Subtitle: typeof snapshot.Subtitle === 'string' ? snapshot.Subtitle : undefined,
         ExternalLinks: typeof snapshot.ExternalLinks === 'string' ? snapshot.ExternalLinks : undefined,
+        Author: typeof snapshot.Author === 'string' ? snapshot.Author : undefined,
+        Publisher: typeof snapshot.Publisher === 'string' ? snapshot.Publisher : undefined,
+        PublicationYear: typeof snapshot.PublicationYear === 'number' ? snapshot.PublicationYear : undefined,
+        ReleaseDate: typeof snapshot.ReleaseDate === 'string' ? snapshot.ReleaseDate : undefined,
+        CoverImageBin: snapshot.CoverImageBin, HasSelectedCover: snapshot.HasSelectedCover === true,
         CoverImageUrl: typeof snapshot.CoverImageUrl === 'string' ? snapshot.CoverImageUrl : undefined,
         MediaType: singleChoice(snapshot.MediaType as string | string[]) || 'other',
       };
@@ -204,7 +205,7 @@ export class MediaUpdateService {
         }
         const changes = this.analyzeChanges(mediaItem, updateData, selectedOptions);
         if (!changes) { results.push({ mediaItem, updateData: null, hasChanges: false }); continue; }
-        const fields = this.fieldsFromChanges(changes);
+        const fields = suggestedMetadata(mediaItem, changes, selectedOptions);
         const binaryCoverUrl = selectedOptions.coverImageMode === 'binary' ? changes.coverImageUrl : undefined;
         const binaryCover = binaryCoverUrl ? await nativeCoverPayload(await resizeImageToDefault(binaryCoverUrl), 'cover.jpg') : undefined;
         checkContext();

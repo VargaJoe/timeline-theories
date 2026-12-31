@@ -24,6 +24,11 @@ test('direct edits use plain IDs and restrict operations to direct writes', () =
   assert.equal(valid({ action: 'delete', targetId: 10, type: 'Timeline', path: '/Root/Content/lists/Timelines/test' }), true);
   assert.equal(valid({ action: 'fill-description', targetId: 10, description: 'First' }), true);
   assert.equal(valid({ action: 'fill-cover', targetId: 10, mimeType: 'image/png', bytesBase64: 'aGVsbG8=' }), true);
+  assert.equal(valid({ action: 'update', targetId: 10, fields: { MediaItem: 11 }, expectedRevision: revision }), true);
+  const fill = fields => valid({ action: 'fill-metadata', targetId: 10,
+    proposal: { fields, sources: [{ url: 'https://example.org', confidence: 0.6, note: 'Title' }] } });
+  assert.equal(fill({ Description: 'Intro' }), true);
+  assert.equal(fill({ Name: 'renamed' }), false);
   assert.equal(valid({ action: 'update', targetId: 10, fields: { DisplayName: 'Test' }, expectedRevision: revision }), false);
 });
 

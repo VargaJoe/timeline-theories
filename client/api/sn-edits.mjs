@@ -1,7 +1,7 @@
 import { snClient, sdkPath, target, projection, filters } from './sn-client.mjs';
 import { recycle } from './sn-delete.mjs';
 import { randomUUID } from 'node:crypto';
-import { DomainError, TYPES, assertId, assertObject, validateFields } from '../domain/content.mjs';
+import { DomainError, TYPES, assertId, assertObject, validateFields, metadataDiff, METADATA_FILL_FIELDS, REVIEWED_ENTRY_FIELDS } from '../domain/content.mjs';
 import { decodeCover, requireScope, scopes } from './plans.mjs';
 import { assertUuid, hash } from './store.mjs';
 
@@ -46,6 +46,15 @@ async function prepare(context, commands, result) {
     if (d?.Id !== id || (fields.Position !== undefined && d.Position !== fields.Position)) throw new DomainError('unconfirmed_edit', 'Check the saved content.', 409);
     return id;
   };
+  // Validate reviewed entries together using the same projected collection as the preview.
+  const reviewed = new Map();
+  const ids = commands.filter(c => c?.action === 'update' && c.expectedRevision !== undefined)
+    .map(c => assertId(c.targetId));
+  if (ids.length) {
+    requireScope(context, 'entries:write');
+    const page = await repo.entryPage(client, repo.paths.timelines, { top: ids.length, ids });
+    for (const row of page.items) reviewed.set(row.Id, row);
+  }
   for (const command of commands) {
     assertObject(command);
     if (command.action === 'order') {
@@ -94,6 +103,32 @@ async function prepare(context, commands, result) {
           throw new DomainError('unconfirmed_edit', 'Check the created content.', 409);
         return assertId(d.Id);
       });
+    } else if (command.action === 'fill-metadata') {
+      reserve(assertId(command.targetId));
+      requireScope(context, 'metadata:write');
+      requireScope(context, 'media:write');
+      checkKeys(command, ['action', 'targetId', 'proposal']);
+      assertObject(command.proposal);
+      assertObject(command.proposal.fields);
+      checkKeys(command.proposal.fields, METADATA_FILL_FIELDS);
+      const keys = Object.keys(command.proposal.fields);
+      const cover = keys.includes('CoverImageUrl');
+      writes.push(async () => {
+        const owner = await target(client, repo, command.targetId, 'MediaItem', cover ? [...keys, 'CoverImageBin'] : keys);
+        const result = metadataDiff(owner, command.proposal);
+        if (result.protected.length || !result.diff.length || keys.some(key => !Object.hasOwn(owner, key))) {
+          throw new DomainError('already_filled', 'Only missing metadata can be filled.', 409);
+        }
+        if (cover) {
+          const binary = owner.CoverImageBin, resource = binary?.__mediaresource;
+          if (binary !== null && !(resource?.content_type === '' && resource.media_etag === null))
+            throw new DomainError('already_filled', 'Existing or unavailable artwork.', 409);
+          const selection = await repo.images.selection(owner);
+          if (selection.blocked || (selection.root && selection.root.value?.activeSetId !== null))
+            throw new DomainError('already_filled', 'Existing or unavailable artwork.', 409);
+        }
+        return patch(owner.Id, result.fields);
+      });
     } else if (command.action === 'fill-description' || command.action === 'fill-cover') {
       reserve(assertId(command.targetId));
       requireScope(context, 'timelines:write');
@@ -126,7 +161,10 @@ async function prepare(context, commands, result) {
       }
     } else if (command.action === 'cover' || command.action === 'update') {
       reserve(assertId(command.targetId));
-      const owner = await target(client, repo, command.targetId);
+      const guarded = command.action === 'update' && command.expectedRevision !== undefined;
+      const owner = guarded ? reviewed.get(command.targetId) : await target(client, repo, command.targetId);
+      if (guarded && (!owner || owner.revision !== command.expectedRevision))
+        throw new DomainError('revision_conflict', 'Review the current timeline entries before saving.', 409);
       requireScope(context, scopes[owner.Type]);
       if (command.action === 'cover') {
         checkKeys(command, ['action', 'targetId', 'mimeType', 'bytesBase64', 'fileName']);
@@ -135,7 +173,8 @@ async function prepare(context, commands, result) {
         const bytes = decodeCover(command);
         writes.push(() => cover(repo, owner, command, bytes));
       } else {
-        checkKeys(command, ['action', 'targetId', 'fields']);
+        checkKeys(command, ['action', 'targetId', 'fields', 'expectedRevision']);
+        if (guarded) checkKeys(command.fields, REVIEWED_ENTRY_FIELDS);
         if (owner.Type === 'TimelineEntry') await timeline(owner.ParentId);
         const fields = validateFields(owner.Type, command.fields);
         if (fields.Name !== undefined) throw new DomainError('invalid_field', 'Use a saved plan to rename a path.');

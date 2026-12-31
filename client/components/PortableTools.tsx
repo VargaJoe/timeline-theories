@@ -1,51 +1,16 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { QualityTools } from './QualityTools';
 import { environment } from '../configuration';
 import { routeSegment } from '../routeSegment.mjs';
 import { listAdapter } from '../services/listAdapter';
 import {
-  exportPortable, importPortable, PORTABLE_MAX_BYTES, scanPortableQuality, validatePortable,
-  type PortableArchive, type PortableImportResult, type PortableScan,
+  exportPortable, importPortable, PORTABLE_MAX_BYTES, validatePortable,
+  type PortableArchive, type PortableImportResult,
 } from '../domain/portable.mjs';
 
 import './catalog.css';
 import './editorTools.css';
-
-const labels: Record<string, string> = {
-  Description: 'description', CoverImage: 'cover', MediaType: 'media type',
-  ReleaseDate: 'release date or year', ISBN: 'ISBN', Author: 'author',
-};
-
-function QualityReport({ report }: { report: PortableScan }) {
-  function title(id: number, label: string) {
-    const name = report.mediaNames[id];
-    return name && name !== '.' && name !== '..'
-      ? <Link to={'/media-library/' + routeSegment(name)}>{label} (#{id})</Link>
-      : <span>{label} (#{id})</span>;
-  }
-  return (
-    <div className="tt-tool-report" role="region" aria-label="Data quality report" tabIndex={0}>
-      <p>Checked this list, {report.mediaCount} distinct works and {report.occurrences} entries.
-        Cover checks use saved references without downloading images.</p>
-      <details open={report.missing.length > 0}>
-        <summary>Missing information ({report.missing.length})</summary>
-        <ul>{report.missing.map(row => (
-          <li key={row.sourceId}>{title(row.sourceId, row.title)} — {row.fields.map(key => labels[key] ?? key).join(', ')}</li>
-        ))}</ul>
-      </details>
-      <details open={report.duplicates.length > 0}>
-        <summary>Possible duplicates ({report.duplicates.length} groups)</summary>
-        <p>Review each work separately. Repeated entries for the same work count once.</p>
-        {report.duplicates.map(group => (
-          <div key={group.reason + group.sourceIds[0]}>
-            <strong>{group.reason}</strong>
-            <ul>{group.sourceIds.map((id, index) => <li key={id}>{title(id, group.titles[index])}</li>)}</ul>
-          </div>
-        ))}
-      </details>
-    </div>
-  );
-}
 
 function counts(media: number, entries: number, covers: number) {
   return media + ' works · ' + entries + ' entries · ' + covers + ' covers';
@@ -81,26 +46,6 @@ function useOperation() {
       {error && <div role="alert">{error}</div>}
     </>,
   };
-}
-
-function QualityTools({ timelineId }: { timelineId: number }) {
-  const [report, setReport] = useState<PortableScan>();
-  const { busy, run, setStatus, feedback } = useOperation();
-
-  async function scan() {
-    setReport(undefined);
-    const result = await scanPortableQuality(listAdapter(), timelineId);
-    setReport(result);
-    setStatus(result.missing.length + ' records with gaps · ' + result.duplicates.length + ' possible duplicate groups');
-  }
-
-  return <details className="tt-panel tt-tool">
-    <summary>Data quality</summary>
-    <p>Find missing details and possible duplicates in the saved timeline.</p>
-    <button type="button" className="tt-button" disabled={busy} onClick={() => void run('Checking saved records…', scan)}>Check data quality</button>
-    {feedback}
-    {report && <QualityReport report={report} />}
-  </details>;
 }
 
 function JsonTools({ timelineId }: { timelineId?: number }) {
@@ -188,11 +133,11 @@ function JsonTools({ timelineId }: { timelineId?: number }) {
   );
 }
 
-type Props = { timelineId?: number; section?: 'quality' | 'json' };
+type Props = { timelineId?: number; refresh?: (message: string) => void; section?: 'quality' | 'json' };
 
-export function PortableTools({ timelineId, section }: Props) {
+export function PortableTools({ timelineId, section, refresh }: Props) {
   return <>
-    {timelineId && section !== 'json' && <QualityTools key={'quality-' + timelineId} timelineId={timelineId} />}
+    {timelineId && refresh && section !== 'json' && <QualityTools refresh={refresh} key={'quality-' + timelineId} timelineId={timelineId} />}
     {section !== 'quality' && (timelineId || environment.writable) && <JsonTools key={'json-' + timelineId} timelineId={timelineId} />}
   </>;
 }

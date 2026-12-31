@@ -231,3 +231,41 @@ test('interrupted batches preserve completed IDs and never repeat uncertain writ
   assert.deepEqual(await run(commands, key), result);
   assert.equal(requests.length, 2);
 });
+
+test('direct metadata fills validate scopes and present values before one SN Client patch', async () => {
+  const { context, rows, run, requests } = fixture();
+  const work = { Id: 41, Type: 'MediaItem', Path: context.repo.paths.media + '/film', Name: 'film',
+    Description: '', Year: 2001, CoverImageUrl: '', CoverImageBin: null };
+  rows.push(work);
+  context.scopes.push('media:write');
+  const fill = fields => run([{ action: 'fill-metadata', targetId: work.Id,
+    proposal: { fields, sources: [{ url: 'https://www.wikidata.org/wiki/Q1', confidence: 0.6, note: 'Title' }] } }]);
+  assert.equal((await fill({ Description: 'Intro' })).error.code, 'scope_denied');
+  context.scopes.push('metadata:write');
+  assert.equal((await fill({ Year: 1998 })).error.code, 'already_filled');
+  assert.equal((await fill({ Name: 'renamed' })).error.code, 'invalid_input');
+  work.CoverImageBin = { __mediaresource: { content_type: 'image/png' } };
+  assert.equal((await fill({ CoverImageUrl: 'https://example.com/art.png' })).error.code, 'already_filled');
+  assert.equal(requests.filter(row => row.method === 'PATCH').length, 0);
+  assert.equal((await fill({ Description: 'Intro' })).ok, true);
+  assert.deepEqual(requests.filter(row => row.method === 'PATCH').map(row => row.fields), [{ Description: 'Intro' }]);
+});
+
+test('reviewed entry edits verify every revision in one collection before patching', async () => {
+  const { context, requests, rows, run } = fixture();
+  rows.length = 2;
+  for (const row of rows) Object.assign(row, { Name: String(row.Id), Version: 'V1.0', ModificationDate: '2021-01-01' });
+  const commands = await Promise.all(rows.map(async row => ({
+    action: 'update', targetId: row.Id, fields: { Importance: 'essential' },
+    expectedRevision: (await context.repo.snapshot(row.Id, row)).revision,
+  })));
+  rows[1].Version = 'V2.0';
+  assert.equal((await run(commands)).error.code, 'revision_conflict');
+  assert.equal(requests.some(r => r.method === 'PATCH'), false);
+  rows[1].Version = 'V1.0';
+  requests.length = 0;
+  assert.equal((await run(commands)).ok, true);
+  assert.equal(requests.filter(r => r.searchParams.has('query')).length, 1);
+  assert.match(requests[0].searchParams.get('query'), /Id:11 Id:12/);
+  assert.equal(requests.filter(r => r.method === 'PATCH').length, 2);
+});

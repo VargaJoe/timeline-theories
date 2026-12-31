@@ -151,17 +151,21 @@ async function main() {
       fetchImpl: async url => {
         const { hostname, pathname } = new URL(url);
         calls.push(hostname + pathname);
+        if (hostname === 'www.wikidata.org') return Response.json({ search: [] });
         return Response.json(hostname === 'www.omdbapi.com' ? { Response: 'False', Error: 'Movie not found!' } : { results: [] });
       } });
     const mediaItem = { Title: 'Existing', MediaType: 'movie', ExternalLinks: '{"trakt":123}' };
     assert.equal(await provider.execute('media.lookup', { mediaItem }), null);
-    assert.deepEqual(calls, ['www.omdbapi.com/', 'api.themoviedb.org/3/search/movie']);
+    assert.deepEqual(calls, ['www.omdbapi.com/', 'api.themoviedb.org/3/search/movie', 'www.wikidata.org/w/api.php']);
     calls.length = 0;
     const unavailable = createProviderService({ keys: { trakt: 'fixture' }, fetchImpl: async url => {
       calls.push(new URL(url).hostname);
-      return Response.json({ title: 'Existing' });
+      return Response.json({ search: [] });
     } });
-    await assert.rejects(unavailable.execute('media.lookup', { mediaItem }), /OMDB provider is not configured/);
+    assert.equal(await unavailable.execute('media.lookup', { mediaItem }), null);
+    assert.deepEqual(calls, ['www.wikidata.org']);
+    calls.length = 0;
+    await assert.rejects(unavailable.execute('media.lookup', { mediaItem, preferredSources: ['omdb'] }), /OMDB provider is not configured/);
     assert.deepEqual(calls, []);
   });
   await test('default key reads exclude Trakt and explicit Trakt preferences still resolve linked metadata', async () => {
@@ -193,6 +197,21 @@ async function main() {
     const result = await provider.execute('media.lookup', { mediaItem: { Title: 'Existing', MediaType: 'movie', ExternalLinks: '{"tmdb":1}' }, preferredSources: ['tmdb'] });
     assert.equal(result.sources[0].url, 'https://www.themoviedb.org/movie/1'); assert.equal(result.sources[0].confidence, 0.85);
     assert.match(result.sources[0].note, /incorrect/); assert.ok(!JSON.stringify(result.sources).includes('fixture-key'));
+  });
+  await test('editor pagination accepts only the typed entry query', async () => {
+    const query = '/entries?timelineId=12&includeHidden=true&top=100&skip=100';
+    native.configureNativeAuth(() => 'fixture-jwt');
+    let calls = 0;
+    globalThis.fetch = async url => {
+      calls++;
+      assert.ok(url.endsWith(query));
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    };
+    await native.nativeResponse(query);
+    for (const invalid of [query + '&other=1', query.replace('12', '0'), query.replace('entries', 'content')]) {
+      await assert.rejects(native.nativeResponse(invalid));
+    }
+    assert.equal(calls, 1);
   });
   await test('nativeResponse preserves a binary body and repository binding', async () => {
     native.configureNativeAuth(() => 'fixture-jwt'); globalThis.fetch = async (_url, init) => {

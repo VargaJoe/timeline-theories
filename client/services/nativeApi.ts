@@ -123,7 +123,10 @@ function currentIdentity(): string {
   return next;
 }
 function nativeUrl(path: string): string {
-  if (!/^\/(?:api\/v1\/)?[A-Za-z0-9/_-]+$/.test(path)) throw new NativeApiError('Invalid native API path.', 400, 'invalid_native_path');
+  // The list adapter pages through this single, typed query. Keep every
+  // other caller on the existing path-only contract.
+  const entryPage = /^\/entries\?timelineId=[1-9]\d*&includeHidden=true&top=100&skip=\d+$/.test(path);
+  if (!entryPage && !/^\/(?:api\/v1\/)?[A-Za-z0-9/_-]+$/.test(path)) throw new NativeApiError('Invalid native API path.', 400, 'invalid_native_path');
   const base = new URL(nativeBase.replace(/\/$/, '') + '/', window.location.origin);
   if ((base.origin !== window.location.origin && base.protocol !== 'https:') || base.username || base.password || base.search || base.hash) {
     throw new NativeApiError('The native API needs a configured HTTPS gateway.', 503, 'invalid_native_configuration');

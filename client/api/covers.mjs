@@ -2,7 +2,7 @@ import https from 'node:https';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import { DomainError, validatePublicUrl } from '../domain/content.mjs';
-export const DEFAULT_COVER_ORIGINS = ['https://image.tmdb.org','https://covers.openlibrary.org','https://books.google.com','https://m.media-amazon.com','https://images-na.ssl-images-amazon.com'];
+export const DEFAULT_COVER_ORIGINS = ['https://static.tvmaze.com','https://upload.wikimedia.org','https://thumb.wikimedia.org','https://image.tmdb.org','https://covers.openlibrary.org','https://books.google.com','https://m.media-amazon.com','https://images-na.ssl-images-amazon.com'];
 // Stored legacy binaries sometimes have only a generic download MIME. This
 // recognizes supported signatures without changing any repository metadata.
 export function storedCoverMime(bytes, declaredType) {
@@ -34,7 +34,7 @@ export async function fetchPublicCover(value,{origins=coverOrigins(),beforeFetch
     // Pin this socket to the validated result; DNS is not re-resolved after
     // checking. TLS still verifies the original provider hostname.
     const address=addresses[0];
-    const req=https.request(url,{method:'GET',headers:{Accept:'image/png,image/jpeg,image/webp'},lookup:(_host,options,callback)=>options.all?callback(null,[address]):callback(null,address.address,address.family)},res=>{
+    const req=https.request(url,{method:'GET',headers:{Accept:'image/png,image/jpeg,image/webp','User-Agent':'TimelineTheories/1.0 (https://github.com/VargaJoe/timeline-theories)'},lookup:(_host,options,callback)=>options.all?callback(null,[address]):callback(null,address.address,address.family)},res=>{
       if(res.statusCode!==200){res.resume();reject(new DomainError('cover_transport','Cover fetch failed or redirected.',502));return;}
       const contentType=res.headers['content-type']?.split(';')[0];
       if(!['image/png','image/jpeg','image/webp'].includes(contentType)){res.resume();reject(new DomainError('invalid_cover','Unsupported public-cover media type.',502));return;}

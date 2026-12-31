@@ -36,3 +36,14 @@
   padding-block: 8px;
   font: inherit;
 }
+
+.tt-lookup label { cursor: pointer; }
+.tt-lookup .tt-dialog-footer { position: sticky; bottom: 0; padding-block: 10px; background: var(--tt-control); }
+.tt-lookup img:not([hidden]) { display: block; max-width: 100%; max-height: 150px; object-fit: contain; border-radius: 6px; }
+.tt-proposal, .tt-quality details, .tt-review { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--tt-line); }
+.tt-quality .tt-proposal > .tt-row, .tt-quality .tt-field { margin-top: 10px; }
+.tt-quality .tt-proposal p { margin: 0; }
+.tt-quality .tt-media-selector ul, .tt-changes { max-height: 40dvh; overflow-y: auto; padding: 0; list-style: none; }
+.tt-changes li { padding: 8px 0; overflow-wrap: anywhere; }
+.tt-changes li + li { border-top: 1px solid var(--tt-line); }
+.tt-changes small { color: var(--tt-muted); }

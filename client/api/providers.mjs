@@ -7,6 +7,9 @@
 // https://developer.themoviedb.org/reference/tv-season-details
 // https://developer.themoviedb.org/docs/rate-limiting
 // https://developer.trakt.tv/ (current; legacy endpoint reference: https://trakt.docs.apiary.io/)
+// https://www.tvmaze.com/api
+// https://www.wikidata.org/wiki/Wikidata:Data_access
+// https://commons.wikimedia.org/wiki/Commons:Reusing_content_outside_Wikimedia
 import { validatePublicUrl } from '../domain/content.mjs';
 import { DEFAULT_MEDIA_SOURCES, MEDIA_SOURCES } from '../domain/media-sources.mjs';
 
@@ -16,8 +19,12 @@ const ORIGINS = Object.freeze({
   omdb: 'https://www.omdbapi.com',
   tmdb: 'https://api.themoviedb.org',
   trakt: 'https://api.trakt.tv',
+  tvmaze: 'https://api.tvmaze.com',
+  wikidata: 'https://www.wikidata.org',
+  commons: 'https://commons.wikimedia.org',
 });
 const BOOK_SOURCES = ['openlibrary', 'googlebooks'];
+const PUBLIC_MEDIA_KINDS = { tvmaze: 'show', wikidata: 'movie' };
 
 export class ProviderError extends Error {
   constructor(message, { status = 502, code = 'provider_failed', source, retryAfter } = {}) {
@@ -237,6 +244,38 @@ function matchesTitle(actual, expected) {
   const a = normalize(actual), e = normalize(expected);
   return a === e || e.includes(a) || a === e.split(':')[0].trim();
 }
+function exactTitle(actual, expected) {
+  const normalize = value => value.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+  return typeof actual === 'string' && normalize(actual) === normalize(expected);
+}
+function publicIdentity(item, links) {
+  const search = titleQuery(item.Title || item.DisplayName);
+  const years = new Set([year(search.year), year(item.Year), year(item.ReleaseDate),
+    year(item.DisplayName?.match(/\((\d{4})\)$/)?.[1])].filter(Boolean));
+  if (!search.title || years.size > 1) return null;
+  return { title: search.title, year: [...years][0], imdb: /^tt\d+$/.test(links.imdb) ? links.imdb : undefined };
+}
+function providerUrl(value, hosts) {
+  const url = safeCover(value);
+  if (url && hosts.includes(new URL(url).host)) return url;
+}
+function claimsOf(entity, property) {
+  const statements = entity?.claims?.[property];
+  if (!Array.isArray(statements)) return [];
+  return statements.filter(statement => statement?.rank !== 'deprecated')
+    .map(statement => statement?.mainsnak?.datavalue?.value).filter(Boolean);
+}
+function filmRelease(entity) {
+  // Use the earliest release, not a later reissue matching a remake's year.
+  const dates = claimsOf(entity, 'P577').filter(date => date.precision >= 9 && /^\+\d{4}-\d\d-\d\dT/.test(date.time))
+    .map(date => ({ year: year(date.time), releaseDate: date.precision >= 11 ? date.time.slice(1, 11) : undefined }))
+    .filter(date => date.year).sort((a, b) => a.year - b.year ||
+      (a.releaseDate ?? '9999-12-31').localeCompare(b.releaseDate ?? '9999-12-31'));
+  return dates[0];
+}
+function invalidResponse(source) {
+  return new ProviderError('Invalid public provider response', { code: 'provider_response_invalid', source });
+}
 function retrySeconds(value) {
   if (!value) return undefined;
   const seconds = Number(value);
@@ -263,6 +302,9 @@ export function createProviderService({
     for (const [name, value] of Object.entries(query ?? {})) if (value !== undefined && value !== '') url.searchParams.set(name, String(value));
     // Only provider credentials are attached here. Caller headers/tokens are never accepted.
     const headers = { Accept: 'application/json' };
+    if (source === 'commons' || source === 'wikidata' || source === 'tvmaze' || source === 'openlibrary') {
+      headers['User-Agent'] = 'TimelineTheories/1.0 (https://github.com/VargaJoe/timeline-theories)';
+    }
     if (source === 'trakt') {
       requireKey(source); headers['trakt-api-version'] = '2'; headers['trakt-api-key'] = secrets.trakt;
     } else if (source === 'omdb' || source === 'tmdb') {
@@ -470,14 +512,92 @@ export function createProviderService({
     return null;
   }
 
+  async function tvmazeLookup(search, context) {
+    const data = await request('tvmaze', '/search/shows', { q: search.title }, context);
+    if (data === null) return null;
+    if (!Array.isArray(data)) throw invalidResponse('tvmaze');
+    const matches = data.map(row => row?.show).filter(show =>
+      Number.isSafeInteger(show?.id) && show.id > 0 && exactTitle(show.name, search.title) &&
+      (!search.year || year(show.premiered) === search.year) &&
+      (!search.imdb || show.externals?.imdb === search.imdb));
+    if (matches.length !== 1) return null;
+    const [show] = matches;
+    return {
+      title: show.name, year: year(show.premiered), releaseDate: text(show.premiered),
+      description: text(show.summary)?.replace(/<\/p>|<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim(),
+      runtime: number(show.runtime ?? show.averageRuntime),
+      genres: Array.isArray(show.genres) ? show.genres.filter(value => text(value)) : undefined,
+      coverImageUrl: providerUrl(show.image?.original ?? show.image?.medium, ['static.tvmaze.com']),
+      source: 'TVmaze',
+      sources: [{ url: 'https://www.tvmaze.com/shows/' + show.id, confidence: 0.65,
+        note: 'TVmaze (CC BY-SA). Series title search, summary converted to plain text. Review the match and retain attribution.' }],
+    };
+  }
+
+  async function commonsPoster(filename, context) {
+    if (typeof filename !== 'string' || filename.length > 255 || /[|#\x00-\x1f]/.test(filename) ||
+        !/\.(jpe?g|png)$/i.test(filename)) return null;
+    const data = await request('commons', '/w/api.php', {
+      action: 'query', format: 'json', formatversion: 2, titles: 'File:' + filename, prop: 'imageinfo',
+      iiprop: 'url|extmetadata', iiurlwidth: 500, iiextmetadatafilter: 'LicenseShortName|AttributionRequired|Copyrighted',
+    }, context);
+    const info = data?.query?.pages?.[0]?.imageinfo?.[0];
+    const metadata = info?.extmetadata;
+    const license = metadata?.LicenseShortName?.value;
+    if (!['Public domain', 'CC0'].includes(license) || metadata.AttributionRequired?.value !== 'false' ||
+        String(metadata.Copyrighted?.value).toLowerCase() !== 'false') return null;
+    const coverImageUrl = providerUrl(info.thumburl ?? info.url, ['upload.wikimedia.org', 'thumb.wikimedia.org']);
+    const url = providerUrl(info.descriptionurl, ['commons.wikimedia.org']);
+    if (!coverImageUrl || !url) return null;
+    return { coverImageUrl, source: { url, confidence: 0.65,
+      note: 'Wikimedia Commons film poster (' + license + '). Verify the file page before reuse.' } };
+  }
+
+  async function wikidataLookup(search, context) {
+    const results = await request('wikidata', '/w/api.php', {
+      action: 'wbsearchentities', type: 'item', language: 'en', format: 'json', search: search.title, limit: 40,
+    }, context);
+    if (results === null) return null;
+    if (!Array.isArray(results.search)) throw invalidResponse('wikidata');
+    // Narrow the batch first. The description is only a hint, never proof of type or year.
+    const ids = results.search.filter(row => /^Q\d+$/.test(row?.id) && exactTitle(row.label, search.title) &&
+      (!row.description || /\b(film|movie)\b/i.test(row.description))).map(row => row.id);
+    if (!ids.length || ids.length > 5) return null;
+    const data = await request('wikidata', '/w/api.php', {
+      action: 'wbgetentities', ids: ids.join('|'), props: 'labels|descriptions|claims', languages: 'en|mul', format: 'json',
+    }, context);
+    if (!data?.entities) throw invalidResponse('wikidata');
+    const filmTitle = entity => entity.labels?.en?.value ?? entity.labels?.mul?.value;
+    const matches = ids.map(id => data.entities[id]).filter((entity, index) =>
+      ids[index] === entity?.id && exactTitle(filmTitle(entity), search.title) &&
+      claimsOf(entity, 'P31').some(type => type.id === 'Q11424') &&
+      (!search.imdb || claimsOf(entity, 'P345').includes(search.imdb)) &&
+      (!search.year || filmRelease(entity)?.year === search.year));
+    if (matches.length !== 1) return null;
+    const [film] = matches;
+    // P3383 identifies posters. P18 can be an unrelated still or set photograph.
+    const poster = await commonsPoster(claimsOf(film, 'P3383')[0], context);
+    const sources = [{ url: 'https://www.wikidata.org/wiki/' + film.id, confidence: 0.65,
+      note: 'Wikidata film title search. Verify the match and earliest publication date before applying.' }];
+    if (poster) sources.push(poster.source);
+    return {
+      title: filmTitle(film), ...filmRelease(film), description: text(film.descriptions?.en?.value),
+      coverImageUrl: poster?.coverImageUrl, source: 'Wikidata', sources,
+    };
+  }
+
   async function mediaLookup(input, context) {
     const item = input.mediaItem;
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw invalid('Invalid media item');
     inputText(item.Title || item.DisplayName, 'media title');
     for (const name of ['Subtitle', 'DisplayName', 'Title']) if (item[name] !== undefined && (typeof item[name] !== 'string' || item[name].length > 1000)) throw invalid(`Invalid media ${name}`);
     const preferred = sources(input.preferredSources, [...MEDIA_SOURCES, 'imdb', 'tvdb'], DEFAULT_MEDIA_SOURCES).map(source => source === 'imdb' ? 'omdb' : source);
-    const selected = [...new Set(preferred)].filter(source => MEDIA_SOURCES.includes(source));
+    const kind = mediaKind(item.MediaType);
+    const selected = [...new Set(preferred)].filter(source => MEDIA_SOURCES.includes(source) &&
+      (!PUBLIC_MEDIA_KINDS[source] || PUBLIC_MEDIA_KINDS[source] === kind));
     const links = externalIds(item.ExternalLinks);
+    const publicSearch = publicIdentity(item, links);
+    const hasPublicSource = selected.some(source => PUBLIC_MEDIA_KINDS[source]);
     const errors = [];
     const lookup = { omdb: omdbLookup, tmdb: tmdbLookup, trakt: traktLookup };
     for (const byId of [true, false]) {
@@ -485,6 +605,13 @@ export function createProviderService({
         const identifier = links[source === 'omdb' ? 'imdb' : source];
         if (byId && !identifier) continue;
         try {
+          if (PUBLIC_MEDIA_KINDS[source]) {
+            if (!publicSearch) continue;
+            const result = await (source === 'tvmaze' ? tvmazeLookup : wikidataLookup)(publicSearch, context);
+            if (result) return result;
+            continue;
+          }
+          if (hasPublicSource && !secrets[source]) continue;
           const data = await lookup[source](byId ? identifier : undefined, item, context);
           if (data && matchesTitle(data.title, item.Title || item.DisplayName)) {
             data.sources = data.sources.map(sourceInfo => ({ ...sourceInfo, confidence: byId ? 0.85 : 0.65,
@@ -521,8 +648,8 @@ export function createProviderService({
       return handler(input, { beforeFetch, signal, operation, deadline: Date.now() + operationTimeoutMs });
     },
     status() {
-      return Object.fromEntries(Object.keys(ORIGINS).map(source => [source, {
-        configured: BOOK_SOURCES.includes(source) || Boolean(secrets[source]),
+      return Object.fromEntries([...BOOK_SOURCES, ...MEDIA_SOURCES].map(source => [source, {
+        configured: BOOK_SOURCES.includes(source) || Boolean(PUBLIC_MEDIA_KINDS[source]) || Boolean(secrets[source]),
         rateLimit: limits.has(source) ? { ...limits.get(source), resetTime: new Date(limits.get(source).resetTime).toISOString() } : undefined,
       }]));
     },
